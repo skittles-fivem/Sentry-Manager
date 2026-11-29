@@ -35,10 +35,6 @@ pub fn on() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
-/// Tests that call `set(true)` hold this, and set it off again before they let it go.
-#[cfg(test)]
-pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// What a thread the converter starts carries over from the thread that starts it: in tests,
 /// the setting a test gave its own threads (`test_scope::setting`); nothing in a build.
 #[derive(Clone, Default)]
