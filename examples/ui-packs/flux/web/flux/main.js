@@ -1,6 +1,7 @@
 // Flux shell: router, sidebar, command palette, keyboard shortcuts, live updates.
 import { $, $$, esc, icon, api, state, store, bus, current, setVehicle, loadVehicles, loadNotes, toast, infoDialog, invoke, clockPref, signedOut } from './core.js';
 import { hiddenRoute } from '/web/hiddenTabs.js';
+import { whatsNewAfterSignIn, openChangelog } from './whatsnew.js';
 
 // each page's code is fetched the first time it is opened (the first page needs only its own)
 const PAGES = [
@@ -283,6 +284,7 @@ function baseCommands() {
     { group: 'Action', label: 'Settings: Electricity price', icon: 'bolt', run: () => go('#/settings/power') },
     { group: 'Action', label: 'Toggle sidebar', hint: '[', icon: 'sidebar', run: toggleSidebar },
     { group: 'Action', label: 'Keyboard shortcuts', hint: '?', icon: 'keyboard', run: showShortcuts },
+    { group: 'Action', label: 'What’s new (changelog)', icon: 'bolt', run: openChangelog },
     { group: 'Action', label: 'Sign out', icon: 'logout', run: signOut }
   );
   return cmds;
@@ -412,9 +414,11 @@ async function signOut() {
   await Promise.all([settings, loadVehicles().catch(() => {}), loadNotes().catch(() => {})]);
   drawVehiclePicker();
   drawNoteBadge();
-  render();
+  const first = render();
   connect();
   refreshJobBadges();
+  // once the page is up, what changed since this account last looked: once per update (web/changelog.js)
+  first.finally(whatsNewAfterSignIn);
 })();
 
 // Footage thumbnails flip through their recording under the mouse (web/scrub.js)
