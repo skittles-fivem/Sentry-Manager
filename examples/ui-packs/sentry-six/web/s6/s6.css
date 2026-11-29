@@ -2998,3 +2998,119 @@ dialog {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ---- What's new ---- */
+/* a glass dialog whose list scrolls under a fixed heading and Close */
+dialog.whatsnew {
+  width: min(640px, calc(100vw - 24px));
+  max-height: min(86dvh, 820px);
+  padding: 0;
+  overflow: hidden;
+}
+dialog.whatsnew[open] {
+  display: flex;
+  flex-direction: column;
+}
+.whatsnew > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: nowrap;
+  margin: 0;
+  padding: 18px 18px 14px 24px;
+  border-bottom: 1px solid var(--border);
+}
+.whatsnew > header h2 {
+  margin: 0;
+}
+.whatsnew > header h2:focus {
+  outline: none;
+}
+.wn-close {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 50%;
+  flex: none;
+}
+.wn-body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px 24px 24px;
+}
+.wn-build {
+  padding: 18px 0 4px;
+}
+.wn-build + .wn-build {
+  border-top: 1px solid var(--border);
+}
+.wn-build h3 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  margin-bottom: 4px;
+}
+.wn-build h3 time {
+  font-size: 13px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.wn-title {
+  color: #e6e9ef;
+  margin: 0 0 10px;
+}
+.wn-kind h4 {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 12px 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  padding: 3px 10px 3px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--accent);
+}
+.wn-kind h4 .icon {
+  width: 16px;
+  height: 16px;
+}
+.wn-kind[data-kind='improved'] h4 {
+  color: var(--driving);
+}
+.wn-kind[data-kind='fixed'] h4 {
+  color: var(--ok);
+}
+.wn-kind[data-kind='security'] h4 {
+  color: var(--warn);
+}
+.wn-kind ul {
+  margin: 0 0 6px;
+  padding-left: 20px;
+  color: #c9ceda;
+}
+.wn-kind li + li {
+  margin-top: 4px;
+}
+@media (max-width: 760px) {
+  dialog.whatsnew {
+    width: calc(100vw - 16px);
+    max-width: none;
+    height: calc(100dvh - 24px);
+    max-height: none;
+    border-radius: 22px;
+  }
+  .whatsnew > header {
+    margin: 0;
+    padding: 12px 12px 10px 18px;
+  }
+  .wn-body {
+    padding: 4px 18px 22px;
+  }
+}
