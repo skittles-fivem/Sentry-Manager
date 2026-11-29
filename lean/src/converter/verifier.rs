@@ -376,6 +376,10 @@ fn probe_target(o: &VerifyOptions, target: &Path, label: &str) -> Result<Metadat
 pub fn decode_args(candidate: &Path, accel: &[String]) -> Vec<String> {
     let mut a: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-err_detect", "explode"].iter().map(|s| s.to_string()).collect();
     a.extend(accel.iter().cloned());
+    // Low memory: a decoder on one thread (the CPU's only: the frames are the same)
+    if accel.is_empty() && crate::low_memory::on() {
+        a.extend(["-threads".to_string(), crate::low_memory::decode_threads("0").to_string()]);
+    }
     a.push("-i".into());
     a.push(candidate.to_string_lossy().into_owned());
     a.extend(["-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough", "-progress", "pipe:1", "-nostats", "-f", "null", "-"].iter().map(|s| s.to_string()));

@@ -28,7 +28,81 @@ pub const CONVERSIONS: usize = 1;
 pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn on() -> bool {
+    #[cfg(test)]
+    if let Some(v) = test_scope::get() {
+        return v;
+    }
     ON.load(Ordering::Relaxed)
+}
+
+/// Tests that call `set(true)` hold this, and set it off again before they let it go.
+#[cfg(test)]
+pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// What a thread the converter starts carries over from the thread that starts it: in tests,
+/// the setting a test gave its own threads (`test_scope::setting`); nothing in a build.
+#[derive(Clone, Default)]
+pub struct Inherit(#[cfg(test)] Option<std::sync::Arc<std::sync::atomic::AtomicU8>>);
+
+pub fn inherit() -> Inherit {
+    #[cfg(test)]
+    return Inherit(test_scope::current());
+    #[cfg(not(test))]
+    Inherit()
+}
+
+impl Inherit {
+    /// (on the new thread, first)
+    pub fn enter(self) {
+        #[cfg(test)]
+        test_scope::enter(self.0);
+    }
+}
+
+/// Tests only: a setting of a test's own, seen by its thread and every converter thread started
+/// from it (`inherit`), never by another test; `on()` reads it before the shared one.
+#[cfg(test)]
+pub mod test_scope {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::Arc;
+
+    thread_local! {
+        static SCOPE: RefCell<Option<Arc<AtomicU8>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn get() -> Option<bool> {
+        SCOPE.with(|s| s.borrow().as_ref().map(|a| a.load(Ordering::SeqCst) == 2))
+    }
+
+    pub(super) fn current() -> Option<Arc<AtomicU8>> {
+        SCOPE.with(|s| s.borrow().clone())
+    }
+
+    pub(super) fn enter(a: Option<Arc<AtomicU8>>) {
+        SCOPE.with(|s| *s.borrow_mut() = a);
+    }
+
+    /// This test's setting (and its threads'), until dropped.
+    pub struct Setting(Arc<AtomicU8>);
+
+    pub fn setting(on: bool) -> Setting {
+        let a = Arc::new(AtomicU8::new(if on { 2 } else { 1 }));
+        enter(Some(a.clone()));
+        Setting(a)
+    }
+
+    impl Setting {
+        pub fn set(&self, on: bool) {
+            self.0.store(if on { 2 } else { 1 }, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for Setting {
+        fn drop(&mut self) {
+            enter(None);
+        }
+    }
 }
 
 pub fn set(on: bool) {
