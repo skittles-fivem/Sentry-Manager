@@ -54,6 +54,14 @@ const ACCEPTED = [
   // accepted 2026-11-22: the owner asked for maxParallel (PORT_PLAN.md "Known differences")
   ['GET /api/can/logs/ping', /^body\.maxParallel$/, 'maxParallel is new (the CAN Bridge asked for it): Node never answered it']
 ];
+// routes the owner added after the answers were frozen (not in docs/api-contract.json, so no
+// frozen answer to compare): route, why. Each is checked here to be off (as the app always ran)
+// on a fresh server, and to change nothing else: every other route is compared as before.
+const ADDED = [
+  // accepted 2026-11-29: the owner asked for Settings > Background work > Low memory
+  ['GET /api/settings/low-memory', 'new: the Low memory switch (off by default), the counts it changes and the memory in use now'],
+  ['PUT /api/settings/low-memory', 'new: turns Low memory on or off (admins only, audited)']
+];
 
 const AREAS = [
   ['core', /^(GET|POST|PUT|PATCH|DELETE) \/(api\/(auth|accounts|security|logs|jobs|events)|healthz)/],
@@ -62,7 +70,7 @@ const AREAS = [
   ['can', / \/api\/(can\/|sentryusb|vehicles\/:id\/sentry-usb)/],
   ['ops', / \/(metrics|api\/(notification|notifications|health|snapshots|metrics|stats|system|support-bundle|reports|settings\/power|vehicles\/:id\/savings-by-month|updates))/],
   ['ui', / \/api\/(ui-packs|exports|vehicles\/:id\/exports|dashboards|settings$|settings\/appearance)/],
-  ['viewer', / \/api\/(telemetry|scrub|speeds|places|settings\/work-limits|studio|media|vehicles\/:id\/(speeds|moments|driving|event-map|drives|archive-gaps))/],
+  ['viewer', / \/api\/(telemetry|scrub|speeds|places|settings\/(work-limits|low-memory)|studio|media|vehicles\/:id\/(speeds|moments|driving|event-map|drives|archive-gaps))/],
   ['footage', / \/api\/(vehicles|bin|stars)/]
 ];
 /**
@@ -256,6 +264,23 @@ async function main() {
       for (const k of v.different) console.log(`  differs: ${k}`);
       for (const k of v['not compared']) console.log(`  not compared: ${k}`);
     }
+    // the added routes: not in the contract, and off on a fresh server
+    let addedBad = 0;
+    for (const [k, why] of ADDED) {
+      const inContract = contract.routes.some((r) => `${r.method} ${r.path}` === k);
+      if (inContract) addedBad++;
+      console.log(`  added (accepted): ${k} (${why})${inContract ? ' FAIL: it is in docs/api-contract.json, compare it there' : ''}`);
+    }
+    {
+      const c = lib.createClient({ base: server.base, ca: server.ca });
+      await c.login('admin', PASSWORD);
+      const r = await c.request('GET', '/api/settings/low-memory');
+      const body = lib.parseJson(r.body);
+      const good = r.status === 200 && body && body.on === false;
+      c.close();
+      if (!good) addedBad++;
+      console.log(`  ${good ? 'ok' : 'FAIL'}: GET /api/settings/low-memory answers off on a fresh server (${r.status} ${lib.brief(body && body.on)})`);
+    }
     // every route compared when the answers were frozen still is
     const was = JSON.parse(fs.readFileSync(path.join(FROZEN, 'routes.json'), 'utf8')).routes;
     const lost = rows.filter((r) => r.state === 'not compared' && was[r.key] && was[r.key] !== 'not compared').map((r) => r.key);
@@ -263,7 +288,7 @@ async function main() {
     for (const k of lost) console.log(`  no longer compared: ${k}`);
     for (const k of gone) console.log(`  not in docs/api-contract.json any more: ${k}`);
     if (arg('json')) fs.writeFileSync(arg('json'), JSON.stringify({ rows, report }, null, 2));
-    const failed = count('different') + lost.length + gone.length;
+    const failed = count('different') + lost.length + gone.length + addedBad;
     console.log(`\n${failed ? 'FAIL' : 'PASS'}: ${failed ? `${count('different')} routes differ, ${lost.length + gone.length} no longer compared` : 'every compared route answers as the Node server did'}`);
     return failed ? 1 : 0;
   } finally {
@@ -279,4 +304,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { ACCEPTED, AREAS, areaOf, unpack, machine };
+module.exports = { ACCEPTED, ADDED, AREAS, areaOf, unpack, machine };

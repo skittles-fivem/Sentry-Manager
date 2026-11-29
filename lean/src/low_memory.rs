@@ -22,6 +22,11 @@ pub const THUMBNAILS: u32 = 1;
 /// Clips a conversion encodes and verifies at once while on, over every job and lane together.
 pub const CONVERSIONS: usize = 1;
 
+/// Held by every test that turns it on (and off again before it lets go), and by tests whose
+/// answers would change while another has it on.
+#[cfg(test)]
+pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn on() -> bool {
     ON.load(Ordering::Relaxed)
 }
