@@ -111,8 +111,8 @@
 
   function show(critical) {
     if (!bar) build();
-    const build = typeof critical.build === 'string' || typeof critical.build === 'number' ? String(critical.build).trim() : '';
-    reasonEl.textContent = `A newer build${build ? ` (Build ${build})` : ''} is out. ${critical.reason || ''}`.trim();
+    const no = typeof critical.build === 'string' || typeof critical.build === 'number' ? String(critical.build).trim() : '';
+    reasonEl.textContent = `A newer build${no ? ` (Build ${no})` : ''} is out. ${critical.reason || ''}`.trim();
     if (!bar.isConnected) {
       document.body.prepend(spacer);
       document.body.prepend(bar);
