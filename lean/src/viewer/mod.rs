@@ -69,6 +69,16 @@ impl Viewer {
             None
         });
         let limits = Arc::new(RwLock::new(work_limits::pick_limits(resources.clone(), saved.as_ref())));
+        // (off when it cannot be read: as the app always ran)
+        let low = ctx.setting(crate::low_memory::SETTING).unwrap_or_else(|e| {
+            eprintln!("Low memory: off, the saved setting could not be read: {e}");
+            None
+        });
+        // (only ever turned on here: it starts off, and the viewer is made once)
+        if crate::low_memory::from_setting(low.as_ref()) {
+            crate::low_memory::set(true);
+            eprintln!("Low memory: on (scrub previews and thumbnails one at a time, conversions one clip at a time, decoding with one thread)");
+        }
         let l = limits.read().unwrap().clone();
         eprintln!(
             "Background work: {} ({:.1} GB from the {}, {} CPUs from the {})",
@@ -89,7 +99,7 @@ impl Viewer {
         let telemetry = telemetry_api::Telemetry::new(data.join("telemetry"), full.clone());
         let speed_index = speed_index::SpeedIndex::new(data.join("speeds"), ctx.clone(), pace.clone(), 100, full);
         let previews = limit("scrubPreviews");
-        let scrub = scrub::ScrubFrames::new(data.join("scrub"), ctx.ffmpeg(), ctx.ffprobe(), move || previews() as usize);
+        let scrub = scrub::ScrubFrames::new(data.join("scrub"), ctx.ffmpeg(), ctx.ffprobe(), move || scrub_previews_at_once(previews()));
         let (p2, busy2) = (pace.clone(), ctx.clone());
         let prepare = scrub::ScrubPrepare::new(ctx.clone(), scrub.clone(), scrub::ScrubPrepare::days_from_env(), move || !busy2.busy() && !p2.strained() && !p2.viewing());
         let strips = studio::ClipStrips::new(data.join("clip-thumbnails"), ctx.ffmpeg(), ctx.ffprobe().unwrap_or_else(|| "ffprobe".into()), crate::thumbnails::server_slots());
@@ -148,12 +158,22 @@ impl Viewer {
 }
 
 /// The `thumbnails` work limit, or one while footage plays: each is an ffmpeg run that seeks in a
-/// clip, maybe on the disk the footage plays from.
+/// clip, maybe on the disk the footage plays from. Low memory: no more than its count.
 fn thumbnails_at_once(limits: &RwLock<work_limits::Limits>, pace: &pace::Pace) -> usize {
-    if pace.viewing() {
-        1
+    let n = if pace.viewing() { 1 } else { limits.read().unwrap().get("thumbnails").max(1) as usize };
+    if crate::low_memory::on() {
+        n.min(crate::low_memory::THUMBNAILS as usize)
     } else {
-        limits.read().unwrap().get("thumbnails").max(1) as usize
+        n
+    }
+}
+
+/// The `scrubPreviews` work limit; low memory: no more than its count.
+fn scrub_previews_at_once(limit: u32) -> usize {
+    if crate::low_memory::on() {
+        limit.min(crate::low_memory::SCRUB_PREVIEWS).max(1) as usize
+    } else {
+        limit as usize
     }
 }
 
@@ -163,6 +183,7 @@ mod tests {
 
     #[test]
     fn thumbnails_are_made_one_at_a_time_while_footage_plays() {
+        let _off = crate::low_memory::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let r = work_limits::Resources { memory_bytes: 16.0 * 1024f64.powi(3), memory_from: "test", cpus: 8.0, cpus_from: "test" };
         let limits = RwLock::new(work_limits::pick_limits(r, Some(&serde_json::json!({ "thumbnails": 3 }))));
         let pace = Arc::new(pace::Pace::fixed(|| false));
@@ -171,5 +192,19 @@ mod tests {
         assert_eq!(thumbnails_at_once(&limits, &pace), 1);
         drop(playing);
         assert_eq!(thumbnails_at_once(&limits, &pace), 1, "and for a while after it stopped");
+    }
+
+    #[test]
+    fn low_memory_makes_scrub_previews_and_thumbnails_one_at_a_time() {
+        let _held = crate::low_memory::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let r = work_limits::Resources { memory_bytes: 16.0 * 1024f64.powi(3), memory_from: "test", cpus: 8.0, cpus_from: "test" };
+        let limits = RwLock::new(work_limits::pick_limits(r, Some(&serde_json::json!({ "thumbnails": 3 }))));
+        let pace = Arc::new(pace::Pace::fixed(|| false));
+        assert_eq!((thumbnails_at_once(&limits, &pace), scrub_previews_at_once(3), crate::low_memory::decode_threads("2")), (3, 3, "2"), "off: as always");
+        crate::low_memory::set(true);
+        let on = (thumbnails_at_once(&limits, &pace), scrub_previews_at_once(3), crate::low_memory::decode_threads("2"));
+        crate::low_memory::set(false);
+        assert_eq!(on, (1, 1, "1"));
+        assert_eq!((thumbnails_at_once(&limits, &pace), scrub_previews_at_once(3)), (3, 3), "off again: at once");
     }
 }

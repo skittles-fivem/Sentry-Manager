@@ -624,7 +624,11 @@ impl Service {
         let job = rt.manifest().id().to_string();
         let owners = || self.backup_owners(rt);
         let tools = self.0.o.tools.clone();
-        let verify = move |original: &std::path::Path, converted: &std::path::Path, codec: &'static str| tools.verify_converted(original, converted, codec);
+        // (Low memory: a check is a clip's verify, so it takes a clip's place: super::gate)
+        let verify = move |original: &std::path::Path, converted: &std::path::Path, codec: &'static str| {
+            let Some(_slot) = super::gate::take(|| rt.lock().stopped() || rt.aborted()) else { return Err("not checked: the job was stopped".to_string()) };
+            tools.verify_converted(original, converted, codec)
+        };
         let t = Tidy { tx: &self.0.o.staging, bin: self.0.o.originals_bin.as_deref(), verify: Some(&verify), owners: &owners };
         let results = leftovers::tidy_folder(&t, &Folder { real_root: d.real_root, dir: d.dir, real_dir: &d.real_dir, found: &d.found });
         let mut changed = false;
@@ -820,13 +824,18 @@ impl Service {
             s.live_workers += 1;
             s.lane_counter(&lane.as_ref().map(|l| l.id.clone())).0 += 1;
         }
-        let h = std::thread::spawn(move || me.work(&rt2, lane));
+        let inherit = crate::low_memory::inherit();
+        let h = std::thread::spawn(move || {
+            inherit.enter();
+            me.work(&rt2, lane)
+        });
         rt.lock().workers.push(h);
     }
 
     /// work(runtime, lane): one worker (its live counts already taken)
     fn work(&self, rt: &Arc<Runtime>, lane: Option<lanes::Lane>) -> SResult<()> {
         let lane_id = lane.as_ref().map(|l| l.id.clone());
+        let node_lane = lane_id.as_deref().is_some_and(|l| l.starts_with("node:"));
         let over = |s: &RtState| {
             let (live, retiring) = s.lane_counters.get(&lane_id).copied().unwrap_or((0, 0));
             live.saturating_sub(retiring) > s.lane_limit(&lane_id)
@@ -885,6 +894,36 @@ impl Service {
                         break;
                     }
                 }
+                // Low memory: one clip encoded and verified at once over every job and lane
+                // (a node's lane takes its place in convert, for the work done here)
+                let slot = if node_lane {
+                    None
+                } else {
+                    match super::gate::take(|| {
+                        let s = rt.lock();
+                        s.cancel_requested || s.stop_requested || s.recovery_required || s.pause_requested || s.halted || over(&s)
+                    }) {
+                        Some(slot) => Some(slot),
+                        None => {
+                            let mut s = rt.lock();
+                            s.queue.push_front(next);
+                            let stop = s.cancel_requested || s.stop_requested || s.recovery_required || s.halted;
+                            let retire = !stop && over(&s);
+                            if retire {
+                                s.lane_counter(&lane_id).1 += 1;
+                                s.retiring += 1;
+                                retired = true;
+                            }
+                            drop(s);
+                            rt.cv.notify_all();
+                            if stop || retire {
+                                break;
+                            }
+                            // (paused: parked at the top of the loop)
+                            continue;
+                        }
+                    }
+                };
                 let Some(item) = rt.lock().item(&next) else { continue };
                 if item_state(&item) != ItemState::Queued {
                     continue;
@@ -900,6 +939,7 @@ impl Service {
                     Err(e) => self.fail_item(rt, item["id"].as_str().unwrap(), &e),
                 };
                 self.finish_item(rt, item["id"].as_str().unwrap());
+                drop(slot);
                 r?;
             }
             Ok(())
@@ -1002,7 +1042,11 @@ impl Service {
             let producer = if discover {
                 let me2 = me.clone();
                 let rt3 = rt2.clone();
-                Some(std::thread::spawn(move || me2.produce(&rt3)))
+                let inherit = crate::low_memory::inherit();
+                Some(std::thread::spawn(move || {
+                    inherit.enter();
+                    me2.produce(&rt3)
+                }))
             } else {
                 None
             };
@@ -1032,7 +1076,9 @@ impl Service {
         }
         let me = self.clone();
         let rt3 = rt.clone();
+        let inherit = crate::low_memory::inherit();
         std::thread::spawn(move || {
+            inherit.enter();
             body();
             {
                 let mut s = rt3.lock();
@@ -1291,6 +1337,20 @@ impl Service {
         let mut under_source = 0usize;
         let mut attempts = rt.lock().item(&id).and_then(|i| i["attempts"].as_i64()).unwrap_or(0);
         let mut latest: Option<Own> = staged_own.cloned();
+        // Low memory on a node's lane: its worker holds a clip's place (super::gate) only for
+        // the work done here, a local encode and the checks and verify of every encode; while
+        // a node encodes, it holds none
+        let node_lane = lane.is_some_and(|l| l.id.starts_with("node:"));
+        let mut slot: Option<super::gate::Slot> = None;
+        let take_slot = |slot: &mut Option<super::gate::Slot>| -> SResult<()> {
+            if slot.is_none() {
+                *slot = Some(super::gate::take(|| rt.aborted() || {
+                    let s = rt.lock();
+                    s.stopped() || s.recovery_required
+                }).ok_or_else(|| service_error("CANCELLED"))?);
+            }
+            Ok(())
+        };
         while !rt.lock().stopped() {
             // a slower decode tier with the same encoder is not a new attempt
             if !tier_retry {
@@ -1315,6 +1375,13 @@ impl Service {
                 if d != 0 { Some(d) } else { None }
             };
             let used_tier = tiers.first().cloned();
+            if node_lane {
+                if selected.remote {
+                    slot = None;
+                } else {
+                    take_slot(&mut slot)?;
+                }
+            }
             let fallback = if from_node { Some(self.take_fallback_slot(rt)?) } else { None };
             let encoded = self.run_child(rt, &id, &EncodeRequest { source, target: &reserved.path, codec: &codec, encoder: &selected, bitrate, quality: quality.as_deref(), duration_us, hold_frames, smallest, keep_order, decode: used_tier.as_ref().map(|t| t.1.as_slice()), lane_id: lane.map(|l| l.id.as_str()) });
             drop(fallback);
@@ -1396,6 +1463,9 @@ impl Service {
             Self::compose_into(rt, &id, &adopted_own);
             timing.mark("metadata");
             self.item_patch(rt, &id, vec![], vec![("state", JobState::Verifying.into()), ("activeItemId", json!(id))])?;
+            if node_lane {
+                take_slot(&mut slot)?;
+            }
             // Encoded on another server: its pictures must match the original's
             // before anything else is checked or saved (unless the node is trusted)
             let node_id = selected.device.as_ref().map(|d| d.id.clone()).unwrap_or_default();

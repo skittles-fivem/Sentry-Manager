@@ -54,13 +54,15 @@ const ACCEPTED = [
   // accepted 2026-11-22: the owner asked for maxParallel (PORT_PLAN.md "Known differences")
   ['GET /api/can/logs/ping', /^body\.maxParallel$/, 'maxParallel is new (the CAN Bridge asked for it): Node never answered it']
 ];
-
 // Routes added after the Node server: the Node answers cannot hold them, so each is checked here
 // against what it must answer, with the reason it was added (docs/api-contract.md "Routes added
 // since the Node server"). A failed check fails the run as a differing route does.
 const ADDED = [
   ['GET /api/changelog', "What's new (2026-11): the changelog the image carries, read-only, for any signed-in account, and the builds this account has not been shown"],
-  ['POST /api/changelog/seen', "What's new (2026-11): records, in the account's record, the newest build whose changes the account has seen"]
+  ['POST /api/changelog/seen', "What's new (2026-11): records, in the account's record, the newest build whose changes the account has seen"],
+  // accepted 2026-11-29: the owner asked for Settings > System > Background work > Low memory
+  ['GET /api/settings/low-memory', 'Low memory (2026-11): whether it is on (off by default, so the app runs as it always did), the counts it changes and the memory in use now; admins only'],
+  ['PUT /api/settings/low-memory', 'Low memory (2026-11): { on } turns it on or off (admins only, audited); 400 for anything but true or false']
 ];
 
 /** The added routes' checks: { route: [problem...] }, empty lists when they answer as they must. */
@@ -96,6 +98,24 @@ async function checkAdded(server, password) {
     if (json(r3)?.seen !== newest) fail('POST /api/changelog/seen', 'an older build moved it back');
     const v4 = json(await c.request('GET', '/api/changelog'));
     if (v4?.seen !== newest || (v4.unseen || []).length) fail('GET /api/changelog', `after seen ${newest}: seen ${v4?.seen}, unseen ${JSON.stringify(v4?.unseen)}`);
+    // Low memory: admins only, off on a fresh server, and turning it on and off again leaves the
+    // work limits answering as they did
+    const L = '/api/settings/low-memory';
+    const a0 = await anon.request('GET', L);
+    if (a0.status !== 401) fail(`GET ${L}`, `signed out: ${a0.status}, not 401`);
+    const l1 = await c.request('GET', L);
+    const lv = json(l1);
+    if (l1.status !== 200 || lv?.on !== false) fail(`GET ${L}`, `a fresh server: ${l1.status} on ${lv?.on}, not off`);
+    if (!lv?.counts?.scrubPreviews || !lv?.counts?.thumbnails || !lv?.counts?.conversions || typeof lv?.memory?.appBytes !== 'number') fail(`GET ${L}`, `not its shape: ${l1.body}`);
+    const wl0 = (await c.request('GET', '/api/settings/work-limits')).body.toString('utf8');
+    const lbad = await c.request('PUT', L, { body: { on: 'yes' } });
+    if (lbad.status !== 400) fail(`PUT ${L}`, `on "yes": ${lbad.status}, not 400`);
+    const lon = await c.request('PUT', L, { body: { on: true } });
+    if (lon.status !== 200 || json(lon)?.on !== true) fail(`PUT ${L}`, `on: ${lon.status} ${lon.body}`);
+    const loff = await c.request('PUT', L, { body: { on: false } });
+    if (loff.status !== 200 || json(loff)?.on !== false) fail(`PUT ${L}`, `off: ${loff.status} ${loff.body}`);
+    const wl1 = (await c.request('GET', '/api/settings/work-limits')).body.toString('utf8');
+    if (wl1 !== wl0) fail(`PUT ${L}`, 'the work limits answer differently after it was turned on and off');
   } catch (e) {
     for (const [k] of ADDED) if (!out[k].length) fail(k, `could not be asked: ${e.message}`);
   } finally {
@@ -112,7 +132,7 @@ const AREAS = [
   ['can', / \/api\/(can\/|sentryusb|vehicles\/:id\/sentry-usb)/],
   ['ops', / \/(metrics|api\/(notification|notifications|health|snapshots|metrics|stats|system|support-bundle|reports|settings\/power|vehicles\/:id\/savings-by-month|updates))/],
   ['ui', / \/api\/(ui-packs|exports|vehicles\/:id\/exports|dashboards|settings$|settings\/appearance)/],
-  ['viewer', / \/api\/(telemetry|scrub|speeds|places|settings\/work-limits|studio|media|vehicles\/:id\/(speeds|moments|driving|event-map|drives|archive-gaps))/],
+  ['viewer', / \/api\/(telemetry|scrub|speeds|places|settings\/(work-limits|low-memory)|studio|media|vehicles\/:id\/(speeds|moments|driving|event-map|drives|archive-gaps))/],
   ['footage', / \/api\/(vehicles|bin|stars)/]
 ];
 /**
