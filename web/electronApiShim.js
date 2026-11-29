@@ -324,7 +324,27 @@
     installAndRestart: async () => ({ success: false }),
     skipUpdate: async () => ({ success: true }),
     exitApp: async () => ({ success: false }),
-    getChangelog: async () => null,
+    // What's new from the server's changelog (GET /api/changelog), in the
+    // shape the Studio's update and changelog windows read; null when it
+    // cannot be read
+    getChangelog: async () => {
+      try {
+        const res = await fetch('/api/changelog', { credentials: 'same-origin', headers: { 'X-Requested-With': 'sentry-six-manager' } });
+        if (!res.ok) return null;
+        const v = await res.json();
+        const kind = { new: 'feature', improved: 'improvement', fixed: 'fix', security: 'security' };
+        return {
+          versions: (Array.isArray(v?.builds) ? v.builds : []).map((b) => ({
+            version: Number.isSafeInteger(b.build) ? String(b.build) : 'next',
+            date: b.date || '',
+            title: String(b.title || ''),
+            changes: (b.changes || []).map((c) => ({ type: kind[c.type] || 'improvement', description: String(c.text || '') }))
+          }))
+        };
+      } catch {
+        return null;
+      }
+    },
     getUpdateChannel: async () => 'stable',
     setUpdateChannel: async () => ({ success: false }),
     devOpenDevTools: async () => {}, devResetSettings: async () => {}, devForceLatestVersion: async () => {}, devSetOldVersion: async () => {},

@@ -1,0 +1,235 @@
+{
+  "about": "What changed in each published build of Sentry Six Manager, newest first. CHANGELOG.md is made from this file (node tools/changelog/changelog.js write), the app's What's new reads it, and each GitHub Release takes its notes from it. The waiting entry is \"build\": \"next\": the Image workflow gives it its run number when it publishes from main. Types: new, improved, fixed, security. docs/updates.md says how to add an entry.",
+  "builds": [
+    {
+      "build": "next",
+      "title": "Faster and lighter, part two, and What's new",
+      "changes": [
+        { "type": "new", "text": "After an update, a What's new window lists what changed since you last looked. Settings → Updates has a Changelog link that opens it any time." },
+        { "type": "improved", "text": "Database snapshots no longer hold up the app while they are taken." },
+        { "type": "improved", "text": "A big conversion job's progress and live updates cost a fraction of what they did." },
+        { "type": "improved", "text": "Footage scans sort their files without a second copy of every path, so they need less memory." },
+        { "type": "improved", "text": "Flux and Aurora fetch each page's code the first time you open it, so they start faster." }
+      ]
+    },
+    {
+      "build": 172,
+      "date": "2026-11-28",
+      "commit": "f37442398017f991dc3e36756778ec4399b96d0c",
+      "title": "About 150 fixes, and the app is faster and lighter",
+      "changes": [
+        { "type": "improved", "text": "Faster everywhere: pages are made once and kept compressed, and the footage lists, day lists, scans and video playback do much less work for each request." },
+        { "type": "improved", "text": "Uses less memory and every CPU core: more threads for the pages on machines with many cores, background work at a lower priority, and freed memory handed back after each scan." },
+        { "type": "improved", "text": "A change to a conversion job of 40,000 clips takes about 10 ms instead of 80 ms, and the next automatic job starts as soon as the last one ends." },
+        { "type": "fixed", "text": "One failed request or job no longer stops the whole app and its conversions." },
+        { "type": "fixed", "text": "Encoder: a short clip is shown encoding; before, it could start and finish between two updates without ever showing." },
+        { "type": "fixed", "text": "Encoder after a crash: leftover ffmpeg runs end with the app, a damaged job file no longer fills the data disk, and Cancel stops a stuck encode within 30 seconds." },
+        { "type": "fixed", "text": "Encoder replace mode: the original is never removed before its copy is fully read, and a rollback puts the original back." },
+        { "type": "fixed", "text": "Recycle Bin: a restore that fails says why, never puts a file back over another one, and the item stays listed." },
+        { "type": "fixed", "text": "Stars: removing a star never unprotects a recording you protected by hand." },
+        { "type": "fixed", "text": "Live updates reconnect by themselves and every interface catches up afterwards; a browser that stops reading is dropped instead of piling up." },
+        { "type": "fixed", "text": "A network share that stops answering no longer hangs the checks, Sentry USB transfers, Space saved, CAN work or shutting down." },
+        { "type": "fixed", "text": "Every outside tool (ffmpeg, ffprobe, the GPU tools, mounting) has a time limit, so a stuck one never freezes the server." },
+        { "type": "fixed", "text": "Server stats no longer hang on the evening before a daylight-saving change, or when a job ends while they are taken." },
+        { "type": "fixed", "text": "All interfaces: a save, restore or dismiss that failed now says so, and two quick saves of one setting both stay." },
+        { "type": "fixed", "text": "The Sentry Six interface loads again on older phones." },
+        { "type": "security", "text": "A cleanup policy change that deletes more, or a run that empties the Recycle Bin, asks for your password again, and is written to the audit log." },
+        { "type": "security", "text": "Two-step sign-in codes sent all at once get five tries in all, and a recovery code works only once." },
+        { "type": "security", "text": "A CAN upload without a valid token is refused before anything is read, and share write tests never write through a link." },
+        { "type": "security", "text": "Running out of open files, or many idle connections, no longer stops the app or locks everyone out." }
+      ]
+    },
+    {
+      "build": 170,
+      "date": "2026-11-25",
+      "commit": "db1dbb6ffe224865056b8c4c8e664a94a874a86c",
+      "title": "A safer encoder tidy-up",
+      "changes": [
+        { "type": "improved", "text": "Replace mode tidies away BACKUP- and TEMP- files an earlier replace left behind." },
+        { "type": "fixed", "text": "The tidy-up finds the right folder through bind, merged and network mounts, and only bins an original beside a checked copy." },
+        { "type": "fixed", "text": "The arm64 image builds again." }
+      ]
+    },
+    {
+      "build": 168,
+      "date": "2026-11-25",
+      "commit": "7682b51f867d51859b9ba1271aefd0309c808d22",
+      "title": "CAN logs come back when footage needs them",
+      "changes": [
+        { "type": "fixed", "text": "A CAN log deleted because no clip matched it is asked for again once a clip covers it." },
+        { "type": "fixed", "text": "The newest CAN log of a key now covers the time up to the end its own notes give." }
+      ]
+    },
+    {
+      "build": 167,
+      "date": "2026-11-24",
+      "commit": "78b65684146e01fc66e5ceb44bed86e8a3a9ee11",
+      "title": "Clearer encoder reasons",
+      "changes": [
+        { "type": "improved", "text": "Every clip skipped because its source changed says why, in the log and on the Encoder page." },
+        { "type": "fixed", "text": "The hard-link reason says the clip has a second name, not that it just got one." }
+      ]
+    },
+    {
+      "build": 166,
+      "date": "2026-11-24",
+      "commit": "b8c001da1bb7adc2857e4a497566df27b56e0c36",
+      "title": "The encoder says why it skipped a clip",
+      "changes": [
+        { "type": "improved", "text": "Every clip skipped for an unsafe owner or path says why, in the log and on the page." },
+        { "type": "improved", "text": "A reason you closed says how to see it again, and a failed clip's long path wraps instead of running off the page." }
+      ]
+    },
+    {
+      "build": 165,
+      "date": "2026-11-23",
+      "commit": "f61585a49ce375de1f161d33c8fa9d09b05620cc",
+      "title": "Deleted CAN logs stay deleted",
+      "changes": [
+        { "type": "fixed", "text": "CAN logs you delete here are not sent again by the CAN Bridge." },
+        { "type": "improved", "text": "Your own CAN log deletes are for good and logged as yours; nothing is guessed without a car." },
+        { "type": "improved", "text": "A CAN upload that would be refused is answered before its data is sent." }
+      ]
+    },
+    {
+      "build": 164,
+      "date": "2026-11-22",
+      "commit": "c6a0ec1b24975144c64e15569e1a0d734cbd372a",
+      "title": "More accurate CAN upload status",
+      "changes": [
+        { "type": "improved", "text": "The CAN upload status shows each log's check, and a failed log is replaced when the bridge sends it again." },
+        { "type": "fixed", "text": "A log stays pending while the log before it is still being checked." },
+        { "type": "new", "text": "The CAN Bridge can ask how many uploads it may send at once." }
+      ]
+    },
+    {
+      "build": 163,
+      "date": "2026-11-22",
+      "commit": "122caeb7b2cf19f1563f2202172468066436f0f0",
+      "title": "A clear answer when the CAN port is busy",
+      "changes": [
+        { "type": "improved", "text": "When too many connections are open, the CAN Bridge is told to try again in 5 seconds instead of being cut off; a bridge with its token may open up to 32." }
+      ]
+    },
+    {
+      "build": 162,
+      "date": "2026-11-21",
+      "commit": "ea197ff79d54fc248230e68c68c997289df88eed",
+      "title": "Upload fixes",
+      "changes": [
+        { "type": "fixed", "text": "CAN Bridge uploads no longer fail until the app is restarted." },
+        { "type": "fixed", "text": "A large interface pack uploaded over a slow link no longer stops after 10 minutes." },
+        { "type": "improved", "text": "The Thumbnails limit in Settings says it covers the Studio clip previews too." }
+      ]
+    },
+    {
+      "build": 161,
+      "date": "2026-11-21",
+      "commit": "d95ccb8da7b61ef7a9f0aa8914d5cb4acd72b4f0",
+      "title": "Release checks fixed",
+      "changes": [
+        { "type": "fixed", "text": "Behind the scenes: the checks every release must pass work on any day, not only the day they were recorded." }
+      ]
+    },
+    {
+      "build": 160,
+      "date": "2026-11-19",
+      "commit": "7ba1ca3e68297f9f0b10bc7a07e5b8629afa479a",
+      "title": "Downloads count retries",
+      "changes": [
+        { "type": "fixed", "text": "Behind the scenes: the downloads count on the project page tries again after a GitHub server error." }
+      ]
+    },
+    {
+      "build": 159,
+      "date": "2026-11-19",
+      "commit": "be63c8cd0655f4d12a5716e75194c908f9a6a2a8",
+      "title": "Always ffmpeg 8",
+      "changes": [
+        { "type": "improved", "text": "The image always ships ffmpeg 8; a build with an older or unknown ffmpeg is stopped before it is published." }
+      ]
+    },
+    {
+      "build": 158,
+      "date": "2026-11-19",
+      "commit": "b7b9706b0e52acbbc38438d0e17ef3ae5000b53c",
+      "title": "Rust server polish",
+      "changes": [
+        { "type": "fixed", "text": "The Viewer map's street tiles load again." },
+        { "type": "improved", "text": "Footage you are watching is read first, and thumbnails and clip strips share one work limit." },
+        { "type": "improved", "text": "Updating from an older build keeps the clips' codecs instead of reading every clip again." },
+        { "type": "improved", "text": "In the Viewer, a collapsed clip list is only its arrow, and the camera labels are evenly spaced." },
+        { "type": "fixed", "text": "A database error shows as an error, never as a silent default, a sign-out or a false success." },
+        { "type": "fixed", "text": "A converter run past its time limit is stopped with everything it started, and never holds its job." }
+      ]
+    },
+    {
+      "build": 157,
+      "date": "2026-11-19",
+      "commit": "9c5fb2aba5a294d2892a244433dbd1530e65c0b2",
+      "title": "The old Node server is gone",
+      "changes": [
+        { "type": "improved", "text": "The old Node server and its converter were removed: the Rust server does everything, with the Node server's answers kept as the reference it is checked against." },
+        { "type": "improved", "text": "Behind the scenes: the release checks run on the same ffmpeg the reference answers were recorded with." }
+      ]
+    },
+    {
+      "build": 153,
+      "date": "2026-11-18",
+      "commit": "e1ffe538276d2dfc1f8b50790b433eb281a6bc6f",
+      "title": "The server, rewritten in Rust",
+      "changes": [
+        { "type": "new", "text": "The whole server now runs in Rust: the same pages and the same features, in about a third of the memory." },
+        { "type": "new", "text": "Encoder: Smallest (CPU only), an opt-in profile that makes the smallest files." },
+        { "type": "improved", "text": "Whole clips download faster, and the telemetry overlay matches the picture shown." },
+        { "type": "improved", "text": "Freed memory is handed back to the system every minute." }
+      ]
+    },
+    {
+      "build": 152,
+      "date": "2026-11-16",
+      "commit": "056066858af4637627f9fdbf49c5af8767f0d07b",
+      "title": "Stream Deck works with your own certificate",
+      "changes": [
+        { "type": "fixed", "text": "The Stream Deck plugin reaches a server that uses its own certificate (it is trusted by a pin in the link)." },
+        { "type": "new", "text": "Stream Deck stats for the battery and powertrain coolant temperatures." }
+      ]
+    },
+    {
+      "build": 151,
+      "date": "2026-11-16",
+      "commit": "d30853c754d72e3087a36c37cbd0a32a360db681",
+      "title": "Live car stats on a Stream Deck",
+      "changes": [
+        { "type": "new", "text": "Sentry Six CAN Stats, a Stream Deck plugin: paste the link from the CAN Nerd panel into a key and pick a stat (speed, battery, temperatures, tires)." }
+      ]
+    },
+    {
+      "build": 147,
+      "date": "2026-11-14",
+      "commit": "f8ae2e681a8fb9ff55321f31fbc94e333d5105b2",
+      "title": "Credits",
+      "changes": [
+        { "type": "improved", "text": "The credits say Sentry Six Manager is built on Sentry Studio, and that skittles turned it into the server app." }
+      ]
+    },
+    {
+      "build": 145,
+      "date": "2026-11-14",
+      "commit": "d462366f299040429709fe7dc0f499a1b379015b",
+      "title": "License",
+      "changes": [
+        { "type": "improved", "text": "Sentry Six Manager is licensed under PolyForm Noncommercial 1.0.0, as Sentry USB is." }
+      ]
+    }
+  ],
+  "notPublished": [
+    { "build": 171, "why": "Built, but a check failed before it was published; its changes came out in build 172." },
+    { "build": 169, "why": "The arm64 image did not build; its changes came out in build 170." },
+    { "build": 156, "why": "A check failed; its changes came out in build 157." },
+    { "build": 155, "why": "A check failed; its changes came out in build 157." },
+    { "build": 154, "why": "A check failed; its changes came out in build 157." },
+    { "build": 150, "why": "Replaced by build 151 before it finished." },
+    { "build": 146, "why": "Replaced by build 147 before it finished." }
+  ]
+}

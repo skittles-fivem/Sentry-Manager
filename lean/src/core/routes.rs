@@ -666,6 +666,9 @@ pub fn register(r: &mut Router) {
     r.get("/api/logs/search", logs_search);
     r.get("/api/jobs", jobs);
     r.post("/api/jobs/clear", jobs_clear);
+    // added after the Node server (tools/contract/frozen.js ADDED): What's new
+    r.get("/api/changelog", super::changelog::get);
+    r.post("/api/changelog/seen", super::changelog::seen);
 }
 
 #[cfg(test)]

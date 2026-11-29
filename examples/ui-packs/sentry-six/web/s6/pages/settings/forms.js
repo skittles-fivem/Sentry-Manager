@@ -146,10 +146,12 @@ export function forms(page, ctx) {
     const tip = bl.buildTip(cur, u.tag);
     const running = `<span${tip ? ` title="${esc(tip)}"` : ''}>${esc(bl.buildText(cur))}${u.tag && u.tag !== 'latest' ? ` (${esc(u.tag)})` : ''}</span>`;
     const how = '<code>docker compose pull &amp;&amp; docker compose up -d</code>';
+    const changelogButton = '<button class="btn" id="upd-changelog" type="button">Changelog</button>';
     if (!u.enabled) {
       return `<div class="card" data-section="updates"><h2>Updates</h2>
         <p>${u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how} where you set up Sentry Six Manager.` : 'This copy was built from source. To update it, build the image again from the new code.'}</p>
-        <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd></dl></div>`;
+        <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd></dl>
+        <div class="form-actions">${changelogButton}</div></div>`;
     }
     const l = u.latest;
     const latest = l
@@ -163,7 +165,7 @@ export function forms(page, ctx) {
       <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd>
         <dt>Newest</dt><dd${l ? ' class="mono"' : ''}>${latest}${u.checkedAt ? ` <span class="muted">(checked ${when(u.checkedAt)})</span>` : ''}</dd></dl>
       ${u.updateAvailable ? `<div class="note green">${behind ? `${esc(behind)}.` : 'An update is available.'}</div>` : ''}
-      <div class="form-actions"><button class="btn" id="upd-check" type="button">Check now</button></div></div>`;
+      <div class="form-actions"><button class="btn" id="upd-check" type="button">Check now</button>${changelogButton}</div></div>`;
   }
   function securityCard(sec) {
     const tls = sec.tls || {};
@@ -474,6 +476,9 @@ export function forms(page, ctx) {
         };
       }
     }
+    const changelog = $('upd-changelog');
+    if (changelog)
+      changelog.onclick = async () => (await import('../../whatsnew.js')).openWhatsNew();
     const check = $('upd-check');
     if (check) {
       check.onclick = async () => {

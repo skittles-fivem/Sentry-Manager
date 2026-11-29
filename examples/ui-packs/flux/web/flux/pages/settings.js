@@ -4,6 +4,7 @@ import { esc, api, upload, state, current, setVehicle, loadVehicles, bytes, isoi
 import { carModelFields, wireCarModel, readCarModel } from '/web/carModelField.js';
 import { buildText, buildTip, behindText, latestText, latestTip } from '/web/buildLabel.js';
 import { seg, wireSeg, chip } from '../ui.js';
+import { openChangelog } from '../whatsnew.js';
 // Nodes is a section here (#/settings/nodes; #/nodes opens it): its page module as it was, taken down with Settings.
 import nodesPage from './nodes.js';
 
@@ -252,7 +253,9 @@ async function updates(box) {
     ${behind ? `<p class="small">${esc(behind)}.</p>` : ''}
     <dl class="kv"><dt>running</dt><dd class="mono" title="${esc(buildTip(cur, u.tag))}">${esc(running)}</dd>${u.image ? `<dt>image</dt><dd class="mono">${esc(u.image)}</dd>` : ''}
       ${u.enabled ? `<dt>newest</dt><dd class="mono"${l && latestTip(l) ? ` title="${esc(latestTip(l))}"` : ''}>${l ? esc(latestText(l)) : esc(u.error || 'not checked yet')}</dd><dt>checked</dt><dd>${esc(isoish(u.checkedAt))}</dd>` : ''}</dl>
-    ${u.enabled ? `<div class="row-actions"><button class="btn" type="button" id="upd-check">${icon('refresh')}Check now</button></div>` : ''}</section>`;
+    <div class="row-actions">${u.enabled ? `<button class="btn" type="button" id="upd-check">${icon('refresh')}Check now</button>` : ''}<button class="btn" type="button" id="upd-log">${icon('bolt')}Changelog</button></div></section>`;
+  // every build's changes, any time (the window that comes up once after an update)
+  box.querySelector('#upd-log').addEventListener('click', openChangelog);
   box.querySelector('#upd-check')?.addEventListener('click', (e) => busy(e.currentTarget, async () => {
     const out = await api('/api/updates/check', { body: {} });
     toast(out.error || (out.updateAvailable ? 'An update is available.' : 'This is the newest version.'), out.error ? 'bad' : 'ok');
