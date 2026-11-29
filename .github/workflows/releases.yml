@@ -1,0 +1,59 @@
+name: Releases
+
+# Run by hand only (Actions > Releases > Run workflow): makes the GitHub
+# Release of every published build in changelog.json that has none yet,
+# tagged build-N at the commit the build was made from (its "commit"), with
+# only that build's changes. It never changes or removes a release that is
+# there, and never builds or publishes an image. The Image workflow makes
+# each new build's release by itself; this is for the builds from before
+# that, and for one whose release failed.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: releases
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: The missing releases, oldest first
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          node tools/changelog/changelog.js check
+          # build number and commit of each published build, oldest first
+          node -e 'for (const e of require("./changelog.json").builds.filter((e) => Number.isSafeInteger(e.build) && e.commit).reverse()) console.log(e.build, e.commit)' > builds.txt
+          made=0
+          while read -r n sha; do
+            if gh release view "build-$n" >/dev/null 2>&1; then echo "build-$n: there already"; continue; fi
+            if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then echo "::warning::build-$n: commit $sha is not in this repository"; continue; fi
+            node tools/changelog/changelog.js release "$n" > release.json
+            node -e 'const r = require("./release.json"); require("fs").writeFileSync("notes.md", r.body + "\n"); require("fs").writeFileSync("title.txt", r.title)'
+            gh release create "build-$n" --target "$sha" --title "$(cat title.txt)" --notes-file notes.md --latest=false
+            git fetch -q origin "refs/tags/build-$n:refs/tags/build-$n" || true
+            echo "build-$n: made"
+            made=$((made + 1))
+          done < builds.txt
+          # the newest build's release is the one marked Latest
+          newest="$(gh release list --limit 200 --json tagName --jq '.[].tagName' | sed -n 's/^build-\([0-9]\+\)$/\1/p' | sort -n | tail -n 1)"
+          if [ -n "$newest" ]; then gh release edit "build-$newest" --latest; fi
+          echo "::notice::$made release(s) made; build-${newest:-none} is the latest"

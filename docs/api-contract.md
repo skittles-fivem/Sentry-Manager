@@ -43,6 +43,20 @@ None.
 | DELETE | `/node/v1/jobs/:id` | node-token | server/nodeWorker.js:714 | other programs |
 | GET | `/node/v1/jobs/:id/output` | node-token | server/nodeWorker.js:718 | other programs |
 
+## Routes added since the Node server
+
+These are not in `api-contract.json` (which lists the Node server's 196
+routes) and have no frozen Node answer; `tools/contract/frozen.js` (`ADDED`)
+checks each one live against what it must answer and fails the run when it
+does not.
+
+| Route | Access | Why it was added |
+| --- | --- | --- |
+| `GET /api/changelog` | signed in (viewers too) | What's new: the changelog the image carries (`changelog.json`), read-only, as `{ current, seen, unseen, builds }`, newest first. `unseen` are the builds this account has not been shown: those newer than the last it saw, or this build's alone before the first. |
+| `POST /api/changelog/seen` | signed in (viewers too) | `{ build }`: records, in the account's record, the newest build whose changes the account has seen (it never goes back). 400 for a build that is not one. |
+| `GET /api/settings/low-memory` | admins | Low memory (Settings > System > Background work): `{ on, counts: { scrubPreviews: { normal, low }, thumbnails: { normal, low }, conversions: { low } }, memory: { appBytes, childrenBytes, children, ffmpeg } }`. Off by default, and while off the app runs exactly as before. `memory` is this app and every process it started (proportional share, Pss), now. |
+| `PUT /api/settings/low-memory` | admins | `{ on: true \| false }`: turns it on or off, saved in the `low-memory` setting and written to the audit log; 400 for anything else. It applies at the next scrub preview, thumbnail or conversion clip. |
+
 ## Live updates
 
 ### `/api/events`

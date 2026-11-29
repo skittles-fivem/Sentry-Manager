@@ -2461,7 +2461,8 @@
     if (!u.enabled) {
       return `<div class="card" data-section="updates"><h2>Updates</h2>
         <p>${u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how} where you set up Sentry Six Manager.` : 'This copy was built from source. To update it, build the image again from the new code.'}</p>
-        <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd></dl></div>`;
+        <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd></dl>
+        <div class="form-actions"><button class="btn" id="upd-changelog" type="button">Changelog</button></div></div>`;
     }
     const l = u.latest;
     const latest = l ? `<span${bl.latestTip(l) ? ` title="${esc(bl.latestTip(l))}"` : ''}>${esc(bl.latestText(l))}</span>` : u.error ? esc(u.error) : 'not checked yet';
@@ -2471,7 +2472,7 @@
       <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd>
         <dt>Newest</dt><dd${l ? ' class="mono"' : ''}>${latest}${u.checkedAt ? ` <span class="muted">(checked ${when(u.checkedAt)})</span>` : ''}</dd></dl>
       ${u.updateAvailable ? `<div class="note green">${behind ? `${esc(behind)}.` : 'An update is available.'}</div>` : ''}
-      <div class="form-actions"><button class="btn" id="upd-check" type="button">Check now</button></div></div>`;
+      <div class="form-actions"><button class="btn" id="upd-changelog" type="button">Changelog</button><button class="btn" id="upd-check" type="button">Check now</button></div></div>`;
   }
 
   // Settings > Interface: the built-in interface or a pack of the owner's own
@@ -2761,6 +2762,7 @@
         };
       }
     }
+    if ($('upd-changelog')) $('upd-changelog').onclick = () => openChangelog();
     const check = $('upd-check');
     if (check) {
       check.onclick = async () => {
@@ -2785,6 +2787,83 @@
         toast(err.message, true);
       }
     };
+  }
+
+  // ---------- What's new (web/changelog.js) ----------
+  // One window for both: after an update (the builds this account has not
+  // been shown, once) and Settings > Updates > Changelog (every build, any time).
+  let whatsNewDlg = null;
+  let whatsNewBack = null;
+  function whatsNewDialog() {
+    if (whatsNewDlg) return whatsNewDlg;
+    const dlg = document.createElement('dialog');
+    dlg.className = 'wn';
+    dlg.setAttribute('aria-labelledby', 'wn-title');
+    dlg.innerHTML = `<div class="wn-head"><h2 id="wn-title">What's new</h2>
+      <button class="btn ghost wn-x" type="button" aria-label="Close"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
+      <div class="wn-body"></div>
+      <div class="form-actions wn-foot"><button class="btn solid" type="button">Close</button></div>`;
+    dlg.querySelectorAll('.wn-x, .wn-foot .btn').forEach((b) => { b.onclick = () => dlg.close(); });
+    // a click on the dimmed page around it closes it too
+    dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
+    // Tab goes round inside it, never out to the browser's bar
+    dlg.addEventListener('keydown', (e) => {
+      if (e.key !== 'Tab') return;
+      const all = [...dlg.querySelectorAll('button:not(:disabled), [href]')];
+      const edge = e.shiftKey ? all[0] : all[all.length - 1];
+      if (document.activeElement === edge || !dlg.contains(document.activeElement)) {
+        e.preventDefault();
+        (e.shiftKey ? all[all.length - 1] : all[0]).focus();
+      }
+    });
+    // (Escape closes it by itself) back to what opened it
+    dlg.addEventListener('close', () => {
+      const back = whatsNewBack;
+      whatsNewBack = null;
+      if (back?.isConnected) back.focus();
+    });
+    document.body.append(dlg);
+    whatsNewDlg = dlg;
+    return dlg;
+  }
+  function openWhatsNew(title, bodyHtml) {
+    const dlg = whatsNewDialog();
+    dlg.querySelector('#wn-title').textContent = title;
+    const body = dlg.querySelector('.wn-body');
+    body.innerHTML = bodyHtml;
+    body.scrollTop = 0;
+    if (!dlg.open) {
+      whatsNewBack = document.activeElement;
+      dlg.showModal();
+    }
+    dlg.querySelector('.wn-x').focus();
+    return body;
+  }
+  // each build: "Build 173 · Nov 30, 2026", its title, then its changes by kind
+  // (the kind as words, its mark only for the eye)
+  function whatsNewHtml(cl, builds) {
+    if (!builds.length) return '<p>No changes are listed yet.</p>';
+    const tone = { new: 'green', improved: 'blue', fixed: 'violet', security: 'amber' };
+    return builds.map((b) => {
+      const day = cl.changelogDate(b.date);
+      return `<section class="wn-build"><h3>${esc(cl.buildHeading(b))}${day ? ` <span class="wn-date">${esc(day)}</span>` : ''}</h3>
+        ${b.title ? `<p class="wn-sum">${esc(b.title)}</p>` : ''}
+        ${cl.groupChanges(b).map((g) => `<h4 class="wn-kind"><span class="chip ${tone[g.type] || ''}"><span aria-hidden="true">${esc(g.mark)}</span> ${esc(g.label)}</span></h4>
+          <ul>${g.items.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>`).join('')}</section>`;
+    }).join('');
+  }
+  // Settings > Updates > Changelog: every build, read now
+  async function openChangelog() {
+    const body = openWhatsNew('Changelog', '<p class="muted" role="status">Reading the changelog…</p>');
+    try {
+      const cl = await import('/web/changelog.js');
+      const { builds } = await cl.loadChangelog();
+      if (whatsNewDlg.open) body.innerHTML = whatsNewHtml(cl, builds);
+    } catch (err) {
+      if (!whatsNewDlg.open) return;
+      body.innerHTML = `<p role="alert">${esc(err?.message || 'The changelog could not be read.')}</p><div class="form-actions" style="justify-content:flex-start"><button class="btn" type="button" data-retry>Try again</button></div>`;
+      body.querySelector('[data-retry]').onclick = () => openChangelog();
+    }
   }
 
   // Phones show each table row as a stacked block; the cells carry their column name.
@@ -2956,6 +3035,8 @@
     if (LOGS_HASH.test(location.hash)) revealUntil = Date.now() + 8000;
     render();
     connect();
+    // after an update: what changed, once per account (web/changelog.js)
+    import('/web/changelog.js').then((cl) => cl.whatsNewOnce((builds) => openWhatsNew(`What's new`, whatsNewHtml(cl, builds)))).catch(() => {});
   })();
 })();
 

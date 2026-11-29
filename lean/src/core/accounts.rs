@@ -209,6 +209,25 @@ impl Accounts {
         Ok((meta_key(username), json!({ "role": role })))
     }
 
+    // ---- what's new
+    /// The newest build whose changes this account has seen (What's new), None before the first.
+    pub fn changelog_seen(&self, username: &str) -> Result<Option<u64>, DbError> {
+        Ok(self.meta(username)?.get("changelogSeen").and_then(Value::as_u64).filter(|n| *n > 0))
+    }
+
+    /// Records that this account has seen the changes up to `build` (never goes back); the newest seen.
+    pub fn set_changelog_seen(&self, username: &str, build: u64) -> Result<u64, DbError> {
+        let _one = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = self.meta(username)?;
+        let was = m.get("changelogSeen").and_then(Value::as_u64).unwrap_or(0);
+        if build <= was {
+            return Ok(was);
+        }
+        m.insert("changelogSeen".into(), json!(build));
+        self.set_meta(username, &m)?;
+        Ok(build)
+    }
+
     // ---- two-step sign-in
     /// A new secret to scan or type (not on until confirmed with a code): { secret, uri }.
     pub fn start_totp(&self, username: &str) -> Result<Value, DbError> {
@@ -378,6 +397,7 @@ static VIEWER_POSTS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"^/api/dashboards$",
         r"^/api/notifications/[^/]+/(read|dismiss)$",
         r"^/api/notifications/read$",
+        r"^/api/changelog/seen$",
         r"^/api/studio/(readDir|readFile|exists|stat|thumbnail)$",
     ]
     .iter()
@@ -400,6 +420,7 @@ static VIEWER_HIDDEN: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"^/api/sentryusb/security",
         r"^/api/reports(/|$)",
         r"^/api/settings/work-limits",
+        r"^/api/settings/low-memory",
     ]
     .iter()
     .map(|r| Regex::new(r).unwrap())

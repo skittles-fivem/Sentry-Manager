@@ -54,15 +54,85 @@ const ACCEPTED = [
   // accepted 2026-11-22: the owner asked for maxParallel (PORT_PLAN.md "Known differences")
   ['GET /api/can/logs/ping', /^body\.maxParallel$/, 'maxParallel is new (the CAN Bridge asked for it): Node never answered it']
 ];
+// Routes added after the Node server: the Node answers cannot hold them, so each is checked here
+// against what it must answer, with the reason it was added (docs/api-contract.md "Routes added
+// since the Node server"). A failed check fails the run as a differing route does.
+const ADDED = [
+  ['GET /api/changelog', "What's new (2026-11): the changelog the image carries, read-only, for any signed-in account, and the builds this account has not been shown"],
+  ['POST /api/changelog/seen', "What's new (2026-11): records, in the account's record, the newest build whose changes the account has seen"],
+  // accepted 2026-11-29: the owner asked for Settings > System > Background work > Low memory
+  ['GET /api/settings/low-memory', 'Low memory (2026-11): whether it is on (off by default, so the app runs as it always did), the counts it changes and the memory in use now; admins only'],
+  ['PUT /api/settings/low-memory', 'Low memory (2026-11): { on } turns it on or off (admins only, audited); 400 for anything but true or false']
+];
+
+/** The added routes' checks: { route: [problem...] }, empty lists when they answer as they must. */
+async function checkAdded(server, password) {
+  const out = Object.fromEntries(ADDED.map(([k]) => [k, []]));
+  const fail = (k, why) => out[k].push(why);
+  const json = (r) => { try { return JSON.parse(r.body.toString('utf8')); } catch { return null; } };
+  const anon = lib.createClient({ base: server.base, ca: server.ca });
+  const c = lib.createClient({ base: server.base, ca: server.ca });
+  try {
+    const r0 = await anon.request('GET', '/api/changelog');
+    if (r0.status !== 401) fail('GET /api/changelog', `signed out: ${r0.status}, not 401`);
+    await c.login('admin', password);
+    const want = JSON.parse(fs.readFileSync(path.join(REPO, 'changelog.json'), 'utf8')).builds.filter((e) => Number.isSafeInteger(e.build));
+    const r1 = await c.request('GET', '/api/changelog');
+    const v1 = json(r1);
+    if (r1.status !== 200 || !v1) fail('GET /api/changelog', `signed in: ${r1.status}`);
+    else {
+      const known = new Set(want.map((e) => e.build));
+      // (an image's waiting entry carries its own build number: only the numbered entries are compared)
+      const got = (v1.builds || []).filter((b) => known.has(b.build));
+      const same = JSON.stringify(got) === JSON.stringify(want.map(({ build, date, title, changes }) => ({ build, date, title, changes })));
+      if (!same) fail('GET /api/changelog', 'its builds are not changelog.json\'s');
+      if (v1.seen !== null && !arg('base')) fail('GET /api/changelog', `a new account has seen ${v1.seen}`);
+      if (!Array.isArray(v1.unseen)) fail('GET /api/changelog', 'no unseen list');
+    }
+    const newest = want[0]?.build;
+    const bad = await c.request('POST', '/api/changelog/seen', { body: { build: 'x' } });
+    if (bad.status !== 400) fail('POST /api/changelog/seen', `a build that is not one: ${bad.status}, not 400`);
+    const r2 = await c.request('POST', '/api/changelog/seen', { body: { build: newest } });
+    if (r2.status !== 200 || json(r2)?.seen !== newest) fail('POST /api/changelog/seen', `seen ${newest}: ${r2.status} ${r2.body}`);
+    const r3 = await c.request('POST', '/api/changelog/seen', { body: { build: want[1]?.build } });
+    if (json(r3)?.seen !== newest) fail('POST /api/changelog/seen', 'an older build moved it back');
+    const v4 = json(await c.request('GET', '/api/changelog'));
+    if (v4?.seen !== newest || (v4.unseen || []).length) fail('GET /api/changelog', `after seen ${newest}: seen ${v4?.seen}, unseen ${JSON.stringify(v4?.unseen)}`);
+    // Low memory: admins only, off on a fresh server, and turning it on and off again leaves the
+    // work limits answering as they did
+    const L = '/api/settings/low-memory';
+    const a0 = await anon.request('GET', L);
+    if (a0.status !== 401) fail(`GET ${L}`, `signed out: ${a0.status}, not 401`);
+    const l1 = await c.request('GET', L);
+    const lv = json(l1);
+    if (l1.status !== 200 || lv?.on !== false) fail(`GET ${L}`, `a fresh server: ${l1.status} on ${lv?.on}, not off`);
+    if (!lv?.counts?.scrubPreviews || !lv?.counts?.thumbnails || !lv?.counts?.conversions || typeof lv?.memory?.appBytes !== 'number') fail(`GET ${L}`, `not its shape: ${l1.body}`);
+    const wl0 = (await c.request('GET', '/api/settings/work-limits')).body.toString('utf8');
+    const lbad = await c.request('PUT', L, { body: { on: 'yes' } });
+    if (lbad.status !== 400) fail(`PUT ${L}`, `on "yes": ${lbad.status}, not 400`);
+    const lon = await c.request('PUT', L, { body: { on: true } });
+    if (lon.status !== 200 || json(lon)?.on !== true) fail(`PUT ${L}`, `on: ${lon.status} ${lon.body}`);
+    const loff = await c.request('PUT', L, { body: { on: false } });
+    if (loff.status !== 200 || json(loff)?.on !== false) fail(`PUT ${L}`, `off: ${loff.status} ${loff.body}`);
+    const wl1 = (await c.request('GET', '/api/settings/work-limits')).body.toString('utf8');
+    if (wl1 !== wl0) fail(`PUT ${L}`, 'the work limits answer differently after it was turned on and off');
+  } catch (e) {
+    for (const [k] of ADDED) if (!out[k].length) fail(k, `could not be asked: ${e.message}`);
+  } finally {
+    anon.close();
+    c.close();
+  }
+  return out;
+}
 
 const AREAS = [
-  ['core', /^(GET|POST|PUT|PATCH|DELETE) \/(api\/(auth|accounts|security|logs|jobs|events)|healthz)/],
+  ['core', /^(GET|POST|PUT|PATCH|DELETE) \/(api\/(auth|accounts|security|logs|jobs|events|changelog)|healthz)/],
   ['converter', / \/api\/converter\//],
   ['nodes', / \/(api\/nodes|node\/v1)/],
   ['can', / \/api\/(can\/|sentryusb|vehicles\/:id\/sentry-usb)/],
   ['ops', / \/(metrics|api\/(notification|notifications|health|snapshots|metrics|stats|system|support-bundle|reports|settings\/power|vehicles\/:id\/savings-by-month|updates))/],
   ['ui', / \/api\/(ui-packs|exports|vehicles\/:id\/exports|dashboards|settings$|settings\/appearance)/],
-  ['viewer', / \/api\/(telemetry|scrub|speeds|places|settings\/work-limits|studio|media|vehicles\/:id\/(speeds|moments|driving|event-map|drives|archive-gaps))/],
+  ['viewer', / \/api\/(telemetry|scrub|speeds|places|settings\/(work-limits|low-memory)|studio|media|vehicles\/:id\/(speeds|moments|driving|event-map|drives|archive-gaps))/],
   ['footage', / \/api\/(vehicles|bin|stars)/]
 ];
 /**
@@ -238,6 +308,13 @@ async function main() {
       }
       r.answers = left;
     }
+    const added = await checkAdded(server, PASSWORD);
+    console.log('\nroutes added since the Node server:');
+    for (const [k, why] of ADDED) {
+      console.log(`${added[k].length ? 'DIFF ' : 'ok   '} ${k} (${why})`);
+      for (const p of added[k]) console.log(`      ${p}`);
+    }
+    const addedFailed = ADDED.filter(([k]) => added[k].length).length;
     const contract = JSON.parse(fs.readFileSync(path.join(REPO, 'docs', 'api-contract.json'), 'utf8'));
     const index = JSON.parse(fs.readFileSync(path.join(goldens, 'index.json'), 'utf8'));
     const rows = contract.routes.map((r) => {
@@ -263,8 +340,8 @@ async function main() {
     for (const k of lost) console.log(`  no longer compared: ${k}`);
     for (const k of gone) console.log(`  not in docs/api-contract.json any more: ${k}`);
     if (arg('json')) fs.writeFileSync(arg('json'), JSON.stringify({ rows, report }, null, 2));
-    const failed = count('different') + lost.length + gone.length;
-    console.log(`\n${failed ? 'FAIL' : 'PASS'}: ${failed ? `${count('different')} routes differ, ${lost.length + gone.length} no longer compared` : 'every compared route answers as the Node server did'}`);
+    const failed = count('different') + lost.length + gone.length + addedFailed;
+    console.log(`\n${failed ? 'FAIL' : 'PASS'}: ${failed ? `${count('different')} routes differ, ${lost.length + gone.length} no longer compared, ${addedFailed} added routes wrong` : 'every compared route answers as the Node server did'}`);
     return failed ? 1 : 0;
   } finally {
     stop();
@@ -279,4 +356,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { ACCEPTED, AREAS, areaOf, unpack, machine };
+module.exports = { ACCEPTED, ADDED, AREAS, areaOf, unpack, machine };

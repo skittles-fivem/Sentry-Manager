@@ -255,6 +255,32 @@ kbd { font-family: var(--mono); font-size: 13px; padding: 2px 7px; border-radius
 .dlg-body { color: var(--ink-2); display: grid; gap: 10px; }
 .dlg-field { margin-top: 16px; }
 .dlg-actions { display: flex; gap: 10px; justify-content: flex-end; flex-wrap: wrap; margin-top: 22px; }
+/* What's new: a glass window whose list scrolls under a fixed title and Done */
+.dlg[data-kind="whatsnew"] { width: min(660px, calc(100vw - 24px)); max-height: min(820px, calc(100dvh - 48px)); overflow: hidden; }
+.dlg[data-kind="whatsnew"][open] { display: flex; flex-direction: column; }
+.dlg[data-kind="whatsnew"] form { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; padding: 24px 24px 20px; }
+.wn-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.wn-head .win-kicker { margin-bottom: 4px; }
+.wn-head h2 { margin: 0; font-size: 30px; font-weight: 250; letter-spacing: -0.02em; outline: none; }
+.wn-close { flex: none; width: 44px; min-height: 44px; border-radius: 50%; }
+.wn-body { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 6px 4px 4px 0; color: var(--ink-2); }
+.wn-builds { list-style: none; margin: 0; padding: 0; }
+.wn-build { padding: 16px 0 18px; }
+.wn-build + .wn-build { border-top: 1px solid var(--line); }
+.wn-build h3 { font-size: 19px; font-weight: 500; color: var(--ink); margin: 0; }
+.wn-date { color: var(--ink-3); font-weight: 400; font-size: 15px; }
+.wn-title { margin: 4px 0 0; color: var(--ink-2); }
+.wn-kind { margin: 14px 0 6px; font-size: inherit; font-weight: inherit; }
+.wn-list { margin: 0; padding-left: 20px; display: grid; gap: 6px; line-height: 1.45; }
+.wn-list li::marker { color: var(--ink-3); }
+.wn-error { display: grid; gap: 12px; justify-items: start; padding: 18px 0; }
+.dlg[data-kind="whatsnew"] .dlg-actions { margin-top: 0; padding-top: 14px; border-top: 1px solid var(--line); }
+@media (max-width: 699px) {
+  .dlg[data-kind="whatsnew"] { width: calc(100vw - 16px); max-width: none; height: calc(100dvh - 16px - var(--safe-t) - var(--safe-b)); max-height: none; border-radius: 22px; }
+  .dlg[data-kind="whatsnew"] form { padding: 18px 16px calc(14px + var(--safe-b)); }
+  .wn-head h2 { font-size: 26px; }
+  .dlg[data-kind="whatsnew"] .dlg-actions .btn { flex: 1; min-height: 48px; }
+}
 .lightbox { padding: 0; border: 0; background: transparent; max-width: calc(100vw - 16px); max-height: calc(100dvh - 16px); }
 .lightbox::backdrop { background: rgba(0, 0, 0, .8); }
 .lightbox img { max-width: calc(100vw - 32px); max-height: calc(100dvh - 120px); border-radius: 14px; margin: 0 auto; }

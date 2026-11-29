@@ -15,6 +15,7 @@ pub mod lanes;
 mod recover;
 pub mod tools;
 mod work;
+mod gate;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

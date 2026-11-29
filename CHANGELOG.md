@@ -1,0 +1,258 @@
+# Changelog
+
+<!-- Made from changelog.json by `node tools/changelog/changelog.js write`; edit changelog.json, not this file. -->
+
+What changed in each published build of Sentry Six Manager, newest first. The app shows the same list under
+Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
+docs/updates.md says how updates work and how to add an entry.
+
+## Next build (waiting): Faster and lighter, part two, and What's new
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### New
+
+- After an update, a What's new window lists what changed since you last looked. Settings → Updates has a Changelog link that opens it any time.
+
+### Improved
+
+- Database snapshots no longer hold up the app while they are taken.
+- A big conversion job's progress and live updates cost a fraction of what they did.
+- Footage scans sort their files without a second copy of every path, so they need less memory.
+- Flux and Aurora fetch each page's code the first time you open it, so they start faster.
+
+## Build 172: About 150 fixes, and the app is faster and lighter
+
+_November 28, 2026_
+
+### Improved
+
+- Faster everywhere: pages are made once and kept compressed, and the footage lists, day lists, scans and video playback do much less work for each request.
+- Uses less memory and every CPU core: more threads for the pages on machines with many cores, background work at a lower priority, and freed memory handed back after each scan.
+- A change to a conversion job of 40,000 clips takes about 10 ms instead of 80 ms, and the next automatic job starts as soon as the last one ends.
+
+### Fixed
+
+- One failed request or job no longer stops the whole app and its conversions.
+- Encoder: a short clip is shown encoding; before, it could start and finish between two updates without ever showing.
+- Encoder after a crash: leftover ffmpeg runs end with the app, a damaged job file no longer fills the data disk, and Cancel stops a stuck encode within 30 seconds.
+- Encoder replace mode: the original is never removed before its copy is fully read, and a rollback puts the original back.
+- Recycle Bin: a restore that fails says why, never puts a file back over another one, and the item stays listed.
+- Stars: removing a star never unprotects a recording you protected by hand.
+- Live updates reconnect by themselves and every interface catches up afterwards; a browser that stops reading is dropped instead of piling up.
+- A network share that stops answering no longer hangs the checks, Sentry USB transfers, Space saved, CAN work or shutting down.
+- Every outside tool (ffmpeg, ffprobe, the GPU tools, mounting) has a time limit, so a stuck one never freezes the server.
+- Server stats no longer hang on the evening before a daylight-saving change, or when a job ends while they are taken.
+- All interfaces: a save, restore or dismiss that failed now says so, and two quick saves of one setting both stay.
+- The Sentry Six interface loads again on older phones.
+
+### Security
+
+- A cleanup policy change that deletes more, or a run that empties the Recycle Bin, asks for your password again, and is written to the audit log.
+- Two-step sign-in codes sent all at once get five tries in all, and a recovery code works only once.
+- A CAN upload without a valid token is refused before anything is read, and share write tests never write through a link.
+- Running out of open files, or many idle connections, no longer stops the app or locks everyone out.
+
+## Build 170: A safer encoder tidy-up
+
+_November 25, 2026_
+
+### Improved
+
+- Replace mode tidies away BACKUP- and TEMP- files an earlier replace left behind.
+
+### Fixed
+
+- The tidy-up finds the right folder through bind, merged and network mounts, and only bins an original beside a checked copy.
+- The arm64 image builds again.
+
+## Build 168: CAN logs come back when footage needs them
+
+_November 25, 2026_
+
+### Fixed
+
+- A CAN log deleted because no clip matched it is asked for again once a clip covers it.
+- The newest CAN log of a key now covers the time up to the end its own notes give.
+
+## Build 167: Clearer encoder reasons
+
+_November 24, 2026_
+
+### Improved
+
+- Every clip skipped because its source changed says why, in the log and on the Encoder page.
+
+### Fixed
+
+- The hard-link reason says the clip has a second name, not that it just got one.
+
+## Build 166: The encoder says why it skipped a clip
+
+_November 24, 2026_
+
+### Improved
+
+- Every clip skipped for an unsafe owner or path says why, in the log and on the page.
+- A reason you closed says how to see it again, and a failed clip's long path wraps instead of running off the page.
+
+## Build 165: Deleted CAN logs stay deleted
+
+_November 23, 2026_
+
+### Improved
+
+- Your own CAN log deletes are for good and logged as yours; nothing is guessed without a car.
+- A CAN upload that would be refused is answered before its data is sent.
+
+### Fixed
+
+- CAN logs you delete here are not sent again by the CAN Bridge.
+
+## Build 164: More accurate CAN upload status
+
+_November 22, 2026_
+
+### New
+
+- The CAN Bridge can ask how many uploads it may send at once.
+
+### Improved
+
+- The CAN upload status shows each log's check, and a failed log is replaced when the bridge sends it again.
+
+### Fixed
+
+- A log stays pending while the log before it is still being checked.
+
+## Build 163: A clear answer when the CAN port is busy
+
+_November 22, 2026_
+
+### Improved
+
+- When too many connections are open, the CAN Bridge is told to try again in 5 seconds instead of being cut off; a bridge with its token may open up to 32.
+
+## Build 162: Upload fixes
+
+_November 21, 2026_
+
+### Improved
+
+- The Thumbnails limit in Settings says it covers the Studio clip previews too.
+
+### Fixed
+
+- CAN Bridge uploads no longer fail until the app is restarted.
+- A large interface pack uploaded over a slow link no longer stops after 10 minutes.
+
+## Build 161: Release checks fixed
+
+_November 21, 2026_
+
+### Fixed
+
+- Behind the scenes: the checks every release must pass work on any day, not only the day they were recorded.
+
+## Build 160: Downloads count retries
+
+_November 19, 2026_
+
+### Fixed
+
+- Behind the scenes: the downloads count on the project page tries again after a GitHub server error.
+
+## Build 159: Always ffmpeg 8
+
+_November 19, 2026_
+
+### Improved
+
+- The image always ships ffmpeg 8; a build with an older or unknown ffmpeg is stopped before it is published.
+
+## Build 158: Rust server polish
+
+_November 19, 2026_
+
+### Improved
+
+- Footage you are watching is read first, and thumbnails and clip strips share one work limit.
+- Updating from an older build keeps the clips' codecs instead of reading every clip again.
+- In the Viewer, a collapsed clip list is only its arrow, and the camera labels are evenly spaced.
+
+### Fixed
+
+- The Viewer map's street tiles load again.
+- A database error shows as an error, never as a silent default, a sign-out or a false success.
+- A converter run past its time limit is stopped with everything it started, and never holds its job.
+
+## Build 157: The old Node server is gone
+
+_November 19, 2026_
+
+### Improved
+
+- The old Node server and its converter were removed: the Rust server does everything, with the Node server's answers kept as the reference it is checked against.
+- Behind the scenes: the release checks run on the same ffmpeg the reference answers were recorded with.
+
+## Build 153: The server, rewritten in Rust
+
+_November 18, 2026_
+
+### New
+
+- The whole server now runs in Rust: the same pages and the same features, in about a third of the memory.
+- Encoder: Smallest (CPU only), an opt-in profile that makes the smallest files.
+
+### Improved
+
+- Whole clips download faster, and the telemetry overlay matches the picture shown.
+- Freed memory is handed back to the system every minute.
+
+## Build 152: Stream Deck works with your own certificate
+
+_November 16, 2026_
+
+### New
+
+- Stream Deck stats for the battery and powertrain coolant temperatures.
+
+### Fixed
+
+- The Stream Deck plugin reaches a server that uses its own certificate (it is trusted by a pin in the link).
+
+## Build 151: Live car stats on a Stream Deck
+
+_November 16, 2026_
+
+### New
+
+- Sentry Six CAN Stats, a Stream Deck plugin: paste the link from the CAN Nerd panel into a key and pick a stat (speed, battery, temperatures, tires).
+
+## Build 147: Credits
+
+_November 14, 2026_
+
+### Improved
+
+- The credits say Sentry Six Manager is built on Sentry Studio, and that skittles turned it into the server app.
+
+## Build 145: License
+
+_November 14, 2026_
+
+### Improved
+
+- Sentry Six Manager is licensed under PolyForm Noncommercial 1.0.0, as Sentry USB is.
+
+## Builds that were not published
+
+A build number is the Image workflow's run number, so a run that published nothing leaves a gap:
+
+- Build 171: Built, but a check failed before it was published; its changes came out in build 172.
+- Build 169: The arm64 image did not build; its changes came out in build 170.
+- Build 156: A check failed; its changes came out in build 157.
+- Build 155: A check failed; its changes came out in build 157.
+- Build 154: A check failed; its changes came out in build 157.
+- Build 150: Replaced by build 151 before it finished.
+- Build 146: Replaced by build 147 before it finished.

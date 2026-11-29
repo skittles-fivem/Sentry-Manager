@@ -9,6 +9,7 @@ pub mod core;
 pub mod can;
 pub mod footage;
 pub mod jobs;
+pub mod low_memory;
 pub mod media;
 pub mod mp4;
 pub mod nodes;

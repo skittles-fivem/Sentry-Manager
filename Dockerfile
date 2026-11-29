@@ -81,7 +81,7 @@ ENV PORT=9000 \
     NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
 
 WORKDIR /app
-COPY version.json CRITICAL_UPDATE.txt ./
+COPY version.json CRITICAL_UPDATE.txt changelog.json ./
 # the license and the notices of what keeps its own license (NOTICE), with the code
 COPY LICENSE NOTICE ./
 COPY assets ./assets

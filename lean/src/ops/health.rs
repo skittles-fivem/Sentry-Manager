@@ -171,9 +171,9 @@ pub fn checks(ctx: &dyn OpsCtx, snapshots: Option<&Snapshots>) -> Vec<Value> {
         Ok(line) => line.find(" Copyright").map_or(line.clone(), |i| line[..i].to_string()),
         Err(e) => e.clone(),
     };
-    out.push(check("ffmpeg", "Video", "ffmpeg runs", if ff.is_ok() { "ok" } else { "bad" }, &ff_detail, if ff.is_ok() { "" } else { "The image is damaged: pull it again (docker compose pull && docker compose up -d)." }));
+    out.push(check("ffmpeg", "Video", "ffmpeg runs", if ff.is_ok() { "ok" } else { "bad" }, &ff_detail, if ff.is_ok() { "" } else { "The image is damaged: install it again (see Settings → Updates)." }));
     let fp = sys::first_line(&ctx.ffprobe_path(), &["-hide_banner", "-version"], ten);
-    out.push(check("ffprobe", "Video", "ffprobe runs", if fp.is_ok() { "ok" } else { "bad" }, fp.as_ref().err().map_or("", |e| e.as_str()), if fp.is_ok() { "" } else { "The image is damaged: pull it again." }));
+    out.push(check("ffprobe", "Video", "ffprobe runs", if fp.is_ok() { "ok" } else { "bad" }, fp.as_ref().err().map_or("", |e| e.as_str()), if fp.is_ok() { "" } else { "The image is damaged: install it again (see Settings → Updates)." }));
     let gpus = ctx.usable_gpus();
     let conv = ctx.converter();
     if !conv.ready {
@@ -400,7 +400,7 @@ mod tests {
         let open = store::list(&ctx.db(), true, 200, None).unwrap();
         let titles: Vec<&str> = open.iter().map(|n| n["title"].as_str().unwrap()).collect();
         assert!(titles.contains(&"Startup check: ffmpeg runs: spawn /nonexistent/ffmpeg ENOENT"), "{titles:?}");
-        assert_eq!(open.iter().find(|n| n["dedupeKey"] == "health:ffmpeg").unwrap()["message"], "The image is damaged: pull it again (docker compose pull && docker compose up -d).");
+        assert_eq!(open.iter().find(|n| n["dedupeKey"] == "health:ffmpeg").unwrap()["message"], "The image is damaged: install it again (see Settings → Updates).");
         assert!(ctx.logs.lock().unwrap().iter().any(|(s, l, t)| s == "health" && *l == Level::Error && t.starts_with("Startup check: ffmpeg runs (spawn")));
         // a fixed ffmpeg clears it at the next start
         *ctx.ffmpeg.lock().unwrap() = "true".into();

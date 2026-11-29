@@ -343,10 +343,13 @@ impl ImageUpdates {
     fn notify(&self) -> super::store::DbResult<()> {
         let Some(notes) = &self.notes else { return Ok(()) };
         let critical = self.critical();
+        let l = self.state.lock().unwrap()["latest"].clone();
+        let build = clean_build(&l["build"]).map(|b| format!(" (Build {b})")).unwrap_or_default();
         if truthy(&critical) {
+            let reason = critical["reason"].as_str().unwrap_or("").trim();
+            let why = if reason.is_empty() { String::new() } else { format!(" {reason}") };
             notes.raise(&Note::new("update", "critical", "Critical update: install now").key("image-update-critical").message(format!(
-                "{} To install it, run \"docker compose pull && docker compose up -d\" where you set up Sentry Six Manager (TrueNAS: see Updates in the README).",
-                critical["reason"].as_str().unwrap_or("")
+                "A newer build{build} is out and it is critical.{why} Open Settings → Updates to install it."
             )))?;
         } else {
             notes.resolve("image-update-critical")?;
@@ -354,11 +357,9 @@ impl ImageUpdates {
         if !self.update_available() {
             return notes.resolve("image-update");
         }
-        let l = self.state.lock().unwrap()["latest"].clone();
-        let build = clean_build(&l["build"]).map(|b| format!(" (Build {b})")).unwrap_or_default();
         let on = l["created"].as_str().filter(|s| !s.is_empty()).map(|c| format!(" on {}", c.chars().take(10).collect::<String>())).unwrap_or_default();
         notes.raise(&Note::new("update", "info", "An update is available").key("image-update").message(format!(
-            "A newer {} image{build} was published{on}. To install it, run \"docker compose pull && docker compose up -d\" where you set up Sentry Six Manager.",
+            "A newer {} image{build} was published{on}. Open Settings → Updates to install it.",
             self.tag.as_deref().unwrap_or("")
         )))?;
         Ok(())
@@ -577,7 +578,9 @@ mod tests {
         assert_eq!(st["latest"]["revision"], "c".repeat(40));
         assert_eq!(st["latest"]["digest"], digest(if arch() == "amd64" { '1' } else { '2' }));
         let n = store::list(&ctx.db(), true, 200, None).unwrap();
-        assert!(n[0]["message"].as_str().unwrap().contains("docker compose pull && docker compose up -d"));
+        let msg = n[0]["message"].as_str().unwrap();
+        assert!(msg.ends_with("Open Settings → Updates to install it."), "{msg}");
+        assert!(!msg.contains("compose"), "{msg}");
     }
 
     #[test]
