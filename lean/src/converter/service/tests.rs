@@ -909,6 +909,3 @@ fn a_backup_a_stopped_job_can_still_recover_is_left_to_it() {
     assert_recovered(&base, &job, "replace", &names, &before);
     fs::remove_dir_all(&base).unwrap();
 }
-
-#[path = "low_memory_tests.rs"]
-mod low_memory_tests;

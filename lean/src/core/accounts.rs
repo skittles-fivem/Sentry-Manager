@@ -420,7 +420,6 @@ static VIEWER_HIDDEN: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"^/api/sentryusb/security",
         r"^/api/reports(/|$)",
         r"^/api/settings/work-limits",
-        r"^/api/settings/low-memory",
     ]
     .iter()
     .map(|r| Regex::new(r).unwrap())

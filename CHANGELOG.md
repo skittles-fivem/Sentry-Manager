@@ -6,14 +6,13 @@ What changed in each published build of Sentry Six Manager, newest first. The ap
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
-## Next build (waiting): What's new, Low memory, and big jobs that use far less memory
+## Next build (waiting): What's new, and big jobs that use far less memory
 
 _On `release/next-update`, not published yet. It gets its build number when it is._
 
 ### New
 
 - After an update, a What's new window lists what changed since you last looked. Settings → Updates has a Changelog link that opens it any time.
-- Settings → System → Background work has a Low memory switch. When it is on, previews, pictures and conversions run one at a time, so the app and its video helpers use 3 to 4.5 times less memory while busy; they take longer. Off by default.
 
 ### Improved
 

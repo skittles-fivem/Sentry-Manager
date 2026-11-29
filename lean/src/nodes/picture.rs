@@ -306,10 +306,6 @@ pub fn decode_args(file: &Path, o: DecodeOptions, hw: &[String]) -> Vec<String> 
     if let Some(l) = o.length.filter(|l| l.is_finite() && *l > 0.0) {
         a.extend(["-t".to_string(), crate::ops::js::to_fixed(l, 3)]);
     }
-    // Low memory: a decoder on one thread (the CPU's only: the frames are the same)
-    if hw.is_empty() && crate::low_memory::on() {
-        a.extend(["-threads".to_string(), crate::low_memory::decode_threads("0").to_string()]);
-    }
     a.extend(["-i".to_string(), file.to_string_lossy().into_owned()]);
     a.extend(["-vf".to_string(), format!("scale={}:{}:flags=area,format=gray", o.width, o.height), "-frames:v".to_string(), MAX_FRAMES.to_string(), "-f".to_string(), "rawvideo".to_string(), "-".to_string()]);
     a

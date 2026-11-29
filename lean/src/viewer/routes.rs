@@ -110,8 +110,6 @@ impl Viewer {
             ["places", id] if m == Method::DELETE => self.admin(req, |v| answer(places::remove(&*v.ctx, &dec(id)))),
             ["settings", "work-limits"] if get => self.admin(req, |v| ok(v.limits.read().unwrap().view())),
             ["settings", "work-limits"] if m == Method::PUT => self.admin(req, |v| with_body(req, |b| v.set_work_limits(b))),
-            ["settings", "low-memory"] if get => self.admin(req, |v| ok(v.low_memory_view())),
-            ["settings", "low-memory"] if m == Method::PUT => self.admin(req, |v| with_body(req, |b| v.set_low_memory(b))),
             ["studio", "context"] if get => ok(studio::context(ctx)),
             ["studio", "settings"] if get => answer(studio::settings(ctx)),
             ["studio", "settings"] if post => self.admin(req, |v| with_body(req, |b| answer(studio::set_setting(&*v.ctx, b)))),
@@ -495,30 +493,6 @@ impl Viewer {
         ok(self.limits.read().unwrap().view())
     }
 
-    /// Settings > Background work > Low memory: whether it is on, the counts it changes (the
-    /// ones in force when off, and its own), and the memory in use now.
-    fn low_memory_view(&self) -> Value {
-        use crate::low_memory as lm;
-        let l = self.limits.read().unwrap();
-        json!({ "on": lm::on(),
-            "counts": { "scrubPreviews": { "normal": l.get("scrubPreviews"), "low": lm::SCRUB_PREVIEWS }, "thumbnails": { "normal": l.get("thumbnails"), "low": lm::THUMBNAILS }, "conversions": { "low": lm::CONVERSIONS } },
-            "memory": lm::usage().view() })
-    }
-
-    fn set_low_memory(&self, body: &Value) -> Res {
-        use crate::low_memory as lm;
-        let Some(on) = body.get("on").and_then(Value::as_bool) else { return error(400, "on must be true or false.") };
-        if let Err(e) = self.ctx.set_setting(lm::SETTING, json!(on)) {
-            // (not in force either: the one in force is the one kept)
-            return refused(super::ctx::failed(e));
-        }
-        if lm::on() != on {
-            lm::set(on);
-        }
-        self.ctx.audit(&format!("Low memory turned {}: {}", if on { "on" } else { "off" }, self.ctx.who()));
-        ok(self.low_memory_view())
-    }
-
     /// The place fields of a page of recordings (when places are saved), to merge into each; an
     /// error when the saved places cannot be read.
     pub fn place_tags(&self, vid: &str, page: &[&crate::inventory::Recording]) -> Result<Option<Vec<Map<String, Value>>>, String> {
@@ -607,50 +581,6 @@ mod tests {
         // readable again: the same body, cached once
         assert_eq!(bytes(call(&v, Method::GET, "/api/telemetry", &clip, &[])), body);
         assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn low_memory_is_off_until_an_admin_turns_it_on_and_is_kept() {
-        let _held = crate::low_memory::TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let car = Car::new("low-memory");
-        let v = Viewer::new(car.ctx.clone());
-        let none = Path::new("");
-        let body_of = |r: Res| serde_json::from_slice::<Value>(&bytes(r)).unwrap();
-        let put = |b: &str| v.route(&Req { method: &Method::PUT, path: "/api/settings/low-memory", query: &HashMap::new(), headers: &HeaderMap::new(), body: b.as_bytes() }).unwrap();
-        let got = body_of(call(&v, Method::GET, "/api/settings/low-memory", none, &[]));
-        assert_eq!(got["on"], json!(false));
-        let l = v.limits.read().unwrap().clone();
-        assert_eq!(got["counts"], json!({ "scrubPreviews": { "normal": l.get("scrubPreviews"), "low": 1 }, "thumbnails": { "normal": l.get("thumbnails"), "low": 1 }, "conversions": { "low": 1 } }));
-        assert!(got["memory"]["appBytes"].as_u64().unwrap() > 0);
-        for bad in ["{}", "{\"on\":\"yes\"}", "{\"on\":1}"] {
-            let r = put(bad);
-            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad}");
-            assert_eq!(body_of(r), json!({ "error": "on must be true or false." }));
-        }
-        assert!(!crate::low_memory::on());
-        // a setting that cannot be kept is not in force either
-        car.ctx.writes_fail.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert_ne!(put("{\"on\":true}").status(), StatusCode::OK);
-        assert!(!crate::low_memory::on());
-        car.ctx.writes_fail.store(false, std::sync::atomic::Ordering::SeqCst);
-        let r = put("{\"on\":true}");
-        assert_eq!(r.status(), StatusCode::OK);
-        let on = crate::low_memory::on();
-        let kept = car.ctx.settings.lock().unwrap().get("low-memory").cloned();
-        crate::low_memory::set(false);
-        assert!(on);
-        assert_eq!(body_of(r)["on"], json!(true));
-        assert_eq!(kept, Some(json!(true)));
-        // a server started with it saved starts with it on
-        let w = Viewer::new(car.ctx.clone());
-        let started = crate::low_memory::on();
-        crate::low_memory::set(false);
-        assert!(started);
-        drop(w);
-        assert_eq!(put("{\"on\":false}").status(), StatusCode::OK);
-        assert_eq!(car.ctx.settings.lock().unwrap().get("low-memory"), Some(&json!(false)));
-        // the work limits answer as they did
-        assert!(body_of(call(&v, Method::GET, "/api/settings/work-limits", none, &[])).get("lowMemory").is_none());
     }
 
     #[test]

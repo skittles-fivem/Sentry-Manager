@@ -217,12 +217,6 @@ impl Service {
         .map_err(|_| "encoder-start-failed")?;
         let mut args: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-n"].iter().map(|s| s.to_string()).collect();
         args.extend(r.decode.unwrap_or(&[]).iter().cloned());
-        // Low memory: the original decoded on one thread when the CPU decodes it (an input
-        // option: the frames, and so the encode, are the same; the encoder's own threads,
-        // after -i, are not changed)
-        if r.decode.map_or(true, |d| d.is_empty()) && crate::low_memory::on() {
-            args.extend(["-threads".to_string(), crate::low_memory::decode_threads("0").to_string()]);
-        }
         args.push("-i".into());
         args.push(r.source.into());
         args.extend(encode_args.iter().cloned());

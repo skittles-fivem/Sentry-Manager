@@ -54,8 +54,6 @@ does not.
 | --- | --- | --- |
 | `GET /api/changelog` | signed in (viewers too) | What's new: the changelog the image carries (`changelog.json`), read-only, as `{ current, seen, unseen, builds }`, newest first. `unseen` are the builds this account has not been shown: those newer than the last it saw, or this build's alone before the first. |
 | `POST /api/changelog/seen` | signed in (viewers too) | `{ build }`: records, in the account's record, the newest build whose changes the account has seen (it never goes back). 400 for a build that is not one. |
-| `GET /api/settings/low-memory` | admins | Low memory (Settings > System > Background work): `{ on, counts: { scrubPreviews: { normal, low }, thumbnails: { normal, low }, conversions: { low } }, memory: { appBytes, childrenBytes, children, ffmpeg } }`. Off by default, and while off the app runs exactly as before. `memory` is this app and every process it started (proportional share, Pss), now. |
-| `PUT /api/settings/low-memory` | admins | `{ on: true \| false }`: turns it on or off, saved in the `low-memory` setting and written to the audit log; 400 for anything else. It applies at the next scrub preview, thumbnail or conversion clip. |
 
 ## Live updates
 

@@ -430,7 +430,7 @@ impl ScrubFrames {
             let status = match plan.as_ref().filter(|p| quick && p.config.is_some() && !p.picks.is_empty()) {
                 Some(p) => {
                     let mut cmd = Command::new(&self.ffmpeg);
-                    cmd.args(["-hide_banner", "-loglevel", "error", "-threads", crate::low_memory::decode_threads("2"), "-f", "h264", "-framerate", "1", "-i", "pipe:0", "-vf", &vf_tile]).args(tail).arg(&tmp);
+                    cmd.args(["-hide_banner", "-loglevel", "error", "-threads", "2", "-f", "h264", "-framerate", "1", "-i", "pipe:0", "-vf", &vf_tile]).args(tail).arg(&tmp);
                     let Ok(child) = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return None };
                     lower_priority(&child);
                     let (clip, picks) = (video.to_path_buf(), Plan { gap: p.gap, picks: p.picks.clone(), config: p.config.clone() });
@@ -448,7 +448,7 @@ impl ScrubFrames {
                     } else {
                         cmd.args(["-skip_loop_filter", "all"]);
                     }
-                    cmd.args(["-threads", crate::low_memory::decode_threads("2"), "-protocol_whitelist", "file", "-i"]).arg(video).args(["-vf", &format!("fps=1:eof_action=pass,{vf_tile}")]).args(tail).arg(&tmp);
+                    cmd.args(["-threads", "2", "-protocol_whitelist", "file", "-i"]).arg(video).args(["-vf", &format!("fps=1:eof_action=pass,{vf_tile}")]).args(tail).arg(&tmp);
                     let Ok(child) = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return None };
                     lower_priority(&child);
                     wait(child, self.run_limit)

@@ -4,7 +4,7 @@
 
 use super::Area;
 
-pub const ROUTES: [(&str, &str, Area); 146] = [
+pub const ROUTES: [(&str, &str, Area); 144] = [
     ("GET", "/api/system", Area::Ops),
     ("GET", "/api/ui-packs", Area::Ui),
     ("PUT", "/api/ui-packs/active", Area::Ui),
@@ -136,8 +136,6 @@ pub const ROUTES: [(&str, &str, Area); 146] = [
     ("PUT", "/api/settings/appearance", Area::Ui),
     ("GET", "/api/settings/work-limits", Area::Viewer),
     ("PUT", "/api/settings/work-limits", Area::Viewer),
-    ("GET", "/api/settings/low-memory", Area::Viewer),
-    ("PUT", "/api/settings/low-memory", Area::Viewer),
     ("GET", "/api/updates", Area::Ops),
     ("POST", "/api/updates/check", Area::Ops),
     ("POST", "/api/converter/invoke/:name", Area::Converter),
