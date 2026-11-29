@@ -3,9 +3,20 @@
   "builds": [
     {
       "build": "next",
-      "title": "Faster and lighter, part two, and What's new",
+      "title": "What's new, Low memory, and big jobs that use far less memory",
       "changes": [
         { "type": "new", "text": "After an update, a What's new window lists what changed since you last looked. Settings → Updates has a Changelog link that opens it any time." },
+        { "type": "new", "text": "Settings → System → Background work has a Low memory switch. When it is on, previews, pictures and conversions run one at a time, so the app and its video helpers use 3 to 4.5 times less memory while busy; they take longer. Off by default." },
+        { "type": "improved", "text": "A big conversion job keeps its clip list on disk instead of in memory: a 40,000-clip job peaks at about 108 MB instead of about 300 MB, and the Encoder page refreshes faster." },
+        { "type": "improved", "text": "Update notices and the red critical-update bar no longer show an install command: they say which build is out and link to Settings → Updates, where the instructions are." }
+      ]
+    },
+    {
+      "build": 173,
+      "date": "2026-11-29",
+      "commit": "27ab4a53a94f4997237ede022fc4f840fbce7b81",
+      "title": "Faster and lighter, part two",
+      "changes": [
         { "type": "improved", "text": "Database snapshots no longer hold up the app while they are taken." },
         { "type": "improved", "text": "A big conversion job's progress and live updates cost a fraction of what they did." },
         { "type": "improved", "text": "Footage scans sort their files without a second copy of every path, so they need less memory." },

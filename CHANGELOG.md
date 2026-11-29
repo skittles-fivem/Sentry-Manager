@@ -6,13 +6,23 @@ What changed in each published build of Sentry Six Manager, newest first. The ap
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
-## Next build (waiting): Faster and lighter, part two, and What's new
+## Next build (waiting): What's new, Low memory, and big jobs that use far less memory
 
 _On `release/next-update`, not published yet. It gets its build number when it is._
 
 ### New
 
 - After an update, a What's new window lists what changed since you last looked. Settings → Updates has a Changelog link that opens it any time.
+- Settings → System → Background work has a Low memory switch. When it is on, previews, pictures and conversions run one at a time, so the app and its video helpers use 3 to 4.5 times less memory while busy; they take longer. Off by default.
+
+### Improved
+
+- A big conversion job keeps its clip list on disk instead of in memory: a 40,000-clip job peaks at about 108 MB instead of about 300 MB, and the Encoder page refreshes faster.
+- Update notices and the red critical-update bar no longer show an install command: they say which build is out and link to Settings → Updates, where the instructions are.
+
+## Build 173: Faster and lighter, part two
+
+_November 29, 2026_
 
 ### Improved
 
