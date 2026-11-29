@@ -1,6 +1,6 @@
 // Horizon shell: the dashboard HUD strip with its radio display, the phone tuner
 // bar and quick-action button, routing, keyboard, live updates and badges.
-import { qs, qsa, h, ico, api, conv, app, car, pickCar, loadCars, loadNotes, bus, toast, sheet, act, clockPref } from './core.js';
+import { qs, qsa, h, ico, api, conv, app, car, pickCar, loadCars, loadNotes, bus, toast, sheet, act, clockPref, whatsNew } from './core.js';
 import { hiddenRoute } from '/web/hiddenTabs.js';
 
 export const PAGES = [
@@ -347,6 +347,18 @@ qs('#tuner').addEventListener('wheel', (e) => {
 
 // dialogs: a click on the backdrop closes
 qs('#hz-dlg').addEventListener('click', (e) => { if (e.target.id === 'hz-dlg') e.target.close('no'); });
+// and Tab goes round inside an open dialog, never out to the page or the browser
+qs('#hz-dlg').addEventListener('keydown', (e) => {
+  if (e.key !== 'Tab') return;
+  const dlg = e.currentTarget;
+  const all = [...dlg.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')].filter((el) => !el.disabled && el.getClientRects().length);
+  if (!all.length) return;
+  const first = all[0], last = all[all.length - 1];
+  if (e.shiftKey ? document.activeElement === first || !dlg.contains(document.activeElement) : document.activeElement === last) {
+    e.preventDefault();
+    (e.shiftKey ? last : first).focus();
+  }
+});
 
 // ---------- start ----------
 (async () => {
@@ -363,6 +375,8 @@ qs('#hz-dlg').addEventListener('click', (e) => { if (e.target.id === 'hz-dlg') e
   live();
   refreshJobs();
   pollConverter();
+  // What's new, once per update for this account (web/changelog.js keeps the count on the server)
+  import('/web/changelog.js').then((m) => m.whatsNewOnce((builds) => { whatsNew(builds); })).catch(() => {});
 })();
 
 // Footage thumbnails flip through their recording under the mouse (web/scrub.js)
