@@ -35,6 +35,69 @@ was not published still used one), so "3 builds behind" counts numbers, not
 releases. A copy you built yourself has no number and shows "built from
 source" (or "development").
 
+## What's new and the changelog
+
+Each build's changes are in [`changelog.json`](../changelog.json) (made into
+[`CHANGELOG.md`](../CHANGELOG.md)): its build number, date, a short title and
+plain-language changes, each marked **new**, **improved**, **fixed** or
+**security**. The same list shows up in three places:
+
+- **In the app.** After an update, everyone who signs in sees a **What's new**
+  window once, listing every build newer than the last one they saw (on a
+  first look: this build's changes). It is remembered on the server for each
+  account, so a phone and a PC agree, and it never comes back for the same
+  build. **Settings → Updates → Changelog** opens the whole list any time.
+  Every interface has it, in its own look. The changelog ships inside the
+  image; nothing is fetched from the internet.
+- **On GitHub.** Each build published from `main` gets a
+  [GitHub Release](https://github.com/skittles-fivem/Sentry-Manager/releases)
+  tagged `build-<number>`, whose notes hold only the changes since the build
+  before it.
+- **In the repository:** `CHANGELOG.md`.
+
+### Adding an entry
+
+Every change meant for `main` adds its lines to the waiting entry at the top
+of `changelog.json`, the one with `"build": "next"` (there is one at most;
+make it if there is none):
+
+```json
+{
+  "build": "next",
+  "title": "A short title for the whole update",
+  "changes": [
+    { "type": "fixed", "text": "One sentence a non-developer understands: what is better for them." }
+  ]
+}
+```
+
+Then run `node tools/changelog/changelog.js write` to bring `CHANGELOG.md` in
+step (`node --test "tools/**/*.test.js"` fails until it is). The next build
+number is only known when its Image run starts, so the waiting entry has no
+number or date: the run gives it its own. The app shows it as that build
+(the image's `BUILD_INFO.json` has the number), and the release takes its
+notes from it.
+
+Once that build is out, the first change of the next update runs
+`node tools/changelog/changelog.js stamp <number>` (the number of the
+`build-<number>` release), which turns the waiting entry into that build's,
+dated today. If nobody does, nothing breaks: an older entry is never shown as
+a newer build's, and the next release falls back to the commit subjects since
+the release before it.
+
+### How releases are made
+
+The Image workflow's `release` job runs after both images are tagged, only
+for `main`, with `contents: write` and nothing else. It takes the notes from
+`tools/changelog/changelog.js release <number>`: the build's entry, else the
+commit subjects since the previous `build-*` release. It cannot hold back an
+image: it runs after publishing, and a failed release leaves the run green
+with a warning. To make a missing release by hand, or the releases of the
+builds from before releases existed (145 to 172), run **Actions → Releases →
+Run workflow** once: it makes the release of every build in `changelog.json`
+that has none yet, at the commit it was built from, and changes nothing that
+is there.
+
 ## Critical updates
 
 [`CRITICAL_UPDATE.txt`](../CRITICAL_UPDATE.txt) holds a `level` (0 = no

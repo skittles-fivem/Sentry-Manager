@@ -302,6 +302,8 @@ document.addEventListener('error', (e) => {
   state.loaded = true;
   render();
   connect();
+  // once after an update: what changed (whatsnew.js)
+  import('./whatsnew.js').then((m) => m.whatsNewAfterUpdate()).catch(() => {});
 })();
 
 // Footage thumbnails flip through their recording under the mouse (web/scrub.js)

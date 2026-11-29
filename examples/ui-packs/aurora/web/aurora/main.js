@@ -428,8 +428,10 @@ renderDock();
   await Promise.all([settings, loadVehicles().catch(() => {}), loadNotes().catch(() => {})]);
   tick();
   refreshJobsBadge();
-  render();
+  await render();
   connect();
+  // after an update, once: what changed since this account last looked (./whatsnew.js)
+  import('/web/changelog.js').then((m) => m.whatsNewOnce((builds) => import('./whatsnew.js').then((w) => w.showWhatsNew(builds)))).catch(() => {});
 })();
 
 // remembered between visits: nothing else to restore
