@@ -83,6 +83,34 @@ pub trait ServiceApi: Send + Sync {
         Err(Fail::code("OPERATION_FAILED"))
     }
     fn subscribe(&self, l: Listener) -> u64;
+    /// The answer of command `name` (pause, resume, cancel, retryFailed, dismissSummary,
+    /// setConcurrency, setLanes; `arg` its value) as a [`Snap`], when the service can give it
+    /// without a copy of every clip; None: it cannot (then the command's own method is used).
+    fn command_snap(&self, _name: &str, _id: &str, _arg: &Value) -> Option<SResult<super::service::Snap>> {
+        None
+    }
+}
+
+/// A command's answer: the job's snapshot as a value, or as a Snap (its clips not copied).
+enum Answer {
+    Value(Value),
+    Snap(super::service::Snap),
+}
+
+impl Answer {
+    fn config(&self) -> &Value {
+        match self {
+            Answer::Value(v) => &v["config"],
+            Answer::Snap(s) => s.head().get("config").unwrap_or(&Value::Null),
+        }
+    }
+    /// sanitize_snapshot of the snapshot
+    fn sanitized(&self) -> R<Value> {
+        match self {
+            Answer::Value(v) => sanitize_snapshot(v),
+            Answer::Snap(s) => sanitize_snap(s),
+        }
+    }
 }
 
 /// runtime.runBenchmark / cancelBenchmark, as the channels call them
@@ -148,6 +176,18 @@ impl ServiceApi for Service {
     }
     fn set_lanes(&self, id: &str, l: &Value) -> SResult<Value> {
         Service::set_lanes(self, id, l)
+    }
+    fn command_snap(&self, name: &str, id: &str, arg: &Value) -> Option<SResult<super::service::Snap>> {
+        Some(match name {
+            "pause" => self.pause_snap(id),
+            "resume" => self.resume_snap(id),
+            "cancel" => self.cancel_snap(id),
+            "retryFailed" => self.retry_failed_snap(id),
+            "dismissSummary" => self.dismiss_summary_snap(id),
+            "setConcurrency" => self.set_concurrency_snap(id, arg),
+            "setLanes" => self.set_lanes_snap(id, arg),
+            _ => return None,
+        })
     }
     fn subscribe(&self, l: Listener) -> u64 {
         Service::subscribe(self, l)
@@ -236,7 +276,17 @@ pub fn sanitize_snapshot(snapshot: &Value) -> R<Value> {
     let Some(items) = items.filter(|i| i.len() > 256) else { return bounded(snapshot, MAX_SNAPSHOT_BYTES, true, true) };
     // (the fields in their order, the clip list's place kept for the shortened list)
     let head: Map<String, Value> = m.iter().map(|(k, v)| (k.clone(), if k == "items" { Value::Null } else { v.clone() })).collect();
-    truncated(&head, items.len(), |n, k| items[n].get(k), |n| items[n].clone())
+    let active = head.get("activeItemId");
+    truncated(
+        &head,
+        items.len(),
+        |n| {
+            let it = &items[n];
+            let id = it.get("id");
+            (it.get("state").and_then(Value::as_str), it.get("resultCode").and_then(Value::as_str).unwrap_or("").contains("cleanup-pending"), id.is_some() && id == active)
+        },
+        |n| items[n].clone(),
+    )
 }
 
 /// sanitize_snapshot(snap.to_value()), the clips not copied but the ones sent
@@ -246,43 +296,51 @@ pub fn sanitize_snap(snap: &super::service::Snap) -> R<Value> {
     }
     let mut head = snap.head().clone();
     head.insert("items".into(), Value::Null);
-    truncated(&head, snap.len(), |n, k| snap.stored(n).get(k), |n| snap.item(n))
+    let active = head.get("activeItemId").and_then(Value::as_str).map(str::to_string);
+    truncated(
+        &head,
+        snap.len(),
+        |n| {
+            // (what the job holds of every clip: no clip read back but the ones sent)
+            let c = snap.clip(n);
+            (Some(c.state_str()), c.cleanup_pending(), active.as_deref() == Some(c.id()))
+        },
+        |n| snap.item(n),
+    )
 }
 
 /// A snapshot of more than 256 clips (head: its fields, "items" among them): the active clip,
-/// the latest failed ones and the last ones, with the clips counted. `field(n, key)` reads a
-/// field of clip n that the snapshot shows as stored (id, state, resultCode); `item(n)` is the
-/// clip as sent.
-fn truncated<'a>(head: &Map<String, Value>, count: usize, field: impl Fn(usize, &str) -> Option<&'a Value>, item: impl Fn(usize) -> Value) -> R<Value> {
-    const NULL: &Value = &Value::Null;
+/// the latest failed ones and the last ones, with the clips counted. `facts(n)` tells of clip
+/// n as the snapshot shows it stored: its state (when a string), whether its resultCode holds
+/// "cleanup-pending", and whether its id is the job's activeItemId; `item(n)` is the clip as
+/// sent.
+fn truncated<'a>(head: &Map<String, Value>, count: usize, facts: impl Fn(usize) -> (Option<&'a str>, bool, bool), item: impl Fn(usize) -> Value) -> R<Value> {
     let mut state_counts = Map::new();
     let mut by_state = [0usize; ITEM_STATE_KEYS.len()];
     let mut processing = 0usize;
     let mut cleanup_pending = 0usize;
     let mut active_index = None;
     let mut failed: Vec<usize> = Vec::new();
-    let active = head.get("activeItemId");
     for n in 0..count {
-        let st = field(n, "state").unwrap_or(NULL);
-        for (i, k) in ITEM_STATE_KEYS.iter().enumerate() {
-            if st == k {
-                by_state[i] += 1;
+        let (st, cleanup, active) = facts(n);
+        if let Some(st) = st {
+            for (i, k) in ITEM_STATE_KEYS.iter().enumerate() {
+                if st == *k {
+                    by_state[i] += 1;
+                }
+            }
+            if st == "processing" {
+                processing += 1;
+            }
+            if st == "failed" {
+                failed.push(n);
             }
         }
-        if st == "processing" {
-            processing += 1;
-        }
-        if st == "failed" {
-            failed.push(n);
-        }
-        if field(n, "resultCode").and_then(Value::as_str).unwrap_or("").contains("cleanup-pending") {
+        if cleanup {
             cleanup_pending += 1;
         }
-        if active_index.is_none() {
-            let id = field(n, "id");
-            if id.is_some() && id == active {
-                active_index = Some(n);
-            }
+        if active_index.is_none() && active {
+            active_index = Some(n);
         }
     }
     for (i, k) in ITEM_STATE_KEYS.iter().enumerate() {
@@ -800,6 +858,14 @@ impl Bridge {
         out
     }
 
+    /// Command `name`'s answer: as a Snap where the service gives one, else its own method's.
+    fn answer(&self, name: &str, id: &str, arg: &Value, plain: impl FnOnce(&dyn ServiceApi, &str) -> SResult<Value>) -> SResult<Answer> {
+        match self.service.command_snap(name, id, arg) {
+            Some(r) => r.map(Answer::Snap),
+            None => plain(&*self.service, id).map(Answer::Value),
+        }
+    }
+
     fn current_job(&self) -> R<Value> {
         let summaries = self.service.list_summaries()?;
         let Some(chosen) = choose_current(&summaries)? else { return Ok(Value::Null) };
@@ -836,7 +902,7 @@ impl Bridge {
                 no_payload(p)?;
                 self.current_job()
             }
-            "pause" => sanitize_snapshot(&self.service.pause(&job_id(p)?)?),
+            "pause" => self.answer("pause", &job_id(p)?, &Value::Null, |s, id| s.pause(id))?.sanitized(),
             "setConcurrency" => {
                 let m = p.and_then(Value::as_object);
                 if !m.is_some_and(|m| m.len() == 2 && m.get("concurrency").is_some_and(contracts::is_valid_concurrency)) {
@@ -844,12 +910,13 @@ impl Bridge {
                 }
                 let m = m.unwrap();
                 let id = safe_job_id(m.get("jobId"))?;
-                let snap = self.service.set_concurrency(&id, &m["concurrency"])?;
+                let snap = self.answer("setConcurrency", &id, &m["concurrency"], |s, id| s.set_concurrency(id, &m["concurrency"]))?;
+                let config = snap.config();
                 // an automatic job's saved settings follow
-                if snap["config"]["autoConvert"] == true {
+                if config["autoConvert"] == true {
                     if let Some(auto) = self.extras().auto {
-                        let root = snap["config"]["sourceRoot"].as_str();
-                        let lanes = snap["config"]["lanes"].as_array().filter(|a| !a.is_empty()).map(|_| snap["config"]["lanes"].clone());
+                        let root = config["sourceRoot"].as_str();
+                        let lanes = config["lanes"].as_array().filter(|a| !a.is_empty()).map(|_| config["lanes"].clone());
                         let kept = match lanes {
                             Some(l) => auto.set_lanes(&l, root),
                             None => auto.set_concurrency(&m["concurrency"], root),
@@ -859,7 +926,7 @@ impl Bridge {
                         }
                     }
                 }
-                sanitize_snapshot(&snap)
+                snap.sanitized()
             }
             "setLanes" => {
                 let Some(m) = p.and_then(Value::as_object).filter(|m| m.len() == 2 && m.contains_key("jobId") && m.contains_key("lanes")) else { return fail("INVALID_REQUEST") };
@@ -867,15 +934,16 @@ impl Bridge {
                     Ok(Some(l)) => l,
                     _ => return fail("INVALID_LANES"),
                 };
-                let snap = self.service.set_lanes(&safe_job_id(m.get("jobId"))?, &lanes)?;
-                if snap["config"]["autoConvert"] == true {
+                let snap = self.answer("setLanes", &safe_job_id(m.get("jobId"))?, &lanes, |s, id| s.set_lanes(id, &lanes))?;
+                let config = snap.config();
+                if config["autoConvert"] == true {
                     if let Some(auto) = self.extras().auto {
-                        if let Err(e) = auto.set_lanes(&lanes, snap["config"]["sourceRoot"].as_str()) {
+                        if let Err(e) = auto.set_lanes(&lanes, config["sourceRoot"].as_str()) {
                             eprintln!("[CONVERTER] The running conversion uses the new lanes at once, but later automatic conversions will not: they could not be saved ({e})");
                         }
                     }
                 }
-                sanitize_snapshot(&snap)
+                snap.sanitized()
             }
             "devices" => {
                 no_payload(p)?;
@@ -886,20 +954,20 @@ impl Bridge {
             }
             "resume" => {
                 let id = job_id(p)?;
-                let snap = self.service.resume(&id)?;
+                let snap = self.answer("resume", &id, &Value::Null, |s, id| s.resume(id))?;
                 // resumed by the owner: "pause my own conversions" leaves it alone now
                 if let Some(auto) = self.extras().auto {
                     auto.owner_resumed(&id);
                 }
-                sanitize_snapshot(&snap)
+                snap.sanitized()
             }
-            "cancel" => sanitize_snapshot(&self.service.cancel(&job_id(p)?)?),
+            "cancel" => self.answer("cancel", &job_id(p)?, &Value::Null, |s, id| s.cancel(id))?.sanitized(),
             "discard" => {
                 self.service.discard(&job_id(p)?)?;
                 self.current_job()
             }
-            "retryFailed" => sanitize_snapshot(&self.service.retry_failed(&job_id(p)?)?),
-            "dismissSummary" => sanitize_snapshot(&self.service.dismiss_summary(&job_id(p)?)?),
+            "retryFailed" => self.answer("retryFailed", &job_id(p)?, &Value::Null, |s, id| s.retry_failed(id))?.sanitized(),
+            "dismissSummary" => self.answer("dismissSummary", &job_id(p)?, &Value::Null, |s, id| s.dismiss_summary(id))?.sanitized(),
             "getCapabilities" => {
                 no_payload(p)?;
                 Ok(self.capabilities.clone())

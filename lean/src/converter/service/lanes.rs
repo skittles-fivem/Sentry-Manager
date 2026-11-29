@@ -246,6 +246,11 @@ impl Service {
 
     /// dropLanes(runtime, value): a lanes job becomes a job without lanes
     pub fn drop_lanes(&self, rt: &Arc<Runtime>, value: i64) -> SResult<Value> {
+        self.drop_lanes_snap(rt, value).map(|s| s.to_value())
+    }
+
+    /// drop_lanes, its answer a [`Snap`] (no copy of every clip)
+    pub fn drop_lanes_snap(&self, rt: &Arc<Runtime>, value: i64) -> SResult<Snap> {
         let running = || {
             let s = rt.lock();
             s.consuming && !s.cancel_requested && !s.stop_requested
@@ -265,13 +270,18 @@ impl Service {
             rt.lock().lane_plan = None;
             self.start_missing_workers(rt);
         }
-        Ok(public_snapshot(&rt.manifest()))
+        Ok(Snap::of(&rt.manifest()))
     }
 
     /// setLanes after its checks: the GPUs are looked up first, so the new lanes start as saved
     pub fn set_lanes_now(&self, rt: &Arc<Runtime>, lanes: &Value) -> SResult<Value> {
+        self.set_lanes_now_snap(rt, lanes).map(|s| s.to_value())
+    }
+
+    /// set_lanes_now, its answer a [`Snap`] (no copy of every clip)
+    pub fn set_lanes_now_snap(&self, rt: &Arc<Runtime>, lanes: &Value) -> SResult<Snap> {
         if lanes_of(&rt.manifest()).as_ref() == Some(lanes) {
-            return Ok(public_snapshot(&rt.manifest()));
+            return Ok(Snap::of(&rt.manifest()));
         }
         let running = || {
             let s = rt.lock();
@@ -297,7 +307,7 @@ impl Service {
                 self.withdraw_from_nodes(rt);
             }
         }
-        Ok(public_snapshot(&rt.manifest()))
+        Ok(Snap::of(&rt.manifest()))
     }
 
     // ---- decode tiers

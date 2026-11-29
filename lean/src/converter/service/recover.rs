@@ -26,6 +26,11 @@ impl Service {
     /// file now; the recovery itself runs on the job's thread (after
     /// continue_recovery when deferred). Returns the reconciled job.
     pub fn recover(&self, id: &str, defer: bool) -> SResult<Value> {
+        self.recover_snap(id, defer).map(|s| s.to_value())
+    }
+
+    /// recover, its answer a [`Snap`] (no copy of every clip)
+    pub fn recover_snap(&self, id: &str, defer: bool) -> SResult<Snap> {
         self.mutate(|| {
             if self.0.shutting_down.load(Ordering::SeqCst) {
                 return Err(service_error("SERVICE_SHUTDOWN"));
@@ -34,7 +39,7 @@ impl Service {
             {
                 let s = rt.lock();
                 if defer && s.release_recovery == Some(false) {
-                    return Ok(public_snapshot(&s.manifest));
+                    return Ok(Snap::of(&s.manifest));
                 }
                 if s.running {
                     return Err(service_error("JOB_ACTIVE"));
@@ -90,7 +95,7 @@ impl Service {
                 }
                 rt2.cv.notify_all();
             });
-            Ok(public_snapshot(&rt.manifest()))
+            Ok(Snap::of(&rt.manifest()))
         })
     }
 
@@ -146,7 +151,7 @@ impl Service {
         if rec.get("action") != Some(&json!("manual-intervention")) || recorded_from(&m) == Some(JobState::Replacing) || m.get("replacementPhase").is_some() || (running && kind != Some("recovery")) {
             return Ok(false);
         }
-        let interrupted: Vec<Value> = m.items.iter().filter(|i| i.state() == ItemState::Processing).map(|i| i.value().clone()).collect();
+        let interrupted: Vec<Value> = m.items.iter().filter(|i| i.state() == ItemState::Processing).map(|i| i.value()).collect();
         for item in &interrupted {
             let Some(backup) = item.get("ownedPaths").and_then(|o| o.get("replacementBackup")).and_then(Value::as_str) else { continue };
             if item["ownedArtifacts"]["replacementBackup"]["state"].as_str().map(ArtifactState::parse) != Some(ArtifactState::Intent) {
@@ -174,9 +179,9 @@ impl Service {
                     return ItemIn::Trusted(e.clone());
                 }
                 ItemIn::Raw(if pending.contains(e.id()) {
-                    merge(e.value(), &vec![("state", Some(ItemState::Failed.into())), ("resultCode", Some(json!("cleanup-pending"))), ("failure", Some(json!({ "code": "interrupted", "retryable": false })))])
+                    merge(&e.value(), &vec![("state", Some(ItemState::Failed.into())), ("resultCode", Some(json!("cleanup-pending"))), ("failure", Some(json!({ "code": "interrupted", "retryable": false })))])
                 } else {
-                    merge(e.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None), ("resultCode", None)])
+                    merge(&e.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None), ("resultCode", None)])
                 })
             }).collect();
             Some(Patch::new().state(if resume { JobState::Waiting } else { JobState::Paused }).set("activeItemId", Value::Null).set("recovery", Value::Null).set("replacementPhase", Value::Null).set("ownedPaths", json!({})).set("ownedArtifacts", json!({})).set("publicationArtifact", Value::Null).set("failure", Value::Null).items(items))
@@ -194,10 +199,11 @@ impl Service {
     /// sweepFinishedLeftovers
     fn sweep_finished_leftovers(&self, rt: &Arc<Runtime>) -> SResult<()> {
         let private = ["stagedSource", "encodedCandidate", "publicationSnapshot"];
-        let finished: Vec<Value> = rt.manifest().items.iter().filter(|e| {
-            let p = obj(e.get("ownedPaths"));
-            e.state().is_terminal() && !p.is_empty() && p.keys().all(|k| private.contains(&k.as_str()))
-        }).map(|e| e.value().clone()).collect();
+        // (only a finished clip that owns files is read back)
+        let finished: Vec<Value> = rt.manifest().items.iter().filter(|e| e.state().is_terminal() && e.owns_paths()).filter(|e| {
+            let p = obj(e.get("ownedPaths").as_ref());
+            !p.is_empty() && p.keys().all(|k| private.contains(&k.as_str()))
+        }).map(|e| e.value()).collect();
         for item in finished {
             let id = item["id"].as_str().unwrap();
             let own = ownership_of(&item);
@@ -216,7 +222,7 @@ impl Service {
 
     /// releaseInterruptedItems(runtime, keepItemId)
     fn release_interrupted_items(&self, rt: &Arc<Runtime>, keep: Option<&str>) -> SResult<bool> {
-        let interrupted: Vec<Value> = rt.manifest().items.iter().filter(|e| e.state() == ItemState::Processing && Some(e.id()) != keep).map(|e| e.value().clone()).collect();
+        let interrupted: Vec<Value> = rt.manifest().items.iter().filter(|e| e.state() == ItemState::Processing && Some(e.id()) != keep).map(|e| e.value()).collect();
         // a clip whose files could not all be removed (the share timed out, a file changed under it)
         // keeps them and fails as cleanup-pending, as releaseInterruptedSave does: it does not hold up
         // the recovery of the clip that was being finished
@@ -245,9 +251,9 @@ impl Service {
         self.update(rt, |s| {
             let items = s.manifest.items.iter().map(|e| if ids.contains(e.id()) && e.state() == ItemState::Processing {
                 ItemIn::Raw(if pending.contains(e.id()) {
-                    merge(e.value(), &vec![("state", Some(ItemState::Failed.into())), ("resultCode", Some(json!("cleanup-pending"))), ("failure", Some(json!({ "code": "interrupted", "retryable": false })))])
+                    merge(&e.value(), &vec![("state", Some(ItemState::Failed.into())), ("resultCode", Some(json!("cleanup-pending"))), ("failure", Some(json!({ "code": "interrupted", "retryable": false })))])
                 } else {
-                    merge(e.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None), ("resultCode", None)])
+                    merge(&e.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None), ("resultCode", None)])
                 })
             } else {
                 ItemIn::Trusted(e.clone())
@@ -298,7 +304,7 @@ impl Service {
 
     fn back_to_queue(&self, rt: &Arc<Runtime>) -> SResult<()> {
         self.update(rt, |s| {
-            let items = s.manifest.items.iter().map(|e| if e.state() == ItemState::Processing { ItemIn::Raw(merge(e.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None)])) } else { ItemIn::Trusted(e.clone()) }).collect();
+            let items = s.manifest.items.iter().map(|e| if e.state() == ItemState::Processing { ItemIn::Raw(merge(&e.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None)])) } else { ItemIn::Trusted(e.clone()) }).collect();
             Some(Patch::new().state(JobState::Waiting).set("activeItemId", Value::Null).set("recovery", Value::Null).items(items))
         })?;
         Ok(())
@@ -314,7 +320,7 @@ impl Service {
         }
         self.sweep_finished_leftovers(rt)?;
         if action_of(&rec).as_deref() == Some("resume-network") {
-            let interrupted = recovered.active_item().map(|i| i.value().clone());
+            let interrupted = recovered.active_item().map(|i| i.value());
             let role = rec.get("pathRole").and_then(Value::as_str).unwrap_or("discovery").to_string();
             let target = match (&interrupted, role.as_str()) {
                 (Some(_), "destination") => recovered.config()["destinationRoot"].as_str().unwrap_or("").to_string(),
@@ -357,7 +363,7 @@ impl Service {
             self.emit(rt, "recovered", vec![]);
             return Ok(());
         }
-        let item = rt.manifest().item(recovered.str("activeItemId").unwrap_or("")).map(|i| i.value().clone());
+        let item = rt.manifest().item(recovered.str("activeItemId").unwrap_or("")).map(|i| i.value());
         if item.as_ref().is_some_and(|i| item_state(i) == ItemState::Completed) {
             let i = item.unwrap();
             self.update(rt, |_| Some(Patch::new().state(JobState::Waiting).set("activeItemId", Value::Null).set("recovery", Value::Null).set("ownedPaths", i.get("ownedPaths").cloned().unwrap_or(json!({}))).set("ownedArtifacts", i.get("ownedArtifacts").cloned().unwrap_or(json!({}))).set("publicationArtifact", i.get("publicationArtifact").cloned().unwrap_or(Value::Null)).set("replacementPhase", Value::Null)))?;
@@ -584,7 +590,7 @@ impl Service {
                             return Err(Fail::from(e));
                         }
                     };
-                    let has_expected = m.active_item().is_some_and(|i| i.get("expectedSource").is_some_and(truthy));
+                    let has_expected = m.active_item().is_some_and(|i| i.get("expectedSource").as_ref().is_some_and(truthy));
                     action = recovery::replacement_action(m.replacement_phase().as_ref(), Some(&facts), has_expected).to_string();
                 }
                 result = Some(r);

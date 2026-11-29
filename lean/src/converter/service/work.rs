@@ -160,7 +160,7 @@ impl Service {
         let persist = self.persistence(rt, item_id, item_scope);
         let m = rt.manifest();
         let mut op = self.op(rt, item_id, &cancel, &persist);
-        op.source = m.item(item_id).and_then(|i| i.str("sourcePath").map(str::to_string));
+        op.source = m.item(item_id).and_then(|i| i.str("sourcePath"));
         op.source_root = m.config()["sourceRoot"].as_str().map(str::to_string);
         op.owned_paths = own.paths_typed();
         op.owned_artifacts = own.arts_typed();
@@ -174,7 +174,7 @@ impl Service {
                     Self::set_ownership(rt, item_id, Some(compose(&base, &json!({}), &keys)));
                 } else {
                     // (a kept file is never silent: say which clip and which of its files)
-                    let rel = m.item(item_id).and_then(|i| i.str("relativePath").map(str::to_string)).unwrap_or_default();
+                    let rel = m.item(item_id).and_then(|i| i.str("relativePath")).unwrap_or_default();
                     super::log_line(format!("[CONVERTER] Cleanup kept the files of clip {rel:?} ({} {item_id}): {}", m.id(), r.cleanup_pending.join(", ")));
                     let base = Self::ownership_for(rt, item_id).unwrap_or_default();
                     let mut incoming = result_own.to_value();
@@ -187,7 +187,7 @@ impl Service {
             }
             Err(e) => {
                 // (the files stay owned and a Retry failed waits for them: say why)
-                let rel = m.item(item_id).and_then(|i| i.str("relativePath").map(str::to_string)).unwrap_or_default();
+                let rel = m.item(item_id).and_then(|i| i.str("relativePath")).unwrap_or_default();
                 super::log_line(format!("[CONVERTER] Cleanup kept the files of clip {rel:?} ({} {item_id}): {}{}", m.id(), e.code, e.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default()));
                 Cleanup { cleaned: false, recovery_required: false, pending: e.cleanup_pending.unwrap_or(keys), own: own.clone() }
             }
@@ -253,7 +253,7 @@ impl Service {
             }
             dir = d.parent().map(Path::to_path_buf);
         }
-        let others: Vec<String> = m.items.iter().filter_map(|i| i.str("sourcePath").map(str::to_string)).filter(|p| super::super::owned::resolve(Path::new(p)) != target_path).collect();
+        let others: Vec<String> = m.items.iter().filter_map(|i| i.str("sourcePath")).filter(|p| super::super::owned::resolve(Path::new(p)) != target_path).collect();
         if others.is_empty() {
             return false;
         }
@@ -458,8 +458,10 @@ impl Service {
     /// produce(runtime)
     fn produce(&self, rt: &Arc<Runtime>) -> SResult<()> {
         let m = rt.manifest();
-        let identity = |v: &Value| format!("{}\u{0}{}", v["relativePath"].as_str().unwrap_or(""), v["sourcePath"].as_str().unwrap_or(""));
-        let mut known: std::collections::HashSet<String> = m.items.iter().map(|i| identity(i.value())).collect();
+        // each clip known by its relativePath and sourcePath, as a 128-bit hash of the two (not a
+        // copy of both: 43,000 clips held about 8 MB of them while the folder was read)
+        let identity = |v: &Value| clip_identity(v["relativePath"].as_str().unwrap_or(""), v["sourcePath"].as_str().unwrap_or(""));
+        let mut known: std::collections::HashSet<u128> = m.items.iter().map(|i| identity(&i.value())).collect();
         let resume_after = m.config().get("resumeAfter").and_then(Value::as_str).map(str::to_string);
         let order = super::super::scanner::group_order(m.config().get("groupOrder")).unwrap_or_else(|_| super::super::scanner::DEFAULT_GROUP_ORDER.to_vec());
         let config = m.config().clone();
@@ -581,7 +583,7 @@ impl Service {
         let outcome = outcome.and_then(|_| {
             if !stopped(rt) {
                 flush(&mut pending, &mut pending_work, &mut last_flush)?;
-                let last = if full { rt.manifest().items.last().and_then(|i| i.str("relativePath").map(str::to_string)) } else { None };
+                let last = if full { rt.manifest().items.last().and_then(|i| i.str("relativePath")) } else { None };
                 self.update(rt, |_| {
                     let p = Patch::new().set("discoveryComplete", json!(true));
                     Some(match &last {
@@ -1702,7 +1704,7 @@ impl Service {
         // with the clip's name, shown as failure.detail in the snapshot (never stored)
         if super::detailed_failure(&code).is_some() {
             let m = rt.manifest();
-            let rel = m.item(item_id).and_then(|i| i.str("relativePath").map(str::to_string)).unwrap_or_default();
+            let rel = m.item(item_id).and_then(|i| i.str("relativePath")).unwrap_or_default();
             super::note_clip_refusal(m.id(), item_id, &rel, e);
         } else {
             super::set_failure_detail(rt.manifest().id(), item_id, None);
@@ -1792,21 +1794,20 @@ impl Service {
         if recovery_required || m.get("recovery").and_then(|r| r.get("action")) == Some(&json!("manual-intervention")) {
             return Ok(());
         }
-        let owns = |i: &Value| obj(i.get("ownedPaths")).len() > 0;
         if cancel {
             if m.state() != JobState::Cancelled || m.items.iter().any(|i| i.state().is_in_flight()) {
                 self.update(rt, |s| {
-                    let items = s.manifest.items.iter().map(|i| if i.state().is_in_flight() { ItemIn::Raw(merge(i.value(), &vec![("state", Some(ItemState::Cancelled.into())), ("failure", None)])) } else { ItemIn::Trusted(i.clone()) }).collect();
+                    let items = s.manifest.items.iter().map(|i| if i.state().is_in_flight() { ItemIn::Raw(merge(&i.value(), &vec![("state", Some(ItemState::Cancelled.into())), ("failure", None)])) } else { ItemIn::Trusted(i.clone()) }).collect();
                     Some(Patch::new().state(JobState::Cancelled).set("activeItemId", Value::Null).set("summary", Value::Null).set("summaryDismissed", json!(false)).set("failure", Value::Null).items(items))
                 })?;
             }
             self.emit(rt, "cancelled", vec![]);
             return Ok(());
         }
-        let owns_in_flight = |i: &Arc<Item>| i.state().is_in_flight() && owns(i.value());
+        let owns_in_flight = |i: &Arc<Item>| i.state().is_in_flight() && i.owns_paths();
         if stop && stop_while_paused && !m.items.iter().any(owns_in_flight) {
             self.update(rt, |s| {
-                let items = s.manifest.items.iter().map(|i| if i.state() == ItemState::Processing { ItemIn::Raw(merge(i.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None)])) } else { ItemIn::Trusted(i.clone()) }).collect();
+                let items = s.manifest.items.iter().map(|i| if i.state() == ItemState::Processing { ItemIn::Raw(merge(&i.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None)])) } else { ItemIn::Trusted(i.clone()) }).collect();
                 Some(Patch::new().state(JobState::Paused).set("activeItemId", Value::Null).set("recovery", Value::Null).items(items))
             })?;
             self.emit(rt, "paused", vec![]);
@@ -1815,8 +1816,8 @@ impl Service {
         if stop {
             self.update(rt, |s| {
                 let cur = &s.manifest;
-                let unresolved = cur.items.iter().find(|i| owns(i.value())).map(|i| i.value().clone());
-                let interrupted = cur.items.iter().find(|i| Some(i.id()) == stop_item.as_deref() && i.state() == ItemState::Processing && owns(i.value())).map(|i| i.id().to_string());
+                let unresolved = cur.items.iter().find(|i| i.owns_paths()).map(|i| i.value());
+                let interrupted = cur.items.iter().find(|i| Some(i.id()) == stop_item.as_deref() && i.state() == ItemState::Processing && i.owns_paths()).map(|i| i.id().to_string());
                 let mapped = match &stop_phase {
                     Some(JobState::Copying) => JobState::Copying,
                     Some(JobState::Replacing) => JobState::Replacing,
@@ -1837,9 +1838,9 @@ impl Service {
                 let un = unresolved.unwrap_or(json!({}));
                 let items = cur.items.iter().map(|i| {
                     if Some(i.id()) == interrupted.as_deref() {
-                        ItemIn::Raw(merge(i.value(), &vec![("state", Some(ItemState::Processing.into())), ("failure", None)]))
+                        ItemIn::Raw(merge(&i.value(), &vec![("state", Some(ItemState::Processing.into())), ("failure", None)]))
                     } else if i.state() == ItemState::Processing {
-                        ItemIn::Raw(merge(i.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None)]))
+                        ItemIn::Raw(merge(&i.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None)]))
                     } else {
                         ItemIn::Trusted(i.clone())
                     }
@@ -1870,7 +1871,7 @@ impl Service {
         let summary = contracts::serialize_summary(m.get("counters").unwrap_or(&Value::Null));
         let s2 = summary.clone();
         self.update(rt, |s| {
-            let un = s.manifest.items.iter().find(|i| owns(i.value())).map(|i| i.value().clone()).unwrap_or(json!({}));
+            let un = s.manifest.items.iter().find(|i| i.owns_paths()).map(|i| i.value()).unwrap_or(json!({}));
             Some(Patch::new().state(JobState::Completed).set("activeItemId", Value::Null).set("summary", s2.clone()).set("summaryDismissed", json!(false))
                 .set("ownedPaths", un.get("ownedPaths").cloned().unwrap_or(json!({})))
                 .set("ownedArtifacts", un.get("ownedArtifacts").cloned().unwrap_or(json!({})))
@@ -2142,4 +2143,15 @@ fn verify_source_detail(details: &Value) -> String {
 #[cfg(test)]
 pub(super) fn verify_source_detail_for_test(read: u64, stat: u64) -> String {
     verify_source_detail(&json!({ "statBytes": stat, "readBytes": read }))
+}
+
+/// A clip's relativePath and sourcePath as one 128-bit key (SHA-256 of both, cut to 128 bits):
+/// clips with a different pair share a key by chance only (about once in 2^128).
+fn clip_identity(relative: &str, source: &str) -> u128 {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update((relative.len() as u64).to_le_bytes());
+    h.update(relative.as_bytes());
+    h.update(source.as_bytes());
+    u128::from_le_bytes(h.finalize()[..16].try_into().unwrap())
 }

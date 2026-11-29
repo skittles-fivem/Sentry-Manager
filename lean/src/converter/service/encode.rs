@@ -243,7 +243,7 @@ impl Service {
         let live = {
             let mut s = rt.lock();
             s.children.insert(item_id.to_string(), ChildEntry { pid, termination_requested: false, remote: None, withdrawn: false });
-            let rel = s.manifest.item(item_id).and_then(|i| i.str("relativePath").map(str::to_string));
+            let rel = s.manifest.item(item_id).and_then(|i| i.str("relativePath"));
             let live = json!({
                 "jobId": s.manifest.id(), "itemId": item_id, "relativePath": rel, "encoder": r.encoder.codec,
                 "hardware": r.encoder.hardware, "decode": if r.decode.is_some_and(|d| !d.is_empty()) { "gpu" } else { "cpu" },
@@ -449,7 +449,7 @@ impl Service {
         {
             let mut s = rt.lock();
             s.children.insert(item_id.to_string(), ChildEntry { pid: 0, termination_requested: false, remote: Some(kill.clone()), withdrawn: false });
-            let rel = s.manifest.item(item_id).and_then(|i| i.str("relativePath").map(str::to_string));
+            let rel = s.manifest.item(item_id).and_then(|i| i.str("relativePath"));
             let live = json!({
                 "jobId": s.manifest.id(), "itemId": item_id, "relativePath": rel, "encoder": r.encoder.codec,
                 "hardware": r.encoder.hardware, "decode": "cpu", "device": null, "node": name,
