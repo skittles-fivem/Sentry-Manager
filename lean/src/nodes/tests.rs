@@ -601,6 +601,23 @@ fn picture_check_on_a_still_scene_ties_go_to_the_expected_offset() {
 }
 
 #[test]
+fn the_picture_windows_share_the_cpus_and_a_gpu_decode_keeps_its_arguments() {
+    assert_eq!([0, 1, 2, 4, 6, 8, 12, 16, 64].map(super::picture::window_threads), [None, Some(2), Some(2), Some(2), Some(2), Some(3), Some(4), Some(6), Some(16)]);
+    let f = Path::new("/a.mp4");
+    let o = DecodeOptions { width: W, height: H, start: Some(10.0), length: Some(3.0), threads: None };
+    let base = super::picture::decode_args(f, o, &[]);
+    assert!(!base.iter().any(|a| a == "-threads"));
+    let two = super::picture::decode_args(f, DecodeOptions { threads: Some(2), ..o }, &[]);
+    let at = two.iter().position(|a| a == "-threads").unwrap();
+    assert_eq!((two[at + 1].as_str(), at < two.iter().position(|a| a == "-i").unwrap()), ("2", true));
+    let mut without = two.clone();
+    without.drain(at..at + 2);
+    assert_eq!(without, base, "nothing else changes");
+    let hw = ["-hwaccel".to_string(), "vaapi".to_string()];
+    assert_eq!(super::picture::decode_args(f, DecodeOptions { threads: Some(2), ..o }, &hw), super::picture::decode_args(f, o, &hw));
+}
+
+#[test]
 fn the_picture_check_decodes_on_the_gpu_and_on_the_cpu_when_that_fails() {
     let calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(vec![]));
     let ok_on_gpu = Arc::new(Mutex::new(true));
