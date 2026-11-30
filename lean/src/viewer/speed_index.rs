@@ -815,10 +815,7 @@ impl SpeedIndex {
     fn data_of(mem: Option<Day>, file: &Path) -> Option<Day> {
         match mem {
             Some(d) => Some(d),
-            None => std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).map(|v| match v {
-                Value::Object(o) => Arc::new(Mutex::new(o.into_iter().map(|(k, v)| (k, Entry::from_value(v))).collect())),
-                _ => Day::default(),
-            }),
+            None => std::fs::read_to_string(file).ok().and_then(|t| entry::read_day(&t)).map(|d| Arc::new(Mutex::new(d.unwrap_or_default()))),
         }
     }
 
