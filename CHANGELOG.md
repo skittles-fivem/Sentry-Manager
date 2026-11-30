@@ -18,6 +18,13 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 
 - A big conversion job keeps its clip list on disk instead of in memory: a 40,000-clip job peaks at about 108 MB instead of about 300 MB, and the Encoder page refreshes faster.
 - Update notices and the red critical-update bar no longer show an install command: they say which build is out and link to Settings → Updates, where the instructions are.
+- Converting on the CPU uses about 50 MB less per front camera and 15 MB less per side camera (a 12-clip test job peaked at 963 MB instead of 1,013 MB), with the same output and speed.
+- Adding Tesla's telemetry to a converted clip no longer holds extra copies of the clip: about half the memory during that step, and a little quicker, with the same file.
+- A node's picture check uses about 190 MB less memory (782 MB instead of 974 MB for its six decodes) at the same speed. With a container CPU limit, checking a converted clip also uses less memory.
+- A big job's clip scan peaks at about 92 MB instead of 111 MB, as fast as before.
+- Recording card pictures and clip strips use less memory (38 pictures: 131 MB instead of 151 MB) and look exactly the same.
+- Busy Footage and Recordings pages use less memory while they load (about 10 MB instead of 30 MB with 40 requests at once) and answer a little faster.
+- Footage scans and timeline scrub previews use a little less memory, more so on machines with many cores; previews look exactly the same.
 
 ### Fixed
 
