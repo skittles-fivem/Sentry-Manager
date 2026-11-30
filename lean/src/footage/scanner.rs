@@ -338,7 +338,9 @@ pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> Sca
         };
         let unchanged = previous.filter(|p| mtime.is_some() && p.dirs.get(&rel) == mtime.as_ref());
         let mut batch = Vec::new();
-        let mut kept = Vec::new();
+        // (the files kept from the last scan by their places in its list, copied in with the lock
+        // held: not a second copy of a big folder's files between the walk and the list)
+        let mut kept: Vec<(usize, u64)> = Vec::new();
         let mut children = Vec::new();
         // (a listing that breaks off, or an entry it cannot tell the type of, reads the folder in part)
         let mut broke: Option<String> = None;
@@ -378,9 +380,9 @@ pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> Sca
                 continue;
             }
             let Some(class) = footage::classify(&child) else { continue };
-            if let Some(known) = unchanged.and_then(|p| p.files.get(&child)) {
-                if known.mtime_ms < recent_from {
-                    kept.push((known.clone(), place(number, children.len())));
+            if let Some((p, i)) = unchanged.and_then(|p| Some((p, p.files.position(&child)?))) {
+                if p.files[i].mtime_ms < recent_from {
+                    kept.push((i, place(number, children.len())));
                     children.push(Child::Kept);
                     continue;
                 }
@@ -408,10 +410,10 @@ pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> Sca
             }
         }
         o.tree.insert(number, children);
-        if !kept.is_empty() {
+        if let Some(p) = unchanged.filter(|_| !kept.is_empty()) {
             o.reused += kept.len();
-            for (f, at) in kept {
-                o.files.push(f);
+            for (i, at) in kept {
+                o.files.push(p.files[i].clone());
                 o.places.push(at);
             }
         }
@@ -601,6 +603,8 @@ mod tests {
         let again = scan(&root, Some(&prev), 4);
         assert_eq!(again.reused, 6);
         assert_eq!(order(&again), want);
+        // (each kept file is the last scan's entry as it was)
+        assert!(again.files.iter().all(|f| format!("{f:?}") == format!("{:?}", prev.files.get(&f.rel).unwrap())));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
