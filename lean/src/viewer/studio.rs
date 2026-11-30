@@ -386,6 +386,18 @@ fn run(cmd: &str, args: &[String], limit: Duration) -> (i32, String) {
     (code, reader.join().unwrap_or_default())
 }
 
+/// A strip's whole ffmpeg arguments: `args` (inputs, filters, the one frame) between the common
+/// head and the JPEG to `to`.
+fn strip_args(args: Vec<String>, to: &str) -> Vec<String> {
+    // (one filter thread and one encoding thread for this one small picture, not one of each
+    // per CPU with their own buffers: the same bytes, a few MB less a run on a machine with
+    // many CPUs; the inputs keep their own -threads 1)
+    let mut all: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "1", "-filter_complex_threads", "1"].map(String::from).to_vec();
+    all.extend(args);
+    all.extend(["-threads", "1", "-q:v", "5", "-y", to].map(String::from));
+    all
+}
+
 impl ClipStrips {
     pub fn new(dir: PathBuf, ffmpeg: String, ffprobe: String, slots: Arc<crate::thumbnails::Slots>) -> Arc<ClipStrips> {
         Arc::new(ClipStrips { dir, ffmpeg, ffprobe, q: Mutex::new(StripQueue::default()), slots, oldest_first_after: OLDEST_FIRST_AFTER, strip_wait: STRIP_WAIT, written: Default::default() })
@@ -425,9 +437,7 @@ impl ClipStrips {
         let tmp = PathBuf::from(format!("{}.{}.{}.tmp.jpg", target.display(), std::process::id(), rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()));
         let t = tmp.to_string_lossy().into_owned();
         let made = |args: Vec<String>| -> bool {
-            let mut all: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error"].map(String::from).to_vec();
-            all.extend(args);
-            all.extend(["-q:v", "5", "-y", &t].map(String::from));
+            let all = strip_args(args, &t);
             run(&self.ffmpeg, &all, Duration::from_secs(30)).0 == 0 && std::fs::metadata(&tmp).is_ok_and(|m| m.len() > 0)
         };
         let mut seek = Vec::new();
@@ -533,6 +543,15 @@ pub fn thumbnail_route(ctx: &dyn Ctx, strips: &Arc<ClipStrips>, body: &Value) ->
 mod tests {
     use super::*;
     use crate::viewer::testkit::Car;
+
+    #[test]
+    fn a_strip_scales_and_encodes_on_one_thread_with_its_inputs_and_frame_as_given() {
+        let given = ["-threads", "1", "-i", "/c/a.mp4", "-filter_complex", "x", "-map", "[strip]", "-frames:v", "1"].map(String::from).to_vec();
+        assert_eq!(
+            strip_args(given, "/t/s.jpg").join(" "),
+            "-nostdin -hide_banner -loglevel error -filter_threads 1 -filter_complex_threads 1 -threads 1 -i /c/a.mp4 -filter_complex x -map [strip] -frames:v 1 -threads 1 -q:v 5 -y /t/s.jpg"
+        );
+    }
 
     #[test]
     fn recording_thumbnails_and_strips_share_one_count() {
