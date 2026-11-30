@@ -264,6 +264,32 @@ pub fn usable_cpus(read: &dyn Fn(&str) -> String) -> usize {
     }
 }
 
+/// libavcodec's own decoder thread count when left to choose (threads auto): one more than
+/// the CPUs in this process's affinity, at most 16 (MAX_AUTO_THREADS). It does not see a
+/// cgroup CPU limit (compose `cpus:`), so in a container limited to 2 of 16 CPUs it starts 16
+/// frame threads, each holding frames of its own, that can never run at once.
+const FFMPEG_MAX_AUTO_THREADS: usize = 16;
+
+/// The `-threads` for a CPU decode: Some(the CPU limit rounded up, plus one, as ffmpeg's own
+/// rule counts) only when a cgroup CPU limit is below what ffmpeg would count from the
+/// affinity; None (ffmpeg's own choice, unchanged) otherwise. A decoder's frames are the same
+/// at any thread count; past the limit the extra threads only wait, holding memory.
+pub fn decode_threads_within_limit(read: &dyn Fn(&str) -> String) -> Option<usize> {
+    let allowed = allowed_cpus(&read("/proc/self/status"));
+    let limit = cgroup_cpu_limit(read)?;
+    if allowed == 0 || !limit.is_finite() || limit <= 0.0 {
+        return None;
+    }
+    let ffmpeg_own = (allowed + 1).min(FFMPEG_MAX_AUTO_THREADS);
+    let within = ((limit.ceil() as usize).max(1) + 1).min(FFMPEG_MAX_AUTO_THREADS);
+    (within < ffmpeg_own).then_some(within)
+}
+
+/// decode_threads_within_limit for this process
+pub fn decode_threads_here() -> Option<usize> {
+    decode_threads_within_limit(&read_trimmed)
+}
+
 fn read_trimmed(p: &str) -> String {
     std::fs::read_to_string(p).map(|s| s.trim().to_string()).unwrap_or_default()
 }
@@ -810,6 +836,26 @@ mod tests {
         assert!(n.parse::<u32>().is_ok_and(|n| n >= 1), "{n}");
         // (only input options: nothing of the encoder's own)
         assert!(!build_encode_args(&EncodeArgs { codec: "h265", encoder: "libx265", bitrate: Some(1e6), ..Default::default() }).unwrap().iter().any(|a| a == "-threads"));
+    }
+
+    #[test]
+    fn a_cpu_decode_is_given_threads_only_past_a_cgroup_cpu_limit() {
+        let files = |allowed: &str, max: &str| {
+            let (a, m) = (format!("Name:\tx\nCpus_allowed_list:\t{allowed}\n"), max.to_string());
+            move |p: &str| match p {
+                "/proc/self/status" => a.clone(),
+                "/proc/self/cgroup" => "0::/\n".to_string(),
+                "/sys/fs/cgroup/cpu.max" => m.clone(),
+                _ => String::new(),
+            }
+        };
+        let t = |allowed: &str, max: &str| decode_threads_within_limit(&files(allowed, max));
+        // no limit, or one ffmpeg's own count already keeps to: ffmpeg's choice
+        assert_eq!((t("0-3", "max 100000"), t("0-3", ""), t("0-3", "400000 100000"), t("0-3", "350000 100000")), (None, None, None, None));
+        // 2 of 16 CPUs: 3, not 16; 2.5 rounds up; 1 of 4: 2; 20 of 64: 16 (ffmpeg's cap) is already ffmpeg's own
+        assert_eq!((t("0-15", "200000 100000"), t("0-15", "250000 100000"), t("0-3", "100000 100000"), t("0-63", "2000000 100000")), (Some(3), Some(4), Some(2), None));
+        // 14 of 64: 15; an affinity it cannot read: ffmpeg's choice
+        assert_eq!((t("0-63", "1400000 100000"), t("", "200000 100000")), (Some(15), None));
     }
 
     #[test]

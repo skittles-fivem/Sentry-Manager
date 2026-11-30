@@ -373,9 +373,15 @@ fn probe_target(o: &VerifyOptions, target: &Path, label: &str) -> Result<Metadat
     parse_probe_metadata(&r.stdout).map_err(|k| json!({ "target": label, "kind": k }))
 }
 
-pub fn decode_args(candidate: &Path, accel: &[String]) -> Vec<String> {
+/// `threads`: a CPU decode's `-threads` (planner::decode_threads_here: only under a cgroup CPU
+/// limit ffmpeg does not see; None leaves ffmpeg's own count). The frames decoded, and so every
+/// check, are the same at any thread count.
+pub fn decode_args(candidate: &Path, accel: &[String], threads: Option<usize>) -> Vec<String> {
     let mut a: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-err_detect", "explode"].iter().map(|s| s.to_string()).collect();
     a.extend(accel.iter().cloned());
+    if let Some(t) = threads.filter(|_| accel.is_empty()) {
+        a.extend(["-threads".to_string(), t.to_string()]);
+    }
     a.push("-i".into());
     a.push(candidate.to_string_lossy().into_owned());
     a.extend(["-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough", "-progress", "pipe:1", "-nostats", "-f", "null", "-"].iter().map(|s| s.to_string()));
@@ -466,7 +472,7 @@ pub fn without_tolerated_stderr(stderr: &str) -> String {
 }
 
 fn run_decode_once(o: &VerifyOptions, candidate: &Path, accel: &[String]) -> Result<u64, Value> {
-    let r = match o.run_full_decode.run(&o.ffmpeg_path, &decode_args(candidate, accel), &run_opts(o)) {
+    let r = match o.run_full_decode.run(&o.ffmpeg_path, &decode_args(candidate, accel, if accel.is_empty() { super::planner::decode_threads_here() } else { None }), &run_opts(o)) {
         Ok(r) => r,
         Err(_) => return Err(json!({ "kind": "runner-threw" })),
     };
@@ -1310,6 +1316,21 @@ mod tests {
         assert_eq!(without_tolerated_stderr("    Last message repeated 2 times\n"), "    Last message repeated 2 times");
         assert_eq!(without_tolerated_stderr(&format!("{dts}\n{other}\n    Last message repeated 4 times")), format!("{other}\n    Last message repeated 4 times"));
         assert_eq!(without_tolerated_stderr(&format!("{dts} extra")), format!("{dts} extra"));
+    }
+
+    #[test]
+    fn decode_threads_go_before_the_input_on_the_cpu_only() {
+        let c = Path::new("/c.mp4");
+        let base = decode_args(c, &[], None);
+        assert!(!base.iter().any(|a| a == "-threads"), "ffmpeg's own count unless a CPU limit asks for fewer");
+        let three = decode_args(c, &[], Some(3));
+        let at = three.iter().position(|a| a == "-threads").unwrap();
+        assert_eq!((three[at + 1].as_str(), at < three.iter().position(|a| a == "-i").unwrap()), ("3", true));
+        let mut without = three.clone();
+        without.drain(at..at + 2);
+        assert_eq!(without, base, "nothing else changes");
+        let gpu = ["-hwaccel".to_string(), "cuda".to_string()];
+        assert_eq!(decode_args(c, &gpu, Some(3)), decode_args(c, &gpu, None), "a GPU decode keeps its own arguments");
     }
 
     #[test]
