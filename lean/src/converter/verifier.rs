@@ -574,6 +574,12 @@ struct Timing {
 }
 
 fn read_output_timing(bytes: &[u8]) -> Option<Timing> {
+    read_timing(bytes, &HashSet::new())
+}
+
+/// The container's timing; `zero_length`: the samples (before the last) that
+/// may last no time (an original's, left out of the encode as dropped frames).
+fn read_timing(bytes: &[u8], zero_length: &HashSet<usize>) -> Option<Timing> {
     let tree = mp4w::parse(bytes).ok()?;
     let (track, _) = mp4w::select_video_track(&tree).ok()?;
     let (width, height) = read_visual_dimensions(&tree, track)?;
@@ -586,7 +592,7 @@ fn read_output_timing(bytes: &[u8]) -> Option<Timing> {
     let mut ticks = Vec::with_capacity(idx.len());
     let mut samples = Vec::with_capacity(idx.len());
     for (i, s) in idx.iter().enumerate() {
-        if s.duration <= 0 && !(i == idx.len() - 1 && s.duration == 0) {
+        if s.duration <= 0 && !(s.duration == 0 && (i == idx.len() - 1 || zero_length.contains(&i))) {
             return None;
         }
         total += s.duration as i128;
@@ -642,11 +648,14 @@ fn hex64(s: &str) -> bool {
 }
 
 /// normalizeSourceTimeline's checks on a timeline (ours is typed already).
+/// A sample before the last may last no time only when it is left out as a
+/// dropped frame (frame_num::Undecodable zero_length).
 fn normalize_ok(t: &Timeline) -> bool {
     let n = t.samples.len();
+    let zero = zero_length_of(t);
     let mut records = Vec::new();
     for (i, s) in t.samples.iter().enumerate() {
-        if s.duration_us < 0 || (s.duration_us == 0 && i != n - 1) || s.sample_index != i {
+        if s.duration_us < 0 || (s.duration_us == 0 && i != n - 1 && !zero.contains(&i)) || s.sample_index != i {
             return false;
         }
         for r in &s.sei_nals {
@@ -676,6 +685,31 @@ fn dropped_of(t: &Timeline) -> Vec<usize> {
     }
 }
 
+/// The zero-length samples before the last that are left out as dropped
+/// frames (each one of the dropped samples, and lasting no time in the timeline)
+fn zero_length_of(t: &Timeline) -> HashSet<usize> {
+    let dropped = dropped_of(t);
+    let z = &t.undecodable.zero_length;
+    if z.iter().all(|i| dropped.contains(i) && t.samples.get(*i).is_some_and(|s| s.duration_us == 0)) {
+        z.iter().copied().collect()
+    } else {
+        HashSet::new()
+    }
+}
+
+/// Why a timeline with a zero-length sample before its last is not
+/// converted, for the source-invalid details (None: it has none, or they are
+/// all left out as dropped frames)
+fn zero_length_refusal(t: &Timeline) -> Option<Value> {
+    let n = t.samples.len();
+    let zero = zero_length_of(t);
+    let at: Vec<usize> = t.samples.iter().enumerate().filter(|(i, s)| s.duration_us == 0 && *i + 1 < n && !zero.contains(i)).map(|(i, _)| i).take(16).collect();
+    if at.is_empty() {
+        return None;
+    }
+    Some(json!({ "kind": "zero-length-frame", "sampleIndexes": at, "reason": t.undecodable.reason.clone().unwrap_or_else(|| "unsupported".into()) }))
+}
+
 fn same_timeline(a: &Timeline, b: &Timeline) -> bool {
     if a.samples.len() != b.samples.len() || a.events.len() != b.events.len() || dropped_of(a) != dropped_of(b) {
         return false;
@@ -692,7 +726,9 @@ struct SourceAuthority {
     timeline: Timeline,
     timing: Timing,
     lead_in_frames: usize,
+    /// dropped frames: the ones no decoder shows and the zero-length ones left out
     undecodable_frames: usize,
+    zero_length_frames: usize,
     expected: Vec<(i64, i64)>,
 }
 
@@ -704,13 +740,21 @@ fn read_source_authority(o: &VerifyOptions, sb: Option<u64>, ob: Option<u64>) ->
     if Some(bytes.len() as u64) != sb {
         return Err(failure(R::SOURCE_CHANGED, sb, ob, json!({ "statBytes": sb, "readBytes": bytes.len() })));
     }
+    source_authority(&bytes, o.source_timeline, sb, ob)
+}
+
+/// The original's timeline and timing, and the timing its encode must have.
+fn source_authority(bytes: &[u8], cached_timeline: Option<&Timeline>, sb: Option<u64>, ob: Option<u64>) -> Result<SourceAuthority, Verdict> {
     let invalid = || failure(R::SOURCE_INVALID, sb, ob, json!({ "kind": "h264-container" }));
-    let timeline = extract(&bytes).map_err(|_| invalid())?;
+    let timeline = extract(bytes).map_err(|_| invalid())?;
+    if let Some(why) = zero_length_refusal(&timeline) {
+        return Err(failure(R::SOURCE_INVALID, sb, ob, json!({ "kind": "h264-container", "zeroLength": why })));
+    }
     if !normalize_ok(&timeline) {
         return Err(invalid());
     }
     let lead_in_frames = timeline.lead_in.frames.unwrap_or(0);
-    let mut timing = read_output_timing(&bytes).ok_or_else(invalid)?;
+    let mut timing = read_timing(bytes, &zero_length_of(&timeline)).ok_or_else(invalid)?;
     if timing.samples.last().is_some_and(|s| s.1 == 0) {
         let last_pts = timing.samples.last().unwrap().0;
         timing.samples.pop();
@@ -724,7 +768,7 @@ fn read_source_authority(o: &VerifyOptions, sb: Option<u64>, ob: Option<u64>) ->
     if ts != timing.samples {
         return Err(invalid());
     }
-    if let Some(cached) = o.source_timeline {
+    if let Some(cached) = cached_timeline {
         if !normalize_ok(cached) {
             return Err(failure(R::SOURCE_TIMELINE_MISMATCH, sb, ob, json!({ "kind": "cache-invalid" })));
         }
@@ -748,7 +792,8 @@ fn read_source_authority(o: &VerifyOptions, sb: Option<u64>, ob: Option<u64>) ->
             None => return Err(invalid()),
         }
     }
-    Ok(SourceAuthority { undecodable_frames: dropped.len(), timeline, timing, lead_in_frames, expected })
+    let zero_length_frames = zero_length_of(&timeline).len();
+    Ok(SourceAuthority { undecodable_frames: dropped.len(), zero_length_frames, timeline, timing, lead_in_frames, expected })
 }
 
 fn frame_timing_mismatch(src: &[(i64, i64)], out: &[(i64, i64)]) -> Option<Value> {
@@ -1048,6 +1093,9 @@ fn verify_owned_snapshot(o: &VerifyOptions, profile_id: &str, sb: u64, ob: u64, 
         if src.undecodable_frames > 0 {
             m.insert("undecodableFrames".into(), json!(src.undecodable_frames));
         }
+        if src.zero_length_frames > 0 {
+            m.insert("zeroLengthFrames".into(), json!(src.zero_length_frames));
+        }
     };
     let frame_rate_proof = vfr.as_ref().map(|v| v["frameRateProof"].clone()).unwrap_or_else(|| json!({ "output": { "average": probe.average_rate.text, "real": probe.real_rate.text } }));
     if frame_delta > tol_frames {
@@ -1305,5 +1353,113 @@ mod tests {
         assert_eq!(inspector_area("telemetry.records[3]"), "telemetry");
         assert_eq!(inspector_area("mdat[0]"), "media");
         assert_eq!(inspector_area("video.sampleDescription"), "unknown");
+    }
+
+    // ---- zero-length frames (a car's file gave two frames one time)
+
+    fn job_clip() -> Vec<u8> {
+        std::fs::read(crate::reference::dir().join("job-clip.mp4")).unwrap()
+    }
+
+    fn authority(bytes: &[u8]) -> Result<SourceAuthority, Verdict> {
+        let n = Some(bytes.len() as u64);
+        source_authority(bytes, None, n, n)
+    }
+
+    /// The original's (pts, duration) in µs without the given samples, each
+    /// at its own time (a zero-length sample has none to give the one before).
+    fn without(bytes: &[u8], left_out: &[usize]) -> Vec<(i64, i64)> {
+        let all = read_timing(bytes, &left_out.iter().copied().collect()).unwrap().samples;
+        all.into_iter().enumerate().filter(|(i, _)| !left_out.contains(i)).map(|(_, s)| s).collect()
+    }
+
+    #[test]
+    fn a_zero_length_frame_in_the_middle_is_a_dropped_frame() {
+        let clip = super::super::testutil::with_zero_length(&job_clip(), &[10]);
+        let a = authority(&clip).unwrap_or_else(|v| panic!("{}", v.to_json()));
+        assert_eq!((a.undecodable_frames, a.zero_length_frames), (1, 1));
+        assert_eq!(a.timing.samples.len(), 24, "the original keeps its 24 frames");
+        assert_eq!(a.timing.samples[10].1, 0);
+        assert_eq!(a.timing.samples[10].0, a.timing.samples[11].0, "two frames at one time");
+        assert_eq!(a.expected.len(), 23, "its encode has one frame fewer");
+        assert_eq!(a.expected, without(&clip, &[10]), "every other frame at its own time");
+        assert_eq!(a.expected[9], a.timing.samples[9], "the frame before keeps its time (it gets none)");
+        // the original's container read with the zero-length frame, an encode's never
+        assert!(read_output_timing(&clip).is_none());
+        let t = &a.timeline;
+        assert!(normalize_ok(t) && zero_length_refusal(t).is_none());
+        // a cached timeline must say the same: without the frame left out it is refused
+        let mut cached = t.clone();
+        cached.undecodable.zero_length.clear();
+        assert!(!normalize_ok(&cached));
+        let n = Some(clip.len() as u64);
+        assert_eq!(source_authority(&clip, Some(&cached), n, n).err().unwrap().reason, Some(R::SOURCE_TIMELINE_MISMATCH));
+        assert!(source_authority(&clip, Some(t), n, n).is_ok());
+    }
+
+    #[test]
+    fn several_zero_length_frames_apart_and_together() {
+        for zero in [vec![3, 17], vec![10, 11], vec![10, 11, 12], vec![1], vec![22]] {
+            let clip = super::super::testutil::with_zero_length(&job_clip(), &zero);
+            let a = authority(&clip).unwrap_or_else(|v| panic!("{zero:?}: {}", v.to_json()));
+            assert_eq!((a.undecodable_frames, a.zero_length_frames), (zero.len(), zero.len()), "{zero:?}");
+            assert_eq!(a.expected, without(&clip, &zero), "{zero:?}");
+            assert_eq!(a.expected.len(), 24 - zero.len());
+            assert_eq!(a.timeline.undecodable.samples, zero);
+        }
+    }
+
+    #[test]
+    fn a_zero_length_first_frame_is_refused_with_its_reason() {
+        for zero in [vec![0], vec![0, 1], vec![0, 9]] {
+            let clip = super::super::testutil::with_zero_length(&job_clip(), &zero);
+            let v = authority(&clip).err().unwrap();
+            assert_eq!(v.reason, Some(R::SOURCE_INVALID));
+            assert_eq!(v.details["kind"], "h264-container");
+            assert_eq!(v.details["zeroLength"], json!({ "kind": "zero-length-frame", "sampleIndexes": zero, "reason": "zero-length-first" }));
+        }
+    }
+
+    #[test]
+    fn a_zero_length_frames_telemetry_goes_to_the_frame_before() {
+        let clip = super::super::testutil::with_zero_length(&job_clip(), &[10]);
+        let a = authority(&clip).unwrap();
+        let t = &a.timeline;
+        assert!(t.samples[10].has_telemetry && t.samples[9].has_telemetry, "the clip has telemetry on every frame");
+        let outputs: Vec<OutputSample> = a.expected.iter().map(|&(p, d)| OutputSample { pts_us: p as f64, duration_us: Some(d as f64) }).collect();
+        let m = map_to_output(t, &outputs).unwrap();
+        assert_eq!(m.len(), 23);
+        let fp = |k: usize| t.samples[k].sei_nals.iter().map(|r| r.fingerprint.clone()).collect::<Vec<_>>();
+        let got = |k: usize| m[k].sei_nals.iter().map(|r| r.fingerprint.clone()).collect::<Vec<_>>();
+        assert_eq!(got(9), [fp(9), fp(10)].concat(), "the zero-length frame's record follows the frame before's");
+        assert_eq!(got(10), fp(11));
+        assert_eq!(got(22), fp(23));
+        assert_eq!(m.iter().map(|s| s.sei_nals.len()).sum::<usize>(), t.events.len(), "every record kept");
+    }
+
+    #[test]
+    fn a_zero_length_last_frame_is_handled_as_before() {
+        let clip = super::super::testutil::with_zero_length(&job_clip(), &[23]);
+        let a = authority(&clip).unwrap();
+        let t = &a.timeline;
+        assert_eq!(t.undecodable.frames, Some(0), "nothing dropped");
+        assert!(t.undecodable.zero_length.is_empty());
+        assert_eq!((a.undecodable_frames, a.zero_length_frames), (0, 0));
+        assert_eq!(a.timing.samples.len(), 23, "the last frame is trimmed, as before");
+        assert_eq!(a.expected, a.timing.samples);
+        // with one in the middle as well: that one is dropped, the last trimmed
+        let clip = super::super::testutil::with_zero_length(&job_clip(), &[12, 23]);
+        let a = authority(&clip).unwrap();
+        assert_eq!(a.timeline.undecodable.samples, vec![12]);
+        assert_eq!(a.expected.len(), 22);
+        assert_eq!(a.expected, without(&clip, &[12, 23]));
+    }
+
+    #[test]
+    fn an_encode_with_a_zero_length_frame_in_the_middle_is_never_accepted() {
+        // the converted copy must have each frame at a time of its own
+        let clip = super::super::testutil::with_zero_length(&job_clip(), &[10]);
+        assert!(read_output_timing(&clip).is_none());
+        assert!(read_output_timing(&super::super::testutil::with_zero_length(&job_clip(), &[23])).is_some(), "a zero-length last one is as before");
     }
 }

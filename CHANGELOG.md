@@ -19,6 +19,10 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 - A big conversion job keeps its clip list on disk instead of in memory: a 40,000-clip job peaks at about 108 MB instead of about 300 MB, and the Encoder page refreshes faster.
 - Update notices and the red critical-update bar no longer show an install command: they say which build is out and link to Settings → Updates, where the instructions are.
 
+### Fixed
+
+- A clip whose car-made file has a frame lasting no time (two frames at the same moment) now converts instead of failing as source-invalid: that frame is left out, like a frame the car skipped, and every other frame keeps its original time.
+
 ## Build 173: Faster and lighter, part two
 
 _November 29, 2026_

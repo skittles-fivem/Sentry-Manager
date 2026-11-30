@@ -156,6 +156,8 @@ pub struct EncodeRequest<'a> {
     pub quality: Option<&'a str>,
     pub duration_us: Option<i64>,
     pub hold_frames: i64,
+    /// pictures the encode leaves out (lead_in::filtered_frames); only encoded here
+    pub drop_frames: &'a [usize],
     /// Smallest (CPU only), and whether its clip keeps the original's frame order
     pub smallest: Option<super::super::planner::Smallest>,
     pub keep_order: bool,
@@ -210,6 +212,7 @@ impl Service {
             hw_frames: r.decode.is_some_and(|d| d.iter().any(|a| a == "-hwaccel_output_format")),
             device,
             hold_frames: r.hold_frames,
+            drop_frames: r.drop_frames,
             smallest: r.smallest,
             keep_order: r.smallest.is_some() && r.keep_order,
             ..Default::default()
@@ -430,6 +433,10 @@ impl Service {
     /// saving stay here.
     fn run_remote(&self, rt: &Arc<Runtime>, item_id: &str, r: &EncodeRequest) -> Result<(), &'static str> {
         let Some(nodes) = self.0.o.remote_nodes.clone() else { return Err("encoder-start-failed") };
+        // (a node is not told which pictures to leave out: convert keeps such a clip here)
+        if !r.drop_frames.is_empty() {
+            return Err("encoder-start-failed");
+        }
         let device = r.encoder.device.as_ref().map(|d| d.id.clone()).unwrap_or_default();
         let child = nodes
             .encode(crate::nodes::main_side::EncodeRequest {

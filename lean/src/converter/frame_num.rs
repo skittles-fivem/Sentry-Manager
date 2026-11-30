@@ -459,14 +459,23 @@ pub struct Undecodable {
     pub timescale: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ticks: Option<Vec<u64>>,
+    /// The samples of `samples` that last no time and are not the last one
+    /// (the car's file gave two frames the same time). The decoder shows
+    /// them, so the encode leaves them out itself (lead_in::filtered_frames);
+    /// like a skipped frame, each one's time (none) goes to the frame before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zero_length: Vec<usize>,
 }
+
+/// At most this many zero-length frames in one clip are left out (more are refused)
+pub const MAX_ZERO_LENGTH_FRAMES: usize = 600;
 
 impl Undecodable {
     fn none(reason: Option<&str>) -> Undecodable {
-        Undecodable { frames: Some(0), samples: vec![], reason: reason.map(String::from), timescale: None, duration_ticks: None }
+        Undecodable { frames: Some(0), samples: vec![], reason: reason.map(String::from), timescale: None, duration_ticks: None, zero_length: vec![] }
     }
     fn unknown(reason: &str) -> Undecodable {
-        Undecodable { frames: None, samples: vec![], reason: Some(reason.into()), timescale: None, duration_ticks: None }
+        Undecodable { frames: None, samples: vec![], reason: Some(reason.into()), timescale: None, duration_ticks: None, zero_length: vec![] }
     }
 }
 
@@ -528,6 +537,104 @@ impl FrameNumScanner {
     }
 
     pub fn describe(&self, samples: &[Sample], timescale: u32, lead_in: &super::lead_in::LeadIn) -> Undecodable {
+        let tail = if !samples.is_empty() && samples.last().unwrap().duration == 0 { 1 } else { 0 };
+        let real = samples.len() - tail;
+        // samples that last no time before the last one: none in the clips
+        // the Node converter knew, whose rules then stay exactly as they were
+        let zero: Vec<usize> = (0..real).filter(|&i| samples[i].duration == 0).collect();
+        if zero.is_empty() {
+            return self.describe_skipped(samples, timescale, lead_in);
+        }
+        if zero.len() > MAX_ZERO_LENGTH_FRAMES {
+            return Undecodable::unknown("zero-length-frames");
+        }
+        // where the decoder starts showing pictures, and the ones it skips
+        let (start, found) = if self.reason == Some("gaps-allowed") {
+            // (gaps are concealed: nothing skipped; it starts at the first keyframe)
+            match lead_in.frames {
+                Some(f) => (f, vec![]),
+                None => return Undecodable::unknown("lead-in"),
+            }
+        } else if let Some(r) = self.reason {
+            return Undecodable::unknown(r);
+        } else {
+            if self.pictures.len() != samples.len() {
+                return Undecodable::unknown("unreadable");
+            }
+            let Some(start) = self.pictures.iter().position(|p| p.as_ref().is_some_and(|p| p.idr)) else { return Undecodable::unknown("zero-length-no-keyframe") };
+            if start >= real {
+                return Undecodable::unknown("zero-length-no-keyframe");
+            }
+            let decoded = &self.pictures[start..real];
+            if decoded.iter().any(|p| p.is_none()) {
+                return Undecodable::unknown("unreadable");
+            }
+            let decoded: Vec<Picture> = decoded.iter().map(|p| p.clone().unwrap()).collect();
+            let sps = self.sps.as_ref().unwrap();
+            match dropped_pictures(&decoded, 1u64 << sps.log2_max_frame_num, sps.poc_type) {
+                Ok(f) => (start, f.into_iter().map(|p| p + start).collect::<Vec<usize>>()),
+                Err(_) => return Undecodable::unknown("frame-num"),
+            }
+        };
+        if lead_in.frames != Some(start) || (start > 0 && lead_in.hold != start) {
+            return Undecodable::unknown("lead-in");
+        }
+        // the first frame has no frame before it to take its place, and a
+        // frame before the first keyframe is never decoded (the held frames
+        // stand in for those)
+        if zero[0] == 0 {
+            return Undecodable::unknown("zero-length-first");
+        }
+        if zero[0] < start {
+            return Undecodable::unknown("zero-length-lead-in");
+        }
+        let mut dropped: Vec<usize> = found.iter().chain(zero.iter()).copied().collect();
+        dropped.sort_unstable();
+        dropped.dedup();
+        match Self::merged_ticks(samples, timescale, real, &dropped) {
+            Ok(ticks) => {
+                // (one the decoder skips is not left out a second time)
+                let zero_length = zero.into_iter().filter(|z| !found.contains(z)).collect();
+                Undecodable { frames: Some(dropped.len()), samples: dropped, reason: None, timescale: Some(timescale), duration_ticks: Some(ticks), zero_length }
+            }
+            Err(r) => Undecodable::unknown(r),
+        }
+    }
+
+    /// Each output frame's duration: a dropped sample's time goes to the frame before.
+    fn merged_ticks(samples: &[Sample], timescale: u32, real: usize, dropped: &[usize]) -> Result<Vec<u64>, &'static str> {
+        if samples[0].pts != 0 || timescale == 0 {
+            return Err("timing");
+        }
+        let dropped: HashSet<usize> = dropped.iter().copied().collect();
+        let mut ticks: Vec<u64> = Vec::new();
+        for i in 0..real {
+            let s = &samples[i];
+            // (after a sample that lasts no time, the next one starts at its time)
+            if s.pts != s.dts || (i > 0 && (s.pts < samples[i - 1].pts || (s.pts == samples[i - 1].pts && samples[i - 1].duration != 0))) {
+                return Err("reordered");
+            }
+            if s.duration < 0 || (s.duration == 0 && !dropped.contains(&i)) || s.duration as u64 > UINT32_MAX {
+                return Err("timing");
+            }
+            if !dropped.contains(&i) {
+                ticks.push(s.duration as u64);
+            } else if let Some(l) = ticks.last_mut() {
+                *l += s.duration as u64;
+            } else {
+                // durationTicks[-1] += d in JS gives NaN at the end: never
+                // reached, a dropped picture always follows an IDR
+                return Err("timing");
+            }
+            if *ticks.last().unwrap() > UINT32_MAX {
+                return Err("timing");
+            }
+        }
+        Ok(ticks)
+    }
+
+    /// describeUndecodable as the Node converter had it (no zero-length frame before the last)
+    fn describe_skipped(&self, samples: &[Sample], timescale: u32, lead_in: &super::lead_in::LeadIn) -> Undecodable {
         if self.reason == Some("gaps-allowed") {
             return Undecodable::none(Some("gaps-allowed"));
         }
@@ -559,33 +666,10 @@ impl FrameNumScanner {
         if lead_in.frames != Some(start) || (start > 0 && lead_in.hold != start) {
             return Undecodable::unknown("lead-in");
         }
-        if samples[0].pts != 0 || timescale == 0 {
-            return Undecodable::unknown("timing");
+        match Self::merged_ticks(samples, timescale, real, &found) {
+            Ok(ticks) => Undecodable { frames: Some(found.len()), samples: found, reason: None, timescale: Some(timescale), duration_ticks: Some(ticks), zero_length: vec![] },
+            Err(r) => Undecodable::unknown(r),
         }
-        let dropped: HashSet<usize> = found.iter().copied().collect();
-        let mut ticks: Vec<u64> = Vec::new();
-        for i in 0..real {
-            let s = &samples[i];
-            if s.pts != s.dts || (i > 0 && s.pts <= samples[i - 1].pts) {
-                return Undecodable::unknown("reordered");
-            }
-            if s.duration <= 0 || s.duration as u64 > UINT32_MAX {
-                return Undecodable::unknown("timing");
-            }
-            if !dropped.contains(&i) {
-                ticks.push(s.duration as u64);
-            } else if let Some(l) = ticks.last_mut() {
-                *l += s.duration as u64;
-            } else {
-                // durationTicks[-1] += d in JS gives NaN at the end: never
-                // reached, a dropped picture always follows an IDR
-                return Undecodable::unknown("timing");
-            }
-            if *ticks.last().unwrap() > UINT32_MAX {
-                return Undecodable::unknown("timing");
-            }
-        }
-        Undecodable { frames: Some(found.len()), samples: found, reason: None, timescale: Some(timescale), duration_ticks: Some(ticks) }
     }
 }
 
@@ -646,7 +730,7 @@ mod tests {
 
     #[test]
     fn undecodable_count_needs_ordered_samples() {
-        let u = Undecodable { frames: Some(2), samples: vec![3, 9], reason: None, timescale: Some(1), duration_ticks: Some(vec![]) };
+        let u = Undecodable { frames: Some(2), samples: vec![3, 9], reason: None, timescale: Some(1), duration_ticks: Some(vec![]), zero_length: vec![] };
         assert_eq!(undecodable_frames(Some(&u)), 2);
         let v = Undecodable { samples: vec![9, 3], ..u.clone() };
         assert_eq!(undecodable_frames(Some(&v)), 0);

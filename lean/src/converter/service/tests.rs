@@ -304,6 +304,65 @@ fn conversions_as_node_runs_them() {
     }
 }
 
+// ---- a car's file with a zero-length frame -------------------------------------
+
+/// (pts, duration) of each video sample, in the track's time scale, and the scale
+fn sample_ticks(p: &Path) -> (u32, Vec<(i128, i64)>) {
+    let b = fs::read(p).unwrap();
+    let tree = super::super::mp4w::parse(&b).unwrap();
+    let (track, _) = super::super::mp4w::select_video_track(&tree).unwrap();
+    let ts = super::super::mp4w::track_timescale(&tree, track, |c, m| super::super::error::CError::new(c, m)).unwrap();
+    (ts, super::super::mp4w::build_sample_index(&tree, track).unwrap().iter().map(|s| (s.pts, s.duration)).collect())
+}
+
+/// The clip's frame 10 lasts no time (frame 11 starts at its time), as in the
+/// owner's RecentClips clip: it converts in place and to a separate folder,
+/// verified (Full), with one frame fewer and every other frame at its own time.
+#[test]
+fn a_clip_with_a_zero_length_frame_converts_with_every_frame_at_its_time() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265");
+        return;
+    }
+    let original = super::super::testutil::with_zero_length(&fs::read(&fixtures().clip).unwrap(), &[10]);
+    let (ts, all) = {
+        let p = fixtures().dir.join("zero-length.mp4");
+        fs::write(&p, &original).unwrap();
+        sample_ticks(&p)
+    };
+    assert_eq!(all.len(), 24);
+    assert_eq!((all[10].1, all[10].0), (0, all[11].0), "two frames at one time");
+    let kept: Vec<(i128, i64)> = all.iter().enumerate().filter(|(i, _)| *i != 10).map(|(_, s)| *s).collect();
+    for (mode, network) in [("separate", "direct"), ("replace", "direct"), ("replace", "staging")] {
+        let base = make_base(&format!("zero-length-{mode}-{network}"), 1);
+        let name = clip_name(0);
+        fs::write(base.join("footage").join(EVENT).join(&name), &original).unwrap();
+        let (names, before) = names_and_hashes(&base);
+        // (its own copy of the recording ffmpeg: the runs it asked for are this test's)
+        let ffmpeg = base.join("ffmpeg-one-frame-thread");
+        fs::write(&ffmpeg, FFMPEG_ONE_FRAME_THREAD).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ffmpeg, fs::Permissions::from_mode(0o755)).unwrap();
+        let c = open(&base, ffmpeg.to_str().unwrap(), "ffprobe", None);
+        c.start().unwrap();
+        let mut cfg = config(&base, mode, network, 1);
+        cfg["lanes"] = json!([{ "device": "cpu", "concurrency": 1 }]);
+        cfg["verifyMode"] = json!("full");
+        let id = c.service.start(&cfg).unwrap();
+        let job = c.service.when_idle(&id).unwrap();
+        c.shutdown();
+        assert_recovered(&base, &job, mode, &names, &before);
+        let out = output_of(&base, mode, &name);
+        assert_eq!(sample_ticks(&out), (ts, kept.clone()), "{mode} {network}: 23 frames, each at its original time");
+        let o = Command::new("ffprobe").args(["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"]).arg(&out).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "23", "{mode} {network}: 23 frames decode");
+        // the encode left the zero-length frame out itself (no node, no zero-copy)
+        let ran = ffmpeg_calls(&ffmpeg, &base);
+        assert!(ran.iter().any(|c| c.windows(2).any(|w| w[0] == "-vf" && w[1] == "select=not(eq(n\\,10))")), "{ran:?}");
+        fs::remove_dir_all(&base).unwrap();
+    }
+}
+
 // ---- the crash suites ----------------------------------------------------------
 
 fn copy_field(item: &Value) -> &'static str {

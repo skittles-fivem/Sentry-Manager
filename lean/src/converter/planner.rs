@@ -302,6 +302,9 @@ pub struct EncodeArgs<'a> {
     pub keep_order: bool,
     /// libx265's thread pool size (None: this machine's, default_x265_pools)
     pub x265_pools: Option<usize>,
+    /// pictures left out, as the decoder shows them (lead_in::filtered_frames:
+    /// the original's zero-length frames), in order
+    pub drop_frames: &'a [usize],
 }
 
 /// buildEncodeArgs (cpuPreset defaults to CPU_ENCODER_PRESET, as in Node)
@@ -331,7 +334,21 @@ pub fn build_encode_args(a: &EncodeArgs) -> Result<Vec<String>, String> {
     if a.hold_frames > 0 && a.hw_frames {
         return Err("Held lead-in frames need system-memory frames".into());
     }
-    let hold: Vec<String> = if a.hold_frames > 0 { vec![format!("tpad=start={}:start_mode=clone", a.hold_frames)] } else { vec![] };
+    if !a.drop_frames.is_empty() && a.hw_frames {
+        return Err("Frames left out need system-memory frames".into());
+    }
+    if a.drop_frames.len() > super::frame_num::MAX_ZERO_LENGTH_FRAMES || a.drop_frames.windows(2).any(|w| w[1] <= w[0]) {
+        return Err("dropFrames must be at most 600 increasing frame numbers".into());
+    }
+    // the pictures left out first (counted as decoded), then the held lead-in
+    let mut hold: Vec<String> = vec![];
+    if !a.drop_frames.is_empty() {
+        let each: Vec<String> = a.drop_frames.iter().map(|n| format!("eq(n\\,{n})")).collect();
+        hold.push(format!("select=not({})", each.join("+")));
+    }
+    if a.hold_frames > 0 {
+        hold.push(format!("tpad=start={}:start_mode=clone", a.hold_frames));
+    }
     let mut args: Vec<String> = Vec::new();
     let enc = a.encoder;
     if enc.ends_with("_vaapi") && !a.hw_frames {
@@ -785,6 +802,28 @@ mod tests {
     }
 
     #[test]
+    fn frames_left_out_are_one_select_before_the_held_lead_in() {
+        let base = EncodeArgs { codec: "h265", encoder: "libx265", bitrate: Some(1e6), x265_pools: Some(1), ..Default::default() };
+        let vf = |a: &[String]| a.windows(2).find(|w| w[0] == "-vf").map(|w| w[1].clone());
+        assert_eq!(vf(&build_encode_args(&base).unwrap()), None);
+        let one = build_encode_args(&EncodeArgs { drop_frames: &[10], ..base.clone() }).unwrap();
+        assert_eq!(vf(&one).as_deref(), Some("select=not(eq(n\\,10))"));
+        let both = build_encode_args(&EncodeArgs { drop_frames: &[3, 9], hold_frames: 5, ..base.clone() }).unwrap();
+        assert_eq!(vf(&both).as_deref(), Some("select=not(eq(n\\,3)+eq(n\\,9)),tpad=start=5:start_mode=clone"));
+        // the rest of the arguments as without
+        let without: Vec<String> = build_encode_args(&EncodeArgs { hold_frames: 5, ..base.clone() }).unwrap();
+        let swapped: Vec<String> = without.iter().map(|a| if a.starts_with("tpad=") { vf(&both).unwrap() } else { a.clone() }).collect();
+        assert_eq!(both, swapped);
+        let vaapi = build_encode_args(&EncodeArgs { encoder: "hevc_vaapi", drop_frames: &[2], ..base.clone() }).unwrap();
+        assert_eq!(vf(&vaapi).as_deref(), Some("select=not(eq(n\\,2)),format=nv12,hwupload"));
+        assert!(build_encode_args(&EncodeArgs { encoder: "hevc_nvenc", hw_frames: true, drop_frames: &[2], ..base.clone() }).unwrap_err().contains("system-memory"));
+        assert!(build_encode_args(&EncodeArgs { drop_frames: &[4, 4], ..base.clone() }).is_err());
+        assert!(build_encode_args(&EncodeArgs { drop_frames: &[5, 2], ..base.clone() }).is_err());
+        let many: Vec<usize> = (0..601).collect();
+        assert!(build_encode_args(&EncodeArgs { drop_frames: &many, ..base }).is_err());
+    }
+
+    #[test]
     fn a_lead_in_adds_one_clone_pad_in_front() {
         let families = [("h265", vec!["libx265", "hevc_nvenc", "hevc_qsv", "hevc_amf", "hevc_vaapi", "hevc_videotoolbox"]), ("av1", vec!["libsvtav1", "libaom-av1", "av1_nvenc", "av1_qsv", "av1_amf", "av1_vaapi", "av1_videotoolbox"])];
         let pad = "tpad=start=17:start_mode=clone";
@@ -871,7 +910,7 @@ mod tests {
                         for hw in [false, true] {
                             for hold in [0, 5] {
                                 for preset in ["", "fast", "faster"] {
-                                    let r = build_encode_args(&EncodeArgs { codec, encoder: enc, bitrate: Some(1_234_567.5), quality: q, device: d, hw_frames: hw, hold_frames: hold, cpu_preset: Some(preset), vaapi_device: None, smallest: None, keep_order: false, x265_pools: None });
+                                    let r = build_encode_args(&EncodeArgs { codec, encoder: enc, bitrate: Some(1_234_567.5), quality: q, device: d, hw_frames: hw, hold_frames: hold, cpu_preset: Some(preset), vaapi_device: None, smallest: None, keep_order: false, x265_pools: None, drop_frames: &[] });
                                     mine.push(r.map(|a| json!(a)).unwrap_or(json!("error")));
                                 }
                             }

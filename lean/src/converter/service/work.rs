@@ -1249,6 +1249,8 @@ impl Service {
         let timeline = self.0.o.tools.read_timeline(source, &signal).map_err(Fail::from)?;
         timing.mark("timeline");
         let hold_frames = super::super::lead_in::hold_frames(Some(&timeline.lead_in)) as i64;
+        // the original's zero-length frames, left out by the encode
+        let drop_frames = super::super::lead_in::filtered_frames(Some(&timeline.lead_in), Some(&timeline.undecodable));
         let codec = config["codec"].as_str().unwrap_or("h265").to_string();
         let profile_id = config["profileId"].as_str().unwrap_or("").to_string();
         let custom = profile_id == "custom";
@@ -1274,6 +1276,10 @@ impl Service {
             None => self.0.o.tools.select(&codec),
         }
         .map_err(Fail::from)?;
+        // a node is not told which pictures to leave out: such a clip is encoded here
+        if !drop_frames.is_empty() && selected.remote {
+            selected = self.local_encoder(&codec, cpu_only)?;
+        }
         let mut used_cpu_fallback = !selected.hardware;
         // set once a node gave the clip back (or its lane landed here because
         // the node has no encoder for the codec): its encodes here wait their turn
@@ -1282,7 +1288,7 @@ impl Service {
             return Err(service_error("NODE_NO_ENCODER"));
         }
         let mut check: Option<CheckSlot> = None;
-        let zero_copy = hold_frames == 0;
+        let zero_copy = hold_frames == 0 && drop_frames.is_empty();
         let mut tiers = self.encode_decode_tiers(&selected, zero_copy);
         let mut failed_tiers: Vec<String> = vec![];
         let mut tier_retry = false;
@@ -1318,7 +1324,7 @@ impl Service {
             };
             let used_tier = tiers.first().cloned();
             let fallback = if from_node { Some(self.take_fallback_slot(rt)?) } else { None };
-            let encoded = self.run_child(rt, &id, &EncodeRequest { source, target: &reserved.path, codec: &codec, encoder: &selected, bitrate, quality: quality.as_deref(), duration_us, hold_frames, smallest, keep_order, decode: used_tier.as_ref().map(|t| t.1.as_slice()), lane_id: lane.map(|l| l.id.as_str()) });
+            let encoded = self.run_child(rt, &id, &EncodeRequest { source, target: &reserved.path, codec: &codec, encoder: &selected, bitrate, quality: quality.as_deref(), duration_us, hold_frames, drop_frames: &drop_frames, smallest, keep_order, decode: used_tier.as_ref().map(|t| t.1.as_slice()), lane_id: lane.map(|l| l.id.as_str()) });
             drop(fallback);
             timing.mark("encode");
             if let Err(code) = encoded {

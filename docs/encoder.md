@@ -93,9 +93,15 @@ with *Load these*, which fills the form only when you click it.
   share) is stopped and redone the slower way, or fails. The automatic
   window resumes its job even when the pause had not taken effect yet.
 - **Unusual Tesla clips convert too.** Some clips start partway into a
-  group of frames, or have a frame Tesla's encoder skipped; both convert
+  group of frames, have a frame Tesla's encoder skipped, or have a frame
+  that lasts no time (two frames at the same moment); all of them convert
   with every frame at its original time and the telemetry intact, and are
-  verified like any other clip.
+  verified like any other clip. A frame that lasts no time is left out like
+  a skipped one (its telemetry goes with the frame before it), so the
+  converted clip has one frame fewer. Such a clip is always encoded on this
+  server, never on a node. A clip whose very first frame lasts no time, or
+  one before its first keyframe, is not converted: it fails as
+  `source-invalid` and the details say why.
 - **Frames stay on the GPU.** On NVIDIA (NVDEC into NVENC) and on AMD and
   Intel through VA-API, a clip is decoded and encoded on the GPU without
   copying each frame to the computer's memory and back. A GPU or driver that
