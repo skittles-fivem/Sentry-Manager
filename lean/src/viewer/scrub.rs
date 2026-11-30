@@ -451,7 +451,9 @@ impl ScrubFrames {
                     let mut cmd = Command::new(&self.ffmpeg);
                     cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
                     if quick {
-                        cmd.args(["-skip_frame", "nokey"]);
+                        // (keyframes alone: each stands by itself, so frame threads only add a
+                        // decoder copy and frames in flight; slice threads are as fast or faster)
+                        cmd.args(["-skip_frame", "nokey", "-thread_type", "slice"]);
                     } else {
                         cmd.args(["-skip_loop_filter", "all"]);
                     }
@@ -933,8 +935,9 @@ mod tests {
         let runs: Vec<Vec<&str>> = text.split("--\n").filter(|r| !r.is_empty()).map(|r| r.lines().collect()).collect();
         assert_eq!(runs.len(), 3);
         assert!(runs[0].contains(&"pipe:0"), "the keyframes piped in: {:?}", runs[0]);
-        assert!(runs[1].contains(&"nokey"), "{:?}", runs[1]);
+        assert!(runs[1].windows(4).any(|w| w == ["-skip_frame", "nokey", "-thread_type", "slice"]), "{:?}", runs[1]);
         assert!(runs[2].contains(&"-skip_loop_filter"), "{:?}", runs[2]);
+        assert!(!runs[0].contains(&"-thread_type") && !runs[2].contains(&"-thread_type"), "every frame decoded: frame threads as before");
         for run in &runs {
             let out = run.iter().position(|a| *a == "-vf").unwrap();
             let after = &run[out + 2..run.len() - 1];
