@@ -347,8 +347,8 @@ fn repeated_frame_nums_convert_every_frame_at_its_time() {
     // A car's file whose encoder gave a reference picture the frame_num of
     // the one before it: FFmpeg shows both (frame_num::repeat_is_shown), so
     // nothing more is dropped. Alone, with a zero-length frame (the car's
-    // 2026-11-28_14-07-22-right_repeater.mp4 has both on one pair of
-    // pictures, at one time), and with a frame the decoder skips.
+    // 2026-11-28_14-07-22-right_repeater.mp4 has both, about 0.7 s apart:
+    // frames 1377/1378 share a time, 1403/1404 a frame_num), and with a frame the decoder skips.
     if !have("ffmpeg", "-version") || !have("ffprobe", "-version") {
         eprintln!("skipped: needs ffmpeg and ffprobe");
         return;
@@ -365,8 +365,8 @@ fn repeated_frame_nums_convert_every_frame_at_its_time() {
         ("repeat-gap-after", repeat(&job_clip, &[5], false), vec![], vec![]),
         ("repeat-after-keyframe", repeat(&job_clip, &[13], true), vec![], vec![]),
         ("repeat-three", repeat(&job_clip, &[5, 6], true), vec![], vec![]),
-        // with a zero-length frame: the pair at one time (the car's clip),
-        // the zero-length one the repeat itself, and apart
+        // with a zero-length frame: next to the repeat, the zero-length one the
+        // repeat itself, and apart (the car's clip)
         ("repeat-and-zero-length", zero_length(&repeat(&job_clip, &[6], true), &[5]), vec![5], vec![]),
         ("repeat-is-zero-length", zero_length(&repeat(&job_clip, &[6], true), &[6]), vec![6], vec![]),
         ("repeat-and-zero-length-apart", zero_length(&repeat(&job_clip, &[3], true), &[15]), vec![15], vec![]),

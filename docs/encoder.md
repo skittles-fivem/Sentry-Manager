@@ -95,8 +95,8 @@ with *Load these*, which fills the form only when you click it.
 - **Unusual Tesla clips convert too.** Some clips start partway into a
   group of frames, have a frame Tesla's encoder skipped, have a frame
   that lasts no time (two frames at the same moment), or have a frame that
-  repeats the frame number of the one before it (often the same two
-  frames, so a clip has both); all of them convert with every frame at its
+  repeats the frame number of the one before it (a clip can have both,
+  anywhere in it); all of them convert with every frame at its
   original time and the telemetry intact, and are verified like any other
   clip. A frame that lasts no time is left out like a skipped one (its
   telemetry goes with the frame before it), so the converted clip has one
