@@ -497,12 +497,29 @@ pub fn scan(root: &Path, previous: Option<&Previous>, concurrency: usize) -> Sca
 /// holds each file's place in the walk's tree.
 fn node_order(mut files: Vec<FileEntry>, places: &[u64], tree: &mut HashMap<u32, Vec<Child>>) -> Vec<FileEntry> {
     debug_assert_eq!(files.len(), places.len());
+    // each folder's entries numbered one after another (`slot`), each file's turn kept at its
+    // slot: a list of numbers, not a map from every place
+    let dirs = tree.keys().max().map_or(0, |&n| n as usize + 1);
+    let mut start = vec![0u32; dirs + 1];
+    for d in 0..dirs {
+        start[d + 1] = start[d] + tree.get(&(d as u32)).map_or(0, |c| c.len() as u32);
+    }
+    let slot = |at: u64| -> Option<usize> {
+        let (d, i) = ((at >> 32) as usize, at & 0xffff_ffff);
+        (d < dirs && start[d] as u64 + i < start[d + 1] as u64).then(|| (start[d] as u64 + i) as usize)
+    };
+    const NONE: u32 = u32::MAX;
+    let mut turn = vec![NONE; start[dirs] as usize];
+    let mut turns = 0u32;
     // each file's turn, by its place: a folder's files kept from the last scan the moment the
     // folder is listed, the others (and its folders) queued in the folder's order
-    let mut turn: HashMap<u64, usize> = HashMap::with_capacity(files.len());
-    let seen = |at: u64, turn: &mut HashMap<u64, usize>| {
-        let n = turn.len();
-        turn.entry(at).or_insert(n);
+    let mut seen = |at: u64, turn: &mut Vec<u32>| {
+        if let Some(s) = slot(at) {
+            if turn[s] == NONE {
+                turn[s] = turns;
+                turns += 1;
+            }
+        }
     };
     enum Queued {
         Dir(u32),
@@ -523,8 +540,9 @@ fn node_order(mut files: Vec<FileEntry>, places: &[u64], tree: &mut HashMap<u32,
             Queued::File(at) => seen(at, &mut turn),
         }
     }
+    drop(queue);
     // (stable, as sort_by_key: by turn, then by where the walk put the file)
-    let mut order: Vec<(usize, u32)> = places.iter().enumerate().map(|(i, at)| (turn.get(at).copied().unwrap_or(usize::MAX), i as u32)).collect();
+    let mut order: Vec<(u32, u32)> = places.iter().enumerate().map(|(i, &at)| (slot(at).map_or(NONE, |s| turn[s]), i as u32)).collect();
     drop(turn);
     order.sort_unstable();
     // the files moved into that order where they are (each cycle of the permutation in turn)
@@ -606,6 +624,89 @@ mod tests {
         // (each kept file is the last scan's entry as it was)
         assert!(again.files.iter().all(|f| format!("{f:?}") == format!("{:?}", prev.files.get(&f.rel).unwrap())));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// node_order as it was first written: each place's turn in a map (the order it must give)
+    fn node_order_by_map(mut files: Vec<FileEntry>, places: &[u64], tree: &mut HashMap<u32, Vec<Child>>) -> Vec<FileEntry> {
+        let mut turn: HashMap<u64, usize> = HashMap::new();
+        let seen = |at: u64, turn: &mut HashMap<u64, usize>| {
+            let n = turn.len();
+            turn.entry(at).or_insert(n);
+        };
+        let mut queue: VecDeque<(bool, u64)> = VecDeque::from([(true, 0)]);
+        while let Some((dir, x)) = queue.pop_front() {
+            if !dir {
+                seen(x, &mut turn);
+                continue;
+            }
+            let number = x as u32;
+            for (i, c) in tree.remove(&number).unwrap_or_default().into_iter().enumerate() {
+                match c {
+                    Child::Kept => seen(place(number, i), &mut turn),
+                    Child::Stat => queue.push_back((false, place(number, i))),
+                    Child::Dir(n) => queue.push_back((true, n as u64)),
+                }
+            }
+        }
+        let mut order: Vec<(usize, usize)> = places.iter().enumerate().map(|(i, at)| (turn.get(at).copied().unwrap_or(usize::MAX), i)).collect();
+        order.sort();
+        let mut out: Vec<Option<FileEntry>> = files.drain(..).map(Some).collect();
+        order.into_iter().map(|(_, i)| out[i].take().unwrap()).collect()
+    }
+
+    #[test]
+    fn node_order_is_the_order_of_each_place_s_turn() {
+        // folders numbered as the walk numbers them (not in tree order), files kept, stat'ed, gone
+        // (a place with no file) or of a folder never listed, the walk's threads in any order
+        let mut seed = 7u64;
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..40 {
+            let mut tree: HashMap<u32, Vec<Child>> = HashMap::new();
+            let mut files = Vec::new();
+            let mut places = Vec::new();
+            let mut next_dir = 1u32;
+            let mut todo = vec![0u32];
+            while let Some(d) = todo.pop() {
+                if d != 0 && rnd(10) == 0 {
+                    continue;
+                }
+                let mut children = Vec::new();
+                for i in 0..rnd(12) as usize {
+                    match rnd(4) {
+                        0 if next_dir < 60 => {
+                            children.push(Child::Dir(next_dir));
+                            todo.insert(rnd(todo.len() as u64 + 1) as usize, next_dir);
+                            next_dir += 1;
+                        }
+                        1 => children.push(Child::Kept),
+                        _ => children.push(Child::Stat),
+                    }
+                    if !matches!(children[i], Child::Dir(_)) && rnd(8) != 0 {
+                        files.push(file(&format!("d{d}/f{i}"), files.len() as u64));
+                        places.push(place(d, i));
+                    }
+                }
+                tree.insert(d, children);
+            }
+            for k in 0..rnd(4) {
+                // (a place in no listed folder, or past its entries: last, in the walk's order)
+                files.push(file("orphan", files.len() as u64));
+                places.push([place(500, 0), place(0, 99), place(0, 0xffff_fff0)][k as usize]);
+            }
+            // (the walk adds files as its threads finish)
+            for i in (1..files.len()).rev() {
+                let j = rnd(i as u64 + 1) as usize;
+                files.swap(i, j);
+                places.swap(i, j);
+            }
+            let mut copy: HashMap<u32, Vec<Child>> = tree.iter().map(|(k, v)| (*k, v.iter().map(|c| match c { Child::Dir(n) => Child::Dir(*n), Child::Kept => Child::Kept, Child::Stat => Child::Stat }).collect())).collect();
+            let want: Vec<u64> = node_order_by_map(files.clone(), &places, &mut copy).iter().map(|f| f.size).collect();
+            let got: Vec<u64> = node_order(files, &places, &mut tree).iter().map(|f| f.size).collect();
+            assert_eq!(got, want);
+        }
     }
 
     fn walked(files: &[&str], listed: &[&str], unread_dirs: &[&str], unread_files: &[&str]) -> ScanResult {
