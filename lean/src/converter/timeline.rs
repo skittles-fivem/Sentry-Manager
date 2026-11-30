@@ -141,7 +141,7 @@ fn read_ordinary_box(b: &[u8], c: usize, end: usize, ctx: &str) -> CResult<([u8;
 }
 
 /// readAvcConfig: (NAL length size, avcC record)
-fn read_avc_config<'a>(tree: &Tree<'a>, track: usize) -> CResult<(usize, &'a [u8])> {
+pub(super) fn read_avc_config<'a>(tree: &Tree<'a>, track: usize) -> CResult<(usize, &'a [u8])> {
     let b = tree.find(track, b"stsd");
     if b.len() != 1 {
         return Err(terr("UNSUPPORTED_CONTAINER", "Video track must contain exactly one stsd box"));

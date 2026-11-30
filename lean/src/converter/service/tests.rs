@@ -363,6 +363,69 @@ fn a_clip_with_a_zero_length_frame_converts_with_every_frame_at_its_time() {
     }
 }
 
+/// The clip's picture 6 repeats picture 5's frame_num, as in the owner's
+/// RecentClips clip 2026-11-28_14-07-22-right_repeater.mp4, alone and with
+/// picture 5 lasting no time (the two at one time, as in the car's file):
+/// FFmpeg shows both pictures, so it converts in place and to a separate
+/// folder, verified (Full), every kept frame at its own time, every
+/// telemetry record kept (the zero-length frame's in the frame before it).
+#[test]
+fn a_clip_with_a_repeated_frame_num_converts_with_every_frame_at_its_time() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265");
+        return;
+    }
+    let repeated = super::super::testutil::with_repeated_frame_num(&fs::read(&fixtures().clip).unwrap(), &[6], true);
+    for (case, zero) in [("repeat", vec![]), ("repeat-and-zero-length", vec![5usize])] {
+        let original = super::super::testutil::with_zero_length(&repeated, &zero);
+        let frame_nums = super::super::testutil::frame_nums(&original);
+        assert_eq!(frame_nums[5], frame_nums[6], "{case}: a repeated frame_num");
+        let timeline = super::super::timeline::extract(&original).unwrap();
+        assert_eq!((timeline.undecodable.samples.clone(), timeline.undecodable.zero_length.clone()), (zero.clone(), zero.clone()), "{case}");
+        let (ts, all) = {
+            let p = fixtures().dir.join(format!("{case}.mp4"));
+            fs::write(&p, &original).unwrap();
+            sample_ticks(&p)
+        };
+        assert_eq!(all.len(), 24);
+        let kept: Vec<(i128, i64)> = all.iter().enumerate().filter(|(i, _)| !zero.contains(i)).map(|(_, s)| *s).collect();
+        for (mode, network) in [("separate", "direct"), ("replace", "direct")] {
+            let base = make_base(&format!("{case}-{mode}-{network}"), 1);
+            let name = clip_name(0);
+            fs::write(base.join("footage").join(EVENT).join(&name), &original).unwrap();
+            let (names, before) = names_and_hashes(&base);
+            let ffmpeg = base.join("ffmpeg-one-frame-thread");
+            fs::write(&ffmpeg, FFMPEG_ONE_FRAME_THREAD).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ffmpeg, fs::Permissions::from_mode(0o755)).unwrap();
+            let c = open(&base, ffmpeg.to_str().unwrap(), "ffprobe", None);
+            c.start().unwrap();
+            let mut cfg = config(&base, mode, network, 1);
+            cfg["lanes"] = json!([{ "device": "cpu", "concurrency": 1 }]);
+            cfg["verifyMode"] = json!("full");
+            let id = c.service.start(&cfg).unwrap();
+            let job = c.service.when_idle(&id).unwrap();
+            c.shutdown();
+            assert_recovered(&base, &job, mode, &names, &before);
+            let out = output_of(&base, mode, &name);
+            assert_eq!(sample_ticks(&out), (ts, kept.clone()), "{case} {mode}: {} frames, each at its original time", kept.len());
+            let o = Command::new("ffprobe").args(["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"]).arg(&out).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), kept.len().to_string(), "{case} {mode}: every frame decodes");
+            let inspected = super::super::h265::inspect(&fs::read(&out).unwrap()).unwrap();
+            let records: usize = inspected.samples.iter().map(|s| s.telemetry_fingerprints.len()).sum();
+            assert_eq!(records, timeline.events.len(), "{case} {mode}: every telemetry record kept");
+            if !zero.is_empty() {
+                let fp = |k: usize| timeline.samples[k].sei_nals.iter().map(|r| r.fingerprint.clone()).collect::<Vec<_>>();
+                assert_eq!(inspected.samples[4].telemetry_fingerprints, [fp(4), fp(5)].concat(), "{case} {mode}: the zero-length frame's record in the frame before it");
+            }
+            let ran = ffmpeg_calls(&ffmpeg, &base);
+            let select = ran.iter().any(|c| c.windows(2).any(|w| w[0] == "-vf" && w[1] == "select=not(eq(n\\,5))"));
+            assert_eq!(select, !zero.is_empty(), "{case} {mode}: {ran:?}");
+            fs::remove_dir_all(&base).unwrap();
+        }
+    }
+}
+
 // ---- the crash suites ----------------------------------------------------------
 
 fn copy_field(item: &Value) -> &'static str {

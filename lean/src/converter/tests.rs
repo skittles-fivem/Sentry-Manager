@@ -297,38 +297,86 @@ fn zero_length_frames_convert_as_dropped_frames_every_frame_at_its_time() {
     ];
     for (name, original, zero, skipped) in cases {
         let source = super::testutil::with_zero_length(original, &zero);
-        let t = extract(&source).unwrap();
-        let left_out: Vec<usize> = zero.iter().copied().filter(|z| !skipped.contains(z)).collect();
-        assert_eq!(t.undecodable.zero_length, left_out, "{name}: left out by the encode");
-        let mut dropped: Vec<usize> = zero.iter().chain(skipped.iter()).copied().collect();
-        dropped.sort_unstable();
-        dropped.dedup();
-        assert_eq!(t.undecodable.samples, dropped, "{name}: dropped");
-        let (v, out) = convert_and_verify(dir.path(), name, &source);
-        assert!(v.ok, "{name}: {}", v.to_json());
-        let expected = kept_times(&source, &skipped);
-        assert_eq!(v.details["outputFrames"], json!(expected.1.len()), "{name}: {}", v.details);
-        assert_eq!(v.details["zeroLengthFrames"], json!(zero.len()), "{name}");
-        assert_eq!(v.details["frameTiming"], "exact", "{name}");
-        assert_eq!(sample_times(&out), expected, "{name}: every frame at its original time");
-        // the telemetry: every record of the original, each in its frame, a
-        // zero-length frame's in the frame before it
-        let i = super::h265::inspect(&out).unwrap();
-        let records: usize = i.samples.iter().map(|s| s.telemetry_fingerprints.len()).sum();
-        assert_eq!(records, t.events.len(), "{name}: telemetry kept");
-        let mut want: Vec<Vec<String>> = vec![];
-        for (k, s) in t.samples.iter().enumerate() {
-            let fp: Vec<String> = s.sei_nals.iter().map(|r| r.fingerprint.clone()).collect();
-            if k + 1 == t.samples.len() && s.duration_us == 0 {
-                want.last_mut().unwrap().extend(fp);
-            } else if dropped.contains(&k) {
-                want.last_mut().unwrap().extend(fp);
-            } else {
-                want.push(fp);
-            }
+        assert_converts_every_frame_at_its_time(dir.path(), name, &source, &zero, &skipped);
+    }
+}
+
+/// Converts `source` (its zero-length frames before the last `zero`, the
+/// frames its decoder skips `skipped`) the converter's way, verifies it
+/// (Full), and checks the converted copy frame for frame: every kept frame
+/// at its original time, the frame count, each telemetry record in its frame.
+fn assert_converts_every_frame_at_its_time(dir: &Path, name: &str, source: &[u8], zero: &[usize], skipped: &[usize]) {
+    let t = extract(source).unwrap();
+    let left_out: Vec<usize> = zero.iter().copied().filter(|z| !skipped.contains(z)).collect();
+    assert_eq!(t.undecodable.zero_length, left_out, "{name}: left out by the encode");
+    let mut dropped: Vec<usize> = zero.iter().chain(skipped.iter()).copied().collect();
+    dropped.sort_unstable();
+    dropped.dedup();
+    assert_eq!(t.undecodable.samples, dropped, "{name}: dropped");
+    let (v, out) = convert_and_verify(dir, name, source);
+    assert!(v.ok, "{name}: {}", v.to_json());
+    let expected = kept_times(source, skipped);
+    assert_eq!(v.details["outputFrames"], json!(expected.1.len()), "{name}: {}", v.details);
+    // (both only with frames left out: a clip with none is verified as any other)
+    let left = !zero.is_empty() || !skipped.is_empty();
+    assert_eq!(v.details["zeroLengthFrames"], if zero.is_empty() { Value::Null } else { json!(zero.len()) }, "{name}: {}", v.details);
+    assert_eq!(v.details["frameTiming"], if left { json!("exact") } else { Value::Null }, "{name}: {}", v.details);
+    assert_eq!(sample_times(&out), expected, "{name}: every frame at its original time");
+    // the telemetry: every record of the original, each in its frame, a
+    // zero-length frame's in the frame before it
+    let i = super::h265::inspect(&out).unwrap();
+    let records: usize = i.samples.iter().map(|s| s.telemetry_fingerprints.len()).sum();
+    assert_eq!(records, t.events.len(), "{name}: telemetry kept");
+    let mut want: Vec<Vec<String>> = vec![];
+    for (k, s) in t.samples.iter().enumerate() {
+        let fp: Vec<String> = s.sei_nals.iter().map(|r| r.fingerprint.clone()).collect();
+        if k + 1 == t.samples.len() && s.duration_us == 0 {
+            want.last_mut().unwrap().extend(fp);
+        } else if dropped.contains(&k) {
+            want.last_mut().unwrap().extend(fp);
+        } else {
+            want.push(fp);
         }
-        let got: Vec<Vec<String>> = i.samples.iter().map(|s| s.telemetry_fingerprints.clone()).collect();
-        assert_eq!(got, want, "{name}: each record in its frame");
+    }
+    let got: Vec<Vec<String>> = i.samples.iter().map(|s| s.telemetry_fingerprints.clone()).collect();
+    assert_eq!(got, want, "{name}: each record in its frame");
+}
+
+#[test]
+fn repeated_frame_nums_convert_every_frame_at_its_time() {
+    // A car's file whose encoder gave a reference picture the frame_num of
+    // the one before it: FFmpeg shows both (frame_num::repeat_is_shown), so
+    // nothing more is dropped. Alone, with a zero-length frame (the car's
+    // 2026-11-28_14-07-22-right_repeater.mp4 has both on one pair of
+    // pictures, at one time), and with a frame the decoder skips.
+    if !have("ffmpeg", "-version") || !have("ffprobe", "-version") {
+        eprintln!("skipped: needs ffmpeg and ffprobe");
+        return;
+    }
+    let Some(fx) = fixtures() else { return };
+    let dir = super::testutil::tempdir().unwrap();
+    let job_clip = std::fs::read(crate::reference::dir().join("job-clip.mp4")).unwrap();
+    let gap = std::fs::read(fx.join("gap.mp4")).unwrap();
+    use super::testutil::{with_repeated_frame_num as repeat, with_zero_length as zero_length};
+    // (name, original, its zero-length frames, the frames its decoder skips)
+    let cases: Vec<(&str, Vec<u8>, Vec<usize>, Vec<usize>)> = vec![
+        // the pictures after it moved down by one, or not (a gap of one after it)
+        ("repeat", repeat(&job_clip, &[5], true), vec![], vec![]),
+        ("repeat-gap-after", repeat(&job_clip, &[5], false), vec![], vec![]),
+        ("repeat-after-keyframe", repeat(&job_clip, &[13], true), vec![], vec![]),
+        ("repeat-three", repeat(&job_clip, &[5, 6], true), vec![], vec![]),
+        // with a zero-length frame: the pair at one time (the car's clip),
+        // the zero-length one the repeat itself, and apart
+        ("repeat-and-zero-length", zero_length(&repeat(&job_clip, &[6], true), &[5]), vec![5], vec![]),
+        ("repeat-is-zero-length", zero_length(&repeat(&job_clip, &[6], true), &[6]), vec![6], vec![]),
+        ("repeat-and-zero-length-apart", zero_length(&repeat(&job_clip, &[3], true), &[15]), vec![15], vec![]),
+        // with the frame the decoder skips (sample 16) and a zero-length last frame
+        ("repeat-and-skipped", repeat(&gap, &[20], true), vec![], vec![16]),
+        ("repeat-next-to-skipped", repeat(&gap, &[15], false), vec![], vec![16]),
+        ("repeat-zero-length-and-skipped", zero_length(&repeat(&gap, &[21], true), &[20]), vec![20], vec![16]),
+    ];
+    for (name, source, zero, skipped) in cases {
+        assert_converts_every_frame_at_its_time(dir.path(), name, &source, &zero, &skipped);
     }
 }
 

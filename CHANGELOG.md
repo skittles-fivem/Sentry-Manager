@@ -21,7 +21,7 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 
 ### Fixed
 
-- A clip whose car-made file has a frame lasting no time (two frames at the same moment) now converts instead of failing as source-invalid: that frame is left out, like a frame the car skipped, and every other frame keeps its original time.
+- A clip whose car-made file has a frame lasting no time (two frames at the same moment), a frame that repeats the frame number of the one before it, or both, now converts instead of failing as source-invalid: a frame lasting no time is left out, like a frame the car skipped, a frame with a repeated number is kept like any other, and every kept frame keeps its original time.
 
 ## Build 173: Faster and lighter, part two
 

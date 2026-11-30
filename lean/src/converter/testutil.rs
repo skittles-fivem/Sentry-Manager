@@ -153,3 +153,116 @@ pub fn with_zero_length(mp4: &[u8], zero: &[usize]) -> Vec<u8> {
     }
     b
 }
+
+/// Each video sample's pictures: (sample, its slices as (start, end) in the
+/// file, frame_num, IDR), the stream's SPS and the NAL length size.
+fn slices(mp4: &[u8]) -> (Vec<(Vec<(usize, usize)>, u64, bool)>, super::frame_num::Sps) {
+    use super::mp4w;
+    let tree = mp4w::parse(mp4).unwrap();
+    let (track, _) = mp4w::select_video_track(&tree).unwrap();
+    let (ls, avcc) = super::timeline::read_avc_config(&tree, track).unwrap();
+    let (sps, _) = super::frame_num::avc_parameter_sets(avcc).unwrap();
+    assert_eq!(sps.len(), 1, "one SPS");
+    let sps = super::frame_num::parse_sps(&sps[0]).unwrap();
+    let mut out = vec![];
+    for s in mp4w::build_sample_index(&tree, track).unwrap() {
+        let (mut at, end) = (s.offset as usize, s.offset as usize + s.size as usize);
+        let mut vcl = vec![];
+        let (mut frame_num, mut idr) = (None, false);
+        while at < end {
+            let size = mp4[at..at + ls].iter().fold(0usize, |v, &b| v << 8 | b as usize);
+            let nal = (at + ls, at + ls + size);
+            let t = mp4[nal.0] & 0x1f;
+            if t == 1 || t == 5 {
+                let (n, _) = frame_num_bits(&mp4[nal.0..nal.1], &sps);
+                assert!(frame_num.is_none_or(|f| f == n), "the slices of one picture share a frame_num");
+                frame_num = Some(n);
+                idr = t == 5;
+                vcl.push(nal);
+            }
+            at = nal.1;
+        }
+        out.push((vcl, frame_num.unwrap_or(0), idr));
+    }
+    (out, sps)
+}
+
+/// A slice header's frame_num and where its first bit is in the RBSP (after
+/// the NAL header byte): first_mb_in_slice, slice_type and
+/// pic_parameter_set_id (Exp-Golomb), colour_plane_id, then frame_num.
+fn frame_num_bits(nal: &[u8], sps: &super::frame_num::Sps) -> (u64, usize) {
+    let rbsp = super::tesla_sei::remove_emulation_prevention_bytes(&nal[1..]).expect("valid emulation prevention");
+    let bit = |p: usize| ((rbsp[p >> 3] >> (7 - (p & 7))) & 1) as u64;
+    let mut p = 0;
+    for _ in 0..3 {
+        let mut zeros = 0;
+        while bit(p) == 0 {
+            zeros += 1;
+            p += 1;
+        }
+        p += 1 + zeros;
+    }
+    if sps.separate_colour_plane == 1 {
+        p += 2;
+    }
+    let n = (0..sps.log2_max_frame_num as usize).fold(0, |v, k| v << 1 | bit(p + k));
+    (n, p)
+}
+
+/// A copy of an MP4 (one video track, avcC) whose given samples' pictures
+/// carry another frame_num, as in a car's file whose encoder repeated one:
+/// the fixed-width frame_num of every slice of the sample is rewritten, with
+/// the emulation prevention undone and redone. Every NAL unit keeps its size
+/// (it panics otherwise), so nothing else in the file changes.
+pub fn with_frame_nums(mp4: &[u8], changes: &[(usize, u64)]) -> Vec<u8> {
+    let (pictures, sps) = slices(mp4);
+    let width = sps.log2_max_frame_num as usize;
+    let mut b = mp4.to_vec();
+    for &(k, value) in changes {
+        assert!(!pictures[k].0.is_empty(), "sample {k} has a picture");
+        for &(s, e) in &pictures[k].0 {
+            let (_, at) = frame_num_bits(&b[s..e], &sps);
+            let mut rbsp = super::tesla_sei::remove_emulation_prevention_bytes(&b[s + 1..e]).unwrap();
+            assert_eq!(super::h265::add_emulation_prevention_bytes(&rbsp), &b[s + 1..e], "canonical emulation prevention");
+            for i in 0..width {
+                let p = at + i;
+                let v = ((value >> (width - 1 - i)) & 1) as u8;
+                rbsp[p >> 3] = (rbsp[p >> 3] & !(1 << (7 - (p & 7)))) | (v << (7 - (p & 7)));
+            }
+            let escaped = super::h265::add_emulation_prevention_bytes(&rbsp);
+            assert_eq!(escaped.len(), e - s - 1, "sample {k}: the NAL unit keeps its size");
+            b[s + 1..e].copy_from_slice(&escaped);
+            assert_eq!(frame_num_bits(&b[s..e], &sps).0, value);
+        }
+    }
+    b
+}
+
+/// The given samples' pictures repeat the frame_num of the picture before
+/// each (a car's encoder that did not move it on). `shift`: the pictures
+/// after one, up to the next IDR, move down with it (no gap after the
+/// repeat); without it only that picture changes (a gap of one follows).
+pub fn with_repeated_frame_num(mp4: &[u8], repeats: &[usize], shift: bool) -> Vec<u8> {
+    let (pictures, sps) = slices(mp4);
+    let max = 1u64 << sps.log2_max_frame_num;
+    let mut frame_num: Vec<u64> = pictures.iter().map(|p| p.1).collect();
+    let mut changes: std::collections::BTreeMap<usize, u64> = Default::default();
+    for &k in repeats {
+        assert!(k > 0 && !pictures[k].2, "sample {k} follows another picture");
+        let delta = (frame_num[k] + max - frame_num[k - 1]) % max;
+        frame_num[k] = frame_num[k - 1];
+        changes.insert(k, frame_num[k]);
+        let mut j = k + 1;
+        while shift && j < pictures.len() && !pictures[j].2 {
+            frame_num[j] = (frame_num[j] + max - delta) % max;
+            changes.insert(j, frame_num[j]);
+            j += 1;
+        }
+    }
+    with_frame_nums(mp4, &changes.into_iter().collect::<Vec<_>>())
+}
+
+/// Each sample's frame_num (0 for a sample without a picture)
+pub fn frame_nums(mp4: &[u8]) -> Vec<u64> {
+    slices(mp4).0.into_iter().map(|p| p.1).collect()
+}
