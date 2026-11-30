@@ -242,8 +242,10 @@ fn movie_timescale(tree: &Tree, mvhd: usize) -> CResult<u32> {
 /// replacements: node -> Some(new payload) or None (leave the box out)
 fn serialize(tree: &Tree, i: usize, repl: &HashMap<usize, Option<Vec<u8>>>, out: &mut Vec<u8>) -> CResult<()> {
     let n = tree.node(i);
-    let payload: Vec<u8> = if let Some(Some(r)) = repl.get(&i) {
-        r.clone()
+    let _ = serialized_header_size;
+    // (a box's own bytes, the media data among them, go straight into `out`)
+    if let Some(Some(r)) = repl.get(&i) {
+        mp4w::append_box(out, &n.typ, r, n.header)
     } else if !n.children.is_empty() {
         let mut p = Vec::new();
         for &c in &n.children {
@@ -251,13 +253,10 @@ fn serialize(tree: &Tree, i: usize, repl: &HashMap<usize, Option<Vec<u8>>>, out:
                 serialize(tree, c, repl, &mut p)?;
             }
         }
-        p
+        mp4w::append_box(out, &n.typ, &p, n.header)
     } else {
-        tree.payload(i)?.to_vec()
-    };
-    out.extend(mp4w::serialize_box(&n.typ, &payload, n.header)?);
-    let _ = serialized_header_size;
-    Ok(())
+        mp4w::append_box(out, &n.typ, tree.payload(i)?, n.header)
+    }
 }
 
 /// retimeToSource(encodedMp4, timing)
