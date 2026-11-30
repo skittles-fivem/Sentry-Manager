@@ -476,19 +476,20 @@ impl Service {
             }
             let batch = std::mem::take(pending);
             *pending_work = 0;
-            let b2 = batch.clone();
+            // (the ids to queue are taken first, so the clips themselves go to the store without
+            // a copy: a quarter of a big job's clips at a time)
+            let queued: Vec<String> = batch.iter().filter(|it| item_state(it) == ItemState::Queued).map(|it| it["id"].as_str().unwrap().to_string()).collect();
             self.update(rt, move |s| {
-                let mut items: Vec<ItemIn> = s.manifest.items.iter().cloned().map(ItemIn::Trusted).collect();
-                items.extend(b2.into_iter().map(ItemIn::Raw));
+                let mut items: Vec<ItemIn> = Vec::with_capacity(s.manifest.items.len() + batch.len());
+                items.extend(s.manifest.items.iter().cloned().map(ItemIn::Trusted));
+                items.extend(batch.into_iter().map(ItemIn::Raw));
                 Some(Patch::new().items(items))
             })?;
             if self.0.o.discovery_batch_size > 1 {
                 *last_flush = (self.0.o.now)();
             }
-            for it in batch {
-                if item_state(&it) == ItemState::Queued {
-                    Self::push_queue(rt, it["id"].as_str().unwrap().to_string());
-                }
+            for id in queued {
+                Self::push_queue(rt, id);
             }
             Ok(())
         };
