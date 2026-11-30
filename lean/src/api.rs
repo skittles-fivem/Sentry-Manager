@@ -25,6 +25,17 @@ pub fn json_response(status: StatusCode, v: &Value) -> Res {
         .unwrap()
 }
 
+/// json_response of JSON already written out.
+fn json_text_response(status: StatusCode, text: Vec<u8>) -> Res {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(Body::from(text))
+        .unwrap()
+}
+
 fn error(status: StatusCode, msg: &str) -> Res {
     json_response(status, &json!({ "error": msg }))
 }
@@ -238,32 +249,37 @@ fn recordings(app: &App, v: &Vehicle, q: &HashMap<String, String>) -> Res {
     out.insert("limit".into(), num(limit));
     state_fields(st.as_ref(), &mut out);
     out.insert("dates".into(), json!(dates(&recs)));
-    let mut tagged: Vec<Map<String, Value>> = page.iter().map(|r| inventory::public(r, &codecs)).collect();
     let has_can = match app.core.has_can(&v.id) {
         Ok(h) => h,
         Err(e) => return failed(app, &format!("GET /api/vehicles/{}/recordings", v.id), &e.message),
     };
-    if let Some(has_can) = has_can {
-        for (t, r) in tagged.iter_mut().zip(page.iter()) {
-            if has_can(r) {
-                t.insert("can".into(), json!(true));
-            }
+    let mut tags = match crate::viewer::get().map(|viewer| viewer.place_tags(&v.id, &page)) {
+        Some(Ok(tags)) => tags.map(Vec::into_iter),
+        None => None,
+        // (saved places that cannot be read: not a page without them, as Node throws)
+        Some(Err(e)) => return failed(app, &format!("GET /api/vehicles/{}/recordings", v.id), &e),
+    };
+    // the answer is written a recording at a time, each made only as it is written (500 of them
+    // made at once were about 2 MB a request): the same text as `out` with "recordings" last
+    let mut body = Value::Object(out).to_string().into_bytes();
+    body.pop();
+    body.extend_from_slice(br#","recordings":["#);
+    for (i, r) in page.iter().enumerate() {
+        if i > 0 {
+            body.push(b',');
         }
-    }
-    if let Some(viewer) = crate::viewer::get() {
-        match viewer.place_tags(&v.id, &page) {
-            Ok(Some(tags)) => {
-                for (t, extra) in tagged.iter_mut().zip(tags) {
-                    t.extend(extra);
-                }
-            }
-            Ok(None) => {}
-            // (saved places that cannot be read: not a page without them, as Node throws)
-            Err(e) => return failed(app, &format!("GET /api/vehicles/{}/recordings", v.id), &e),
+        let mut t = inventory::public(r, &codecs);
+        if has_can.as_ref().is_some_and(|has| has(r)) {
+            t.insert("can".into(), json!(true));
         }
+        if let Some(extra) = tags.as_mut().and_then(Iterator::next) {
+            t.extend(extra);
+        }
+        // (a map of JSON values always writes)
+        let _ = serde_json::to_writer(&mut body, &t);
     }
-    out.insert("recordings".into(), Value::Array(tagged.into_iter().map(Value::Object).collect()));
-    ok(Value::Object(out))
+    body.extend_from_slice(b"]}");
+    json_text_response(StatusCode::OK, body)
 }
 
 const EVENT_JSON_MAX: u64 = 64 * 1024;

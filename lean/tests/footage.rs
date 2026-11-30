@@ -1562,3 +1562,37 @@ fn a_recycle_bin_run_whose_vehicle_cannot_be_read_again_moves_nothing_and_is_an_
     assert!(f.root.join(B).exists(), "nothing moved");
     assert!(f.core.db().bin_items(None).unwrap().is_empty());
 }
+
+#[test]
+fn a_page_of_recordings_is_written_as_the_whole_answer_made_at_once_would_be() {
+    let f = fixture("slice-written", &[(A, b"clip"), (A2, b"clips"), (B, b"c"), (EV, b"event"), (EVT, b"png"), ("TeslaCam/SavedClips/2020-01-03_07-00-00/2020-01-03_06-59-00-left_repeater.mp4", b"x")]);
+    let body = |q: &[(&str, &str)]| {
+        let q: HashMap<String, String> = q.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let res = sentry_lean::api::slice_route(&f.app, &axum::http::Method::GET, "/api/vehicles/car/recordings", &q, &axum::http::HeaderMap::new()).unwrap();
+        assert_eq!(res.status().as_u16(), 200);
+        let b = futures_util::FutureExt::now_or_never(http_body_util::BodyExt::collect(res.into_body())).unwrap().unwrap().to_bytes();
+        String::from_utf8(b.to_vec()).unwrap()
+    };
+    let st = f.app.state_of("car").unwrap();
+    let public = |n: usize| Value::Object(sentry_lean::footage::inventory::public(&st.recordings[n], &st.codecs));
+    let dates: Vec<String> = st.recordings.iter().map(|r| r.day.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().rev().collect();
+    let made = |total: usize, offset: f64, limit: f64, page: Vec<Value>| {
+        // (as the answer was made before: one object, "recordings" last)
+        let mut out = serde_json::Map::new();
+        out.insert("total".into(), json!(total));
+        out.insert("offset".into(), sentry_lean::footage::inventory::num(offset));
+        out.insert("limit".into(), sentry_lean::footage::inventory::num(limit));
+        out.insert("scannedAt".into(), sentry_lean::footage::inventory::num(st.scanned_at.unwrap()));
+        out.insert("scanning".into(), json!(false));
+        out.insert("error".into(), Value::Null);
+        out.insert("dates".into(), json!(dates));
+        out.insert("recordings".into(), Value::Array(page));
+        Value::Object(out).to_string()
+    };
+    let n = st.recordings.len();
+    assert_eq!(n, 4);
+    assert_eq!(body(&[]), made(n, 0.0, 100.0, (0..n).map(public).collect()));
+    assert_eq!(body(&[("offset", "1"), ("limit", "2")]), made(n, 1.0, 2.0, vec![public(1), public(2)]));
+    assert_eq!(body(&[("offset", "9")]), made(n, 9.0, 100.0, vec![]), "an empty page");
+    assert_eq!(body(&[("date", "1999-01-01")]), made(0, 0.0, 100.0, vec![]));
+}
