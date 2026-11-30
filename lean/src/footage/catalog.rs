@@ -92,7 +92,7 @@ impl Catalog {
 
     fn put_files(&self, vehicle: &str, files: &[&FileEntry]) -> rusqlite::Result<()> {
         self.each(files, UPSERT_FILE, |st, f| {
-            st.execute(params![vehicle, f.rel.as_str(), f.size as i64, f.mtime_ms, f.ctime_ms, f.birthtime_ms, f.kind.as_str(), f.typ, f.day.as_str(), f.camera.as_deref(), f.event_id.as_deref()]).map(|_| ())
+            st.execute(params![vehicle, f.rel.as_str(), f.size as i64, f.mtime_ms, f.ctime_ms, f.birthtime_ms, f.kind.as_str(), f.typ.as_str(), f.day.as_str(), f.camera.as_deref(), f.event_id.as_deref()]).map(|_| ())
         })
     }
 
@@ -160,7 +160,7 @@ impl Catalog {
                 ctime_ms: r.get::<_, Option<f64>>(3)?.unwrap_or(0.0),
                 birthtime_ms: r.get::<_, Option<f64>>(9)?.unwrap_or(0.0),
                 kind: if r.get::<_, String>(4)? == "clip" { Kind::Clip } else { Kind::Asset },
-                typ: type_of(&r.get::<_, Option<String>>(5)?.unwrap_or_default()),
+                typ: type_of(&r.get::<_, Option<String>>(5)?.unwrap_or_default()).into(),
                 day: r.get::<_, Option<String>>(6)?.unwrap_or_default().into(),
                 camera: r.get::<_, Option<String>>(7)?.map(Into::into),
                 event_id: r.get::<_, Option<String>>(8)?.map(Into::into),

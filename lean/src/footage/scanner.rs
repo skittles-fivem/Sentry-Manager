@@ -38,7 +38,7 @@ pub struct FileEntry {
     /// when it reached the share (statx birth time; 0 where the file system has none)
     pub birthtime_ms: f64,
     pub kind: footage::Kind,
-    pub typ: &'static str,
+    pub typ: footage::Typ,
     pub day: Short,
     pub camera: Option<Short>,
     pub event_id: Option<Short>,
@@ -565,7 +565,13 @@ mod tests {
     use super::*;
 
     fn file(rel: &str, size: u64) -> FileEntry {
-        FileEntry { rel: rel.into(), size, mtime_ms: 1.0, ctime_ms: 1.0, birthtime_ms: 0.0, kind: footage::Kind::Clip, typ: "RecentClips", day: "2026-11-16".into(), camera: None, event_id: None }
+        FileEntry { rel: rel.into(), size, mtime_ms: 1.0, ctime_ms: 1.0, birthtime_ms: 0.0, kind: footage::Kind::Clip, typ: footage::Typ::RecentClips, day: "2026-11-16".into(), camera: None, event_id: None }
+    }
+
+    #[test]
+    fn a_file_entry_is_136_bytes() {
+        // (a scan's list holds one a file; two lists are held while a scan replaces one)
+        assert_eq!(std::mem::size_of::<FileEntry>(), 136);
     }
 
     #[test]

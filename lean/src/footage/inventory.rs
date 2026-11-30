@@ -184,7 +184,7 @@ fn finish(out: &mut Vec<Recording>, files: &Arc<FileList>, vehicle: &str, key: S
     let thumb = list.iter().find(|f| f.rel.to_lowercase().ends_with("/thumb.png"));
     let first = stamps.first().copied().or(start_key);
     let event_id = list[0].event_id.as_deref().map(String::from);
-    let typ = list[0].typ;
+    let typ = list[0].typ.as_str();
     let day = first.map(|s| s[0..10].to_string()).filter(|d| !d.is_empty()).unwrap_or_else(|| list[0].day.to_string());
     let last_day = stamps.last().map(|s| s[0..10].to_string()).filter(|d| *d > day).unwrap_or_else(|| day.clone());
     out.push(Recording {
@@ -465,7 +465,7 @@ mod codec_tests {
     use std::sync::Arc;
 
     fn list(rels: &[&str]) -> Arc<FileList> {
-        Arc::new(rels.iter().map(|r| FileEntry { rel: (*r).into(), size: 1, mtime_ms: 1.0, ctime_ms: 1.0, birthtime_ms: 0.0, kind: Kind::Clip, typ: "RecentClips", day: "2026-11-16".into(), camera: None, event_id: None }).collect::<Vec<_>>().into())
+        Arc::new(rels.iter().map(|r| FileEntry { rel: (*r).into(), size: 1, mtime_ms: 1.0, ctime_ms: 1.0, birthtime_ms: 0.0, kind: Kind::Clip, typ: footage::Typ::RecentClips, day: "2026-11-16".into(), camera: None, event_id: None }).collect::<Vec<_>>().into())
     }
 
     #[test]
