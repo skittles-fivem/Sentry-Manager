@@ -686,15 +686,18 @@ fn dropped_of(t: &Timeline) -> Vec<usize> {
 }
 
 /// The zero-length samples before the last that are left out as dropped
-/// frames (each one of the dropped samples, and lasting no time in the timeline)
+/// frames: every dropped sample that lasts no time in the timeline, whether
+/// the encode leaves it out (`zero_length`) or the decoder already skips it.
+/// A `zero_length` list that names a sample which is not dropped or does
+/// last some time is inconsistent: then none are allowed.
 fn zero_length_of(t: &Timeline) -> HashSet<usize> {
     let dropped = dropped_of(t);
-    let z = &t.undecodable.zero_length;
-    if z.iter().all(|i| dropped.contains(i) && t.samples.get(*i).is_some_and(|s| s.duration_us == 0)) {
-        z.iter().copied().collect()
-    } else {
-        HashSet::new()
+    let n = t.samples.len();
+    let lasts_none = |i: usize| i + 1 < n && t.samples.get(i).is_some_and(|s| s.duration_us == 0);
+    if !t.undecodable.zero_length.iter().all(|&i| dropped.contains(&i) && lasts_none(i)) {
+        return HashSet::new();
     }
+    dropped.into_iter().filter(|&i| lasts_none(i)).collect()
 }
 
 /// Why a timeline with a zero-length sample before its last is not
@@ -711,7 +714,7 @@ fn zero_length_refusal(t: &Timeline) -> Option<Value> {
 }
 
 fn same_timeline(a: &Timeline, b: &Timeline) -> bool {
-    if a.samples.len() != b.samples.len() || a.events.len() != b.events.len() || dropped_of(a) != dropped_of(b) {
+    if a.samples.len() != b.samples.len() || a.events.len() != b.events.len() || dropped_of(a) != dropped_of(b) || a.undecodable.zero_length != b.undecodable.zero_length {
         return false;
     }
     for (x, y) in a.samples.iter().zip(&b.samples) {
@@ -1391,10 +1394,31 @@ mod tests {
         // a cached timeline must say the same: without the frame left out it is refused
         let mut cached = t.clone();
         cached.undecodable.zero_length.clear();
-        assert!(!normalize_ok(&cached));
         let n = Some(clip.len() as u64);
         assert_eq!(source_authority(&clip, Some(&cached), n, n).err().unwrap().reason, Some(R::SOURCE_TIMELINE_MISMATCH));
         assert!(source_authority(&clip, Some(t), n, n).is_ok());
+        // nor one whose list names a frame that is not dropped, or not zero-length
+        for bad in [vec![10, 12], vec![12]] {
+            let mut cached = t.clone();
+            cached.undecodable.zero_length = bad.clone();
+            assert!(!normalize_ok(&cached), "{bad:?}");
+            assert_eq!(source_authority(&clip, Some(&cached), n, n).err().unwrap().reason, Some(R::SOURCE_TIMELINE_MISMATCH), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_zero_length_frame_the_decoder_skips_is_a_dropped_frame_too() {
+        // dropped (by the decoder) but not left out by the encode: it may
+        // still last no time, and counts as a zero-length frame
+        let mut t = authority(&super::super::testutil::with_zero_length(&job_clip(), &[10])).unwrap().timeline;
+        t.undecodable.zero_length.clear();
+        assert!(normalize_ok(&t) && zero_length_refusal(&t).is_none());
+        assert_eq!(zero_length_of(&t), HashSet::from([10]));
+        // not dropped at all: refused, as before
+        t.undecodable.samples.clear();
+        t.undecodable.frames = Some(0);
+        assert!(!normalize_ok(&t));
+        assert_eq!(zero_length_refusal(&t).unwrap()["sampleIndexes"], json!([10]));
     }
 
     #[test]

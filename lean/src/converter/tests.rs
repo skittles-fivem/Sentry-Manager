@@ -290,13 +290,19 @@ fn zero_length_frames_convert_as_dropped_frames_every_frame_at_its_time() {
         // a frame the decoder skips (sample 16), and a zero-length last frame
         ("skipped", &gap, vec![30], vec![16]),
         ("skipped-next-to-it", &gap, vec![17], vec![16]),
+        // the frame the decoder skips lasts no time itself (it is left out
+        // once, by the decoder), alone and next to one the encode leaves out
+        ("skipped-and-zero-length", &gap, vec![16], vec![16]),
+        ("skipped-and-zero-length-after-one", &gap, vec![15, 16], vec![16]),
     ];
     for (name, original, zero, skipped) in cases {
         let source = super::testutil::with_zero_length(original, &zero);
         let t = extract(&source).unwrap();
-        assert_eq!(t.undecodable.zero_length, zero, "{name}: left out");
+        let left_out: Vec<usize> = zero.iter().copied().filter(|z| !skipped.contains(z)).collect();
+        assert_eq!(t.undecodable.zero_length, left_out, "{name}: left out by the encode");
         let mut dropped: Vec<usize> = zero.iter().chain(skipped.iter()).copied().collect();
         dropped.sort_unstable();
+        dropped.dedup();
         assert_eq!(t.undecodable.samples, dropped, "{name}: dropped");
         let (v, out) = convert_and_verify(dir.path(), name, &source);
         assert!(v.ok, "{name}: {}", v.to_json());
