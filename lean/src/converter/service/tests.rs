@@ -82,6 +82,16 @@ fn ffmpeg_calls(wrapper: &Path, base: &Path) -> Vec<Vec<String>> {
     calls
 }
 
+/// An encode's run without planner::cpu_decode_args right before its -i (other runs as
+/// they are)
+fn without_cpu_decode_args(call: &[String]) -> Vec<String> {
+    let d = super::super::planner::cpu_decode_args();
+    match call.windows(3).position(|w| w[0] == d[0] && w[1] == d[1] && w[2] == "-i") {
+        Some(at) if call.iter().any(|a| a == "-progress") => [&call[..at], &call[at + 2..]].concat(),
+        _ => call.to_vec(),
+    }
+}
+
 fn fixtures() -> &'static Fixtures {
     static F: OnceLock<Fixtures> = OnceLock::new();
     F.get_or_init(|| {
@@ -288,6 +298,9 @@ fn conversions_as_node_runs_them() {
             let read = |p: &str| fs::read_to_string(p).map(|s| s.trim().to_string()).unwrap_or_default();
             let pools = super::super::planner::default_x265_pools(std::env::consts::OS, super::super::planner::usable_cpus(&read));
             let node_ran = crate::reference::subst(&theirs["ffmpegCalls"], &[("pools=<cpus>".into(), format!("pools={pools}"))]);
+            // (Node left the encode's decoder threads to ffmpeg: the same frames and bytes,
+            // planner::cpu_decode_args, so the runs are compared without them)
+            let ran = ran.iter().map(|c| without_cpu_decode_args(c)).collect::<Vec<_>>();
             assert_eq!(json!(ran), node_ran, "{mode} {network}: ffmpeg as Rust and as Node ran it");
         }
         for (n, name) in names.iter().enumerate() {

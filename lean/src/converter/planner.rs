@@ -442,6 +442,21 @@ pub fn build_encode_args(a: &EncodeArgs) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
+/// The original's decoder threads when the CPU decodes it for a CPU encoder (input
+/// options, before its -i). ffmpeg's own choice is a frame thread per CPU and one more,
+/// each holding frames of its own: on 4 CPUs about 55 MB more than two threads for a
+/// 2896x1876 HW4 front camera's encode (995 MB against 941 MB with ffmpeg 8), about
+/// 13 MB for a 1448x938 one. The decoder gives the same frames on any number of
+/// threads, so the encode's bytes are the same; the encoder's own threads, after -i,
+/// are not changed. Two threads decode a front camera over ten times faster than
+/// libx265 or SVT-AV1 encode it, with the same CPU time in all, so the encode is not
+/// held back. (GPU encoders, many times quicker, keep ffmpeg's own.)
+pub const CPU_DECODE_THREADS: &str = "2";
+
+pub fn cpu_decode_args() -> [String; 2] {
+    ["-threads".into(), CPU_DECODE_THREADS.into()]
+}
+
 /// decodeAccelArgs(encoder, { platform, vaapiDevice, zeroCopy, device })
 pub fn decode_accel_args(encoder: &str, platform: &str, vaapi_device: Option<&str>, zero_copy: bool, device: Option<&Device>) -> Result<Option<Vec<String>>, String> {
     let cuda = || -> Result<Vec<String>, String> { Ok(match device { Some(d) => vec!["-hwaccel_device".into(), device_index(d)?], None => vec![] }) };
@@ -785,6 +800,16 @@ mod tests {
             assert_eq!(usable_cpus(&read), c["cpus"].as_u64().unwrap() as usize, "{}", c["name"]);
         }
         assert_eq!(["0-11", "5", "0-3,8,10-11", "", "3-1", "0-", "a", "0-3 5", "4194303", "4194304", "9007199254740993-9007199254740994"].map(cpu_list_count), [12, 1, 7, 0, 0, 0, 0, 0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn the_cpu_decode_of_an_encode_has_a_set_number_of_decoder_threads() {
+        // (a set number, not ffmpeg's own 0: one per CPU and one more)
+        let [opt, n] = cpu_decode_args();
+        assert_eq!(opt, "-threads");
+        assert!(n.parse::<u32>().is_ok_and(|n| n >= 1), "{n}");
+        // (only input options: nothing of the encoder's own)
+        assert!(!build_encode_args(&EncodeArgs { codec: "h265", encoder: "libx265", bitrate: Some(1e6), ..Default::default() }).unwrap().iter().any(|a| a == "-threads"));
     }
 
     #[test]

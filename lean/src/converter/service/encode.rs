@@ -220,6 +220,12 @@ impl Service {
         .map_err(|_| "encoder-start-failed")?;
         let mut args: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-n"].iter().map(|s| s.to_string()).collect();
         args.extend(r.decode.unwrap_or(&[]).iter().cloned());
+        // The original's decoder threads when the CPU decodes it for a CPU encoder
+        // (planner::cpu_decode_args: an input option, the same frames, so the same encode;
+        // a GPU encoder, many times quicker, keeps ffmpeg's own)
+        if !r.encoder.hardware && r.decode.map_or(true, |d| d.is_empty()) {
+            args.extend(super::super::planner::cpu_decode_args());
+        }
         args.push("-i".into());
         args.push(r.source.into());
         args.extend(encode_args.iter().cloned());
