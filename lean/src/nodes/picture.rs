@@ -165,12 +165,13 @@ pub struct DecodeOptions {
 }
 
 /// The decoder threads of each of the six window decodes that run at once (three windows,
-/// both files): a third of the usable CPUs, at least 2, so the six together still keep every
-/// CPU busy, the candidate's longer window too, where ffmpeg's own count would start one
-/// more than all of them in each (24 frame threads on 4 CPUs, each holding its own frames).
-/// None when the CPUs are unknown (ffmpeg's own count).
+/// both files): a third of the usable CPUs plus one, at least 2, so the candidate's three
+/// longer windows alone still keep every CPU busy once the source's shorter ones are done,
+/// where ffmpeg's own count would start one more than all of them in each (30 frame threads
+/// on 4 CPUs, each holding its own frames). 3 on 4 CPUs: as fast as ffmpeg's own count
+/// (2 was a few percent slower). None when the CPUs are unknown (ffmpeg's own count).
 pub fn window_threads(usable_cpus: usize) -> Option<usize> {
-    (usable_cpus > 0).then(|| usable_cpus.div_ceil(SAMPLE_COUNT).max(2).min(16))
+    (usable_cpus > 0).then(|| (usable_cpus.div_ceil(SAMPLE_COUNT) + 1).clamp(2, 16))
 }
 
 /// decode(file, options) -> grey frames, or the error's code / message.

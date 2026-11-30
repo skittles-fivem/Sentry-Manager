@@ -602,7 +602,7 @@ fn picture_check_on_a_still_scene_ties_go_to_the_expected_offset() {
 
 #[test]
 fn the_picture_windows_share_the_cpus_and_a_gpu_decode_keeps_its_arguments() {
-    assert_eq!([0, 1, 2, 4, 6, 8, 12, 16, 64].map(super::picture::window_threads), [None, Some(2), Some(2), Some(2), Some(2), Some(3), Some(4), Some(6), Some(16)]);
+    assert_eq!([0, 1, 2, 4, 6, 8, 12, 16, 64].map(super::picture::window_threads), [None, Some(2), Some(2), Some(3), Some(3), Some(4), Some(5), Some(7), Some(16)]);
     let f = Path::new("/a.mp4");
     let o = DecodeOptions { width: W, height: H, start: Some(10.0), length: Some(3.0), threads: None };
     let base = super::picture::decode_args(f, o, &[]);
