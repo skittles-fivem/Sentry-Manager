@@ -4,6 +4,7 @@
 
 import '/web/vehicleEncoding.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
+import { cpuLimitLine } from '/web/cpuLimits.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import {
   $, $$, esc, icon, api, invoke, state, current, footageRoot, bytes, plural, pct, num, dur, when, ago, fin, ring, meter, toast,
@@ -41,6 +42,7 @@ export default {
     let snap = null;
     let caps = null;
     let devices = [];
+    let devAnswer = null; // the devices answer (cpuLimits: CPU encodes at once here)
     let ctxInfo = null;
     let auto = null;
     let enc = null; // /api/stats encoder block
@@ -119,6 +121,7 @@ export default {
         </div>`;
       const ctrlHtml = `        ${active && !lanes ? `<div class="row" style="margin-top:18px"><span class="small">Conversions at once</span><div class="stepper" role="group" aria-label="Conversions at once"><button class="btn ghost" type="button" data-conc="-1" aria-label="Fewer at once">−</button><output id="conc">${cfg.concurrency || 1}</output><button class="btn ghost" type="button" data-conc="1" aria-label="More at once">+</button></div></div>` : ''}
         ${active && lanes ? `<div class="stack" style="margin-top:18px;gap:8px"><span class="small">Conversions at once, per device</span>${laneSteppers(lanes, true)}</div>` : ''}
+        ${active ? ((line) => (line ? `<p class="muted small cpu-limit" style="margin-top:8px">${esc(line)}</p>` : ''))(cpuLimitLine(devAnswer, { codec: cfg.codec, profileId: cfg.profileId, concurrency: cfg.concurrency, lanes: cfg.lanes })) : ''}
         <div class="actions start">
           ${active && !paused ? `<button class="btn" type="button" data-act="pause">${icon('pause')} Pause</button>` : ''}
           ${paused || (snap.state === 'failed' && snap.error?.code === 'RECOVERY_REQUIRED') ? `<button class="btn primary" type="button" data-act="resume">${icon('play')} Resume</button>` : ''}
@@ -258,6 +261,16 @@ export default {
       return cfg;
     }
 
+    // under "Conversions at once": fewer CPU encodes run at once here than set, and why
+    function cpuNote() {
+      const n = $('#f-cpulimit', body);
+      if (!n) return;
+      const lanes = multiDevice() ? devices.map((d) => ({ device: d.id, concurrency: Number(laneNext(d)) })) : null;
+      const line = cpuLimitLine(devAnswer, { codec: form.codec, profileId: form.profileId, concurrency: form.concurrency, lanes });
+      n.textContent = line;
+      n.hidden = !line;
+    }
+
     function drawStart() {
       const panel = $('#start-panel', body);
       const v = veh();
@@ -292,6 +305,7 @@ export default {
             ${multiDevice() ? '' : `<div class="field">Conversions at once<div class="stepper" role="group" aria-label="Conversions at once"><button class="btn ghost" type="button" data-fc="-1" aria-label="Fewer">−</button><output id="f-conc">${form.concurrency}</output><button class="btn ghost" type="button" data-fc="1" aria-label="More">+</button></div></div>`}
           </div>
           ${multiDevice() ? `<div class="field">Conversions at once, per device<div class="lane-list">${laneSteppers([], false)}</div></div>` : ''}
+          <p class="muted small cpu-limit" id="f-cpulimit" role="status" hidden></p>
           <div class="field">Clips, in this order<ol class="order">${form.groups.map((g, i) => `<li><label class="check"><input type="checkbox" data-group="${g}"${form.included.includes(g) ? ' checked' : ''}> ${esc(GROUPS.find((x) => x[0] === g)[1])}</label><button class="btn ghost icon" type="button" data-up="${i}" aria-label="Move ${esc(GROUPS.find((x) => x[0] === g)[1])} up"${i ? '' : ' disabled'}>${icon('up')}</button></li>`).join('')}</ol></div>
           <details class="more-info"><summary>Network</summary><div class="seg big" role="group" aria-label="Network mode" style="margin-top:6px">${[['auto', 'Automatic'], ['staging', 'Copy to the server first'], ['direct', 'Read in place']].map(([k, l]) => `<button type="button" data-f="networkMode" data-v="${k}" aria-pressed="${form.networkMode === k}">${l}</button>`).join('')}</div></details>
           <p class="err" id="start-err" role="alert"></p>
@@ -300,6 +314,7 @@ export default {
         </form>`;
       wireGroups(panel, groupMem);
       showSaved(v);
+      cpuNote();
     }
     // the vehicle's saved settings (Encoding per vehicle) in one line;
     // "Load these" fills the form, nothing changes by itself
@@ -446,6 +461,7 @@ export default {
     ]);
     caps = capR.ok ? capR.value : null;
     devices = devR.ok ? (devR.value?.devices || []) : [];
+    devAnswer = devR.ok ? devR.value : null;
     auto = autoR.ok ? autoR.value : null;
     ctxInfo = info;
     if (!capR.ok) toast(explain(capR.error), 'bad');
@@ -502,6 +518,7 @@ export default {
           saveForm();
           lane.parentElement.querySelector('output').textContent = form.lanes[id];
           groupTotals($('#start-panel', body));
+          cpuNote();
         }
         return;
       }
@@ -510,6 +527,7 @@ export default {
         form.concurrency = Math.max(1, Math.min(64, form.concurrency + Number(fc.dataset.fc)));
         saveForm();
         $('#f-conc', body).textContent = form.concurrency;
+        cpuNote();
         return;
       }
       const f = t.closest('[data-f]');
@@ -517,6 +535,7 @@ export default {
         form[f.dataset.f] = f.dataset.v;
         saveForm();
         $$(`[data-f="${f.dataset.f}"]`, body).forEach((b) => b.setAttribute('aria-pressed', String(b === f)));
+        cpuNote();
         return;
       }
       const up = t.closest('[data-up]');

@@ -239,14 +239,19 @@
     const toast = opts.toast || (() => {});
     const confirmFn = opts.confirm || ((text) => Promise.resolve(window.confirm(text)));
     let state = null; let cars = []; let devices = []; let replaceOk = false;
+    // the devices answer and web/cpuLimits.js: how many CPU encodes run at once here
+    let devicesAnswer = null; let cpuLine = null;
     let editing = opts.edit || null; let dead = false; let draft = null;
 
     async function load() {
-      const [vs, st, caps, devs] = await Promise.all([
-        vehicles(), send('getAuto'), send('getCapabilities').catch(() => ({})), send('devices').catch(() => ({}))
+      const [vs, st, caps, devs, limits] = await Promise.all([
+        vehicles(), send('getAuto'), send('getCapabilities').catch(() => ({})), send('devices').catch(() => ({})),
+        import('/web/cpuLimits.js').catch(() => null)
       ]);
       opts.scope?.check();
       cars = vs; state = st; devices = devs?.devices || []; replaceOk = caps?.replacement === 'available';
+      devicesAnswer = devs && typeof devs === 'object' ? devs : null;
+      cpuLine = typeof limits?.cpuLimitLine === 'function' ? limits.cpuLimitLine : null;
     }
 
     function card(v) {
@@ -306,6 +311,7 @@
           <fieldset><legend>Devices</legend>
             ${lanes ? `<div data-ve-show="lanes"${sizeValue === 'smallest' ? ' hidden' : ''}><p>${esc(devicesWords(c, devices))}</p><p class="ve-hint">Which GPUs, CPU and nodes convert, and how many clips each converts at once, are set in the Encoder under Parallel conversions. Saving here keeps them.</p></div>` : ''}
             <div data-ve-show="count"${lanes && sizeValue !== 'smallest' ? ' hidden' : ''}><label class="${k.field} ve-field"><span>Clips at once</span><input class="${k.input}" type="number" name="concurrency" min="1" max="64" inputmode="numeric" value="${Number(c.concurrency) || 1}"></label><p class="ve-hint" data-ve-show="notsmallest"${sizeValue === 'smallest' ? ' hidden' : ''}>On this server’s default device. To use several GPUs or nodes, set them in the Encoder under Parallel conversions.</p></div>
+            <p class="ve-hint" data-ve-cpulimit role="status" hidden></p>
           </fieldset>
           <fieldset><legend>Automatic conversion</legend>
             <label class="${k.check}"><input type="checkbox" name="automatic"${draft._automatic ? ' checked' : ''}> Convert new clips of ${esc(v.name)} automatically</label>
@@ -390,6 +396,13 @@
       // Smallest (CPU only) is an x265 setting: H.265 only
       form.querySelectorAll('input[name="codec"][value="av1"]').forEach((x) => { x.disabled = profile === 'smallest'; });
       if (profile === 'smallest') form.querySelectorAll('input[name="codec"][value="h265"]').forEach((x) => { x.checked = true; });
+      // fewer CPU encodes at once here than set, and why
+      const note = form.querySelector('[data-ve-cpulimit]');
+      if (note) {
+        const line = cpuLine ? cpuLine(devicesAnswer, { codec: fd.get('codec') || 'h265', profileId: profile, concurrency: Number(fd.get('concurrency')) || draft?.concurrency, lanes: profile !== 'smallest' && lanes ? draft?.lanes : null }) : '';
+        note.textContent = line;
+        note.hidden = !line;
+      }
       const replace = fd.get('outputMode') === 'replace';
       show('replace', replace);
       show('separate', !replace);

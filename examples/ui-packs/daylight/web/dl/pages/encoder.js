@@ -4,6 +4,7 @@
 
 import '/web/vehicleEncoding.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
+import { cpuLimitLine } from '/web/cpuLimits.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import { api, esc, enc, icon, bytes, plural, pct, duration, meter, chip, emptyState, details, kv, confirmDialog, modal, toast, fail, busy, invoke, store, ago, fin, liveDraw, hourOpts, clockPref } from '../core.js';
 import { state, vehicle, setVehicle, vehiclePicker, vehicleById } from '../state.js';
@@ -25,12 +26,14 @@ const FAIL_WORDS = {
   'decode-failed': 'The original couldn’t be read',
   'probe-failed': 'The original couldn’t be read',
   'picture-mismatch': 'The picture check failed',
-  'encode-failed': 'The encoder stopped'
+  'encoder-failed': 'The encoder stopped',
+  'out-of-memory': 'The server ran out of memory (tried again 3 times)',
+  'encoder-killed': 'The encode was stopped from outside the app (tried again 3 times)'
 };
 const QUALITY_WORD = { high: 'Best picture', balanced: 'Balanced', small: 'Smallest files' };
 
 // shared between visits: the converter's abilities, devices and folders
-const info = { caps: null, devices: null, context: null };
+const info = { caps: null, devices: null, context: null, answer: null };
 async function loadInfo() {
   const [caps, devices, context] = await Promise.all([
     info.caps ? info.caps : invoke('getCapabilities').catch(() => null),
@@ -39,6 +42,8 @@ async function loadInfo() {
   ]);
   info.caps = caps;
   info.context = context;
+  // (its cpuLimits: how many CPU encodes run at once on this server)
+  info.answer = devices && typeof devices === 'object' ? devices : null;
   // several GPUs, or a helper server (node: each of its graphics cards and
   // its processor is a device of its own, grouped under the helper)
   const list = Array.isArray(devices?.devices) ? devices.devices : [];
@@ -69,6 +74,12 @@ function parallelConfig() {
   const total = lanes.reduce((n, l) => n + l.concurrency, 0);
   if (!total) return { concurrency: defaultConcurrency() };
   return { concurrency: total, lanes };
+}
+// under "Clips at once": fewer CPU encodes run at once here than set, and why (a
+// line for each format it applies to: the format is chosen when a run starts)
+function cpuLimitHtml(run) {
+  const lines = (run.codec ? [run.codec] : ['h265', 'av1']).map((codec) => cpuLimitLine(info.answer, { ...run, codec })).filter(Boolean);
+  return lines.map((l) => `<p class="muted small cpu-limit" role="status">${esc(l)}</p>`).join('');
 }
 const deviceName = (d) => (d.kind === 'cpu' || d.id === 'cpu' ? 'Processor (CPU)' : d.kind === 'node' ? `Helper server: ${d.name || d.id}` : d.name || d.id);
 // a helper's own device, under its helper's name
@@ -204,11 +215,11 @@ async function overview(ctx) {
     if (info.devices) {
       const running = jobLanes(info.devices.lanes, s.config?.lanes);
       return `<div><h3 style="margin-bottom:4px">Clips at once</h3><p class="muted small">Changes apply right away. Clips already converting finish first.</p>
-        ${laneRows((d) => running.get(d.id) ?? 0, 'live')}</div>`;
+        ${laneRows((d) => running.get(d.id) ?? 0, 'live')}${cpuLimitHtml({ codec: s.config?.codec, profileId: s.config?.profileId, concurrency: s.config?.concurrency, lanes: s.config?.lanes })}</div>`;
     }
     const n = Number(s.config?.concurrency) || 1;
     return `<div class="row-between"><div><h3>Clips at once</h3><p class="muted small">More is faster if the server has room. Changes apply right away.</p></div>
-      ${stepper('live-conc', n)}</div>`;
+      ${stepper('live-conc', n)}</div>${cpuLimitHtml({ codec: s.config?.codec, profileId: s.config?.profileId, concurrency: n })}`;
   };
   const stepper = (id, n, label = 'clips at once') => `<div class="stepper" role="group" aria-label="${esc(label)}">
     <button type="button" data-step="${id}" data-d="-1" aria-label="Fewer"${n <= 1 ? ' disabled' : ''}>${icon('minus')}</button>
@@ -237,10 +248,11 @@ async function overview(ctx) {
     if (info.devices) {
       const counts2 = laneCounts();
       return `<div class="card"><h2>Clips at once</h2><p class="muted" style="margin:6px 0 10px">How many clips each device converts at the same time, for the next conversion. A speed test finds the best number.</p>
-        ${laneRows((d) => counts2.get(d.id) || 0, 'next')}
+        ${laneRows((d) => counts2.get(d.id) || 0, 'next')}${cpuLimitHtml(parallelConfig())}
         <div class="actions"><a class="btn btn-soft btn-sm" href="#/encoder/speed-test">${icon('speed')} Find the best numbers</a></div></div>`;
     }
     return `<div class="card"><div class="row-between"><div><h2>Clips at once</h2><p class="muted" style="margin-top:6px">For the next conversion. More is faster when the server has room to spare.</p></div>${stepper('next-conc', defaultConcurrency())}</div>
+      ${cpuLimitHtml({ concurrency: defaultConcurrency() })}
       <div class="actions"><a class="btn btn-soft btn-sm" href="#/encoder/speed-test">${icon('speed')} Find the best number</a></div></div>`;
   };
 
