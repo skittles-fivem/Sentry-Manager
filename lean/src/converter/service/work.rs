@@ -1043,7 +1043,9 @@ impl Service {
                 s.run_kind = None;
             }
             rt3.cv.notify_all();
-            me.forget_finished(&rt3);
+            // (with the commands: a Retry failed that took this runtime and relaunches it must
+            // not find it dropped from the map meanwhile, running where no command reaches it)
+            me.mutate(|| me.forget_finished(&rt3));
         });
     }
 
@@ -1337,7 +1339,7 @@ impl Service {
                 None => None,
             };
             let encoded = self.run_child(rt, &id, &EncodeRequest { source, target: &reserved.path, codec: &codec, encoder: &selected, bitrate, quality: quality.as_deref(), duration_us, hold_frames, drop_frames: &drop_frames, smallest, keep_order, decode: used_tier.as_ref().map(|t| t.1.as_slice()), lane_id: lane.map(|l| l.id.as_str()), ticket: ticket.as_ref() });
-            let running_at_end = ticket.as_ref().map_or(0, |t| t.running_now());
+            let running_at_end = ticket.as_ref().map_or(0.0, |t| t.running_now());
             drop(ticket);
             drop(fallback);
             timing.mark("encode");
@@ -1517,7 +1519,7 @@ impl Service {
                     return Err(Fail { code: Some(verdict.reason.unwrap_or("VERIFICATION_FAILED").into()), retryable: verdict.retryable, detail, ..Default::default() });
                 }
                 if verify_oom && !rt.aborted() && !rt.lock().stopped() {
-                    self.0.cpu_gate.note_oom(None, 0);
+                    self.0.cpu_gate.note_oom(None, 0.0);
                     self.after_kill(rt, item, true, &mut killed_retries, None)?;
                     tier_retry = true;
                     continue;

@@ -1071,7 +1071,7 @@ fn counter(file: PathBuf) -> Arc<dyn Fn() -> Option<u64> + Send + Sync> {
 
 /// An ffmpeg whose encodes (not its checks) first add a line to "encodes", then, while `kills`
 /// is above 0, count one down, raise the OOM-kill counter by `raise` and SIGKILL themselves,
-/// as Linux's OOM killer ends a process.
+/// as Linux's OOM killer ends a process. While a file "slow" is there, an encode first waits 2 s.
 fn killing_ffmpeg(base: &Path, kills: usize, raise: usize) -> String {
     let b = base.to_string_lossy();
     fs::write(base.join("kills"), format!("{kills}\n")).unwrap();
@@ -1080,7 +1080,7 @@ fn killing_ffmpeg(base: &Path, kills: usize, raise: usize) -> String {
         base,
         "ffmpeg",
         &format!(
-            "case \"$*\" in *-progress*) echo run >> \"{b}/encodes\"; k=$(cat \"{b}/kills\"); if [ \"$k\" -gt 0 ]; then echo $((k - 1)) > \"{b}/kills\"; echo $(( $(cat \"{b}/oom_kill\") + {raise} )) > \"{b}/oom_kill\"; kill -9 $$; fi;; esac"
+            "case \"$*\" in *-progress*) echo run >> \"{b}/encodes\"; [ -f \"{b}/slow\" ] && sleep 2; k=$(cat \"{b}/kills\"); if [ \"$k\" -gt 0 ]; then echo $((k - 1)) > \"{b}/kills\"; echo $(( $(cat \"{b}/oom_kill\") + {raise} )) > \"{b}/oom_kill\"; kill -9 $$; fi;; esac"
         ),
     )
 }
@@ -1157,4 +1157,50 @@ fn a_clip_that_keeps_running_out_of_memory_fails_with_out_of_memory_not_cancelle
         c.shutdown();
         fs::remove_dir_all(&base).unwrap();
     }
+}
+
+/// Review (a test that failed 1 run in 23 under load): a Retry failed sent just as the run
+/// ended relaunched the job's runtime while the ending run was taking it out of the service's
+/// map, so the job ran where no command (Pause, Cancel, whenIdle) reached it. The end of a run
+/// now leaves the map with the commands' lock held: the Retry waits for it and runs the job
+/// on a runtime the map holds.
+#[test]
+fn a_retry_failed_as_the_run_ends_runs_where_the_commands_reach_it() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    let base = make_base("retry-as-it-ends", 1);
+    let ffmpeg = killing_ffmpeg(&base, 100, 1);
+    let file = base.join("oom_kill");
+    let (at_end, ended) = std::sync::mpsc::channel::<()>();
+    let (sent_tx, sent) = std::sync::mpsc::channel::<()>();
+    let hook = std::sync::Mutex::new(Some((at_end, sent)));
+    let c = open_tuned(&base, &ffmpeg, move |o| {
+        o.oom_kills = counter(file);
+        // the first run's end, the runtime about to leave the map: the Retry failed is sent
+        // now, and the end goes on once it was answered (or after 3 s, if it waits for this)
+        o.before_forget = Some(Arc::new(move || {
+            if let Some((tx, sent)) = hook.lock().unwrap().take() {
+                let _ = tx.send(());
+                let _ = sent.recv_timeout(std::time::Duration::from_secs(3));
+            }
+        }));
+    });
+    c.start().unwrap();
+    let id = c.service.start(&config(&base, "replace", "direct", 1)).unwrap();
+    ended.recv_timeout(std::time::Duration::from_secs(120)).expect("the run ended");
+    fs::write(base.join("kills"), "0\n").unwrap();
+    // (the run again lasts past the checks below)
+    fs::write(base.join("slow"), "").unwrap();
+    c.service.retry_failed(&id).unwrap();
+    let _ = sent_tx.send(());
+    // (the ending run's last step is done by now)
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let live = c.service.live_jobs();
+    assert!(live.iter().any(|j| j["id"] == json!(id)), "the relaunched job is in the service's map: {live:?}");
+    let job = c.service.when_idle(&id).unwrap();
+    assert_eq!(job["items"][0]["state"], "completed", "{}", job["items"][0]);
+    c.shutdown();
+    fs::remove_dir_all(&base).unwrap();
 }

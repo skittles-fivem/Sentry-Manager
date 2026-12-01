@@ -61,7 +61,8 @@ pub struct Host {
     /// MemTotal (0: not known)
     pub total: u64,
     /// what can still be used now: MemAvailable, and the cgroup's limit less its use (its
-    /// inactive file cache counted free), whichever is smaller
+    /// file cache, active and inactive, counted free: Linux drops it before it kills),
+    /// whichever is smaller
     pub available: u64,
     /// this app's own resident memory
     pub app_rss: u64,
@@ -82,15 +83,16 @@ impl Host {
     }
 }
 
-/// An encode's memory before one was measured here: for SVT-AV1 about 0.45 GB plus 0.13 GB
-/// per online CPU for a 2896x1876 front camera (4.6 GB at 32, 1 GB at 4); for x265 about
-/// 0.35 GB plus 25 MB per CPU (1.15 GB at 32). Another camera takes SIDE_CAMERA_SHARE.
+/// An encode's memory (ffmpeg's peak, its decode included) before one was measured here, for
+/// a 2896x1876 front camera: for SVT-AV1 1.75 GiB plus 0.085 GiB per online CPU (measured:
+/// 2.06 GiB at 4 CPUs, about 4.5 GiB at 32); for x265 1.1 GiB plus 6 MiB per CPU (measured:
+/// 1.12 GiB at 4, about 1.2 at 32). Another camera takes SIDE_CAMERA_SHARE.
 pub fn seed_per_encode(class: CpuClass, online_cpus: usize, front: bool) -> u64 {
     let cpus = online_cpus.max(1) as f64;
     let gb = GIB as f64;
     let full = match class {
-        CpuClass::Av1 => 0.45 * gb + 0.13 * gb * cpus,
-        CpuClass::H265 => 0.35 * gb + 0.025 * gb * cpus,
+        CpuClass::Av1 => 1.75 * gb + 0.085 * gb * cpus,
+        CpuClass::H265 => 1.1 * gb + 0.006 * gb * cpus,
     };
     (if front { full } else { full * SIDE_CAMERA_SHARE }) as u64
 }
@@ -239,20 +241,28 @@ pub fn host_from(read: &dyn Fn(&str) -> String, online_cpus: usize) -> Host {
     let total = kib_field(&meminfo, "MemTotal:").unwrap_or(0);
     let mut available = kib_field(&meminfo, "MemAvailable:").unwrap_or(total);
     let mut limit: Option<u64> = None;
-    let mut room = |max: Option<u64>, used: Option<u64>, inactive: Option<u64>| {
+    // file cache (a clip read twice, by its encode and its check, is on the active list) is
+    // dropped for an encode before anything is killed: free, like MemAvailable counts it
+    let cache = |stat: &str, active: &str, inactive: &str| -> Option<u64> {
+        match (field(stat, active), field(stat, inactive)) {
+            (None, None) => None,
+            (a, i) => Some(a.unwrap_or(0) + i.unwrap_or(0)),
+        }
+    };
+    let mut room = |max: Option<u64>, used: Option<u64>, cache: Option<u64>| {
         if let Some(max) = max {
             limit = Some(limit.map_or(max, |l| l.min(max)));
             if let Some(used) = used {
-                let free = max.saturating_sub(used.saturating_sub(inactive.unwrap_or(0)));
+                let free = max.saturating_sub(used.saturating_sub(cache.unwrap_or(0)));
                 available = available.min(free);
             }
         }
     };
     for dir in v2_dirs(read) {
-        room(num(&read(&format!("{dir}/memory.max"))), num(&read(&format!("{dir}/memory.current"))), field(&read(&format!("{dir}/memory.stat")), "inactive_file"));
+        room(num(&read(&format!("{dir}/memory.max"))), num(&read(&format!("{dir}/memory.current"))), cache(&read(&format!("{dir}/memory.stat")), "active_file", "inactive_file"));
     }
     for dir in v1_dirs(read) {
-        room(num(&read(&format!("{dir}/memory.limit_in_bytes"))), num(&read(&format!("{dir}/memory.usage_in_bytes"))), field(&read(&format!("{dir}/memory.stat")), "total_inactive_file"));
+        room(num(&read(&format!("{dir}/memory.limit_in_bytes"))), num(&read(&format!("{dir}/memory.usage_in_bytes"))), cache(&read(&format!("{dir}/memory.stat")), "total_active_file", "total_inactive_file"));
     }
     let app_rss = kib_field(&read("/proc/self/status"), "VmRSS:").unwrap_or(0);
     let usable = super::super::planner::usable_cpus(&|p: &str| read(p).trim().to_string());
@@ -290,6 +300,9 @@ pub fn roomy_host() -> Host {
 struct Entry {
     class: CpuClass,
     per: u64,
+    /// its share of a front-camera encode of its class (per / the front's): the limit counts
+    /// front-camera encodes, so a side camera takes less of it
+    units: f64,
     rss: u64,
 }
 
@@ -351,9 +364,9 @@ impl Ticket {
         let e = st.learned.entry((self.class, self.front)).or_insert(0);
         *e = (*e).max(peak);
     }
-    /// gated encodes of its class running now, itself included
-    pub fn running_now(&self) -> usize {
-        self.gate.running(self.class)
+    /// gated encodes of its class running now, itself included, in front-camera encodes
+    pub fn running_now(&self) -> f64 {
+        self.gate.units(self.class)
     }
 }
 
@@ -368,6 +381,24 @@ impl CpuGate {
 
     pub fn running(&self, class: CpuClass) -> usize {
         self.lock().running.values().filter(|e| e.class == class).count()
+    }
+
+    /// the running encodes of `class` in front-camera encodes (a side camera is less than one)
+    pub fn units(&self, class: CpuClass) -> f64 {
+        Self::units_of(&self.lock(), class)
+    }
+
+    fn units_of(st: &GateState, class: CpuClass) -> f64 {
+        st.running.values().filter(|e| e.class == class).map(|e| e.units).sum()
+    }
+
+    /// what one encode of this camera counts against the class's limit (1 for the front)
+    fn units_for(st: &GateState, class: CpuClass, front: bool, host: &Host) -> f64 {
+        if front {
+            return 1.0;
+        }
+        let full = Self::per_of(st, class, true, host).max(1);
+        (Self::per_of(st, class, false, host) as f64 / full as f64).min(1.0)
     }
 
     fn per_of(st: &GateState, class: CpuClass, front: bool, host: &Host) -> u64 {
@@ -388,14 +419,17 @@ impl CpuGate {
         st.running.values().map(|e| e.per.saturating_sub(e.rss)).sum()
     }
 
-    /// Let one encode of `class` in now, or say why it waits: below the class's limit, and
-    /// (unless no gated encode runs: the first is always let in) with room for one more.
+    /// Let one encode of `class` in now, or say why it waits: within the class's limit (in
+    /// front-camera encodes: a side camera counts SIDE_CAMERA_SHARE of one, so sides do not
+    /// keep a front out while its memory is there), and (unless no gated encode runs: the
+    /// first is always let in) with room for one more.
     pub fn try_take(self: &Arc<Self>, class: CpuClass, front: bool, host: &Host) -> Result<Ticket, Wait> {
         let mut st = self.lock();
         let per = Self::per_of(&st, class, front, host);
-        let lim = limit(host, per, st.ceiling.get(&class).copied());
-        let n = st.running.values().filter(|e| e.class == class).count();
-        if n >= lim.at_once {
+        let units = Self::units_for(&st, class, front, host);
+        let lim = limit(host, Self::per_of(&st, class, true, host), st.ceiling.get(&class).copied());
+        let n = Self::units_of(&st, class);
+        if n > 0.0 && n + units > lim.at_once as f64 + 1e-6 {
             return Err(if lim.reason == "cpus" { Wait::Cpus } else { Wait::Memory });
         }
         if !st.running.is_empty() && host.available.saturating_sub(Self::outstanding(&st)) < per {
@@ -403,7 +437,7 @@ impl CpuGate {
         }
         st.next += 1;
         let id = st.next;
-        st.running.insert(id, Entry { class, per, rss: 0 });
+        st.running.insert(id, Entry { class, per, units, rss: 0 });
         Ok(Ticket { gate: self.clone(), id, class, front })
     }
 
@@ -419,13 +453,13 @@ impl CpuGate {
         let _ = self.cv.wait_timeout(st, d);
     }
 
-    /// An encode of `class` was killed for lack of memory while `running` ran (itself
-    /// included): fewer at once from now on.
-    pub fn note_oom(&self, class: Option<CpuClass>, running: usize) {
+    /// An encode of `class` was killed for lack of memory while `running` front-camera
+    /// encodes ran (itself included): fewer at once from now on.
+    pub fn note_oom(&self, class: Option<CpuClass>, running: f64) {
         let mut st = self.lock();
         st.oom_kills += 1;
         if let Some(c) = class {
-            let fewer = running.saturating_sub(1).max(1);
+            let fewer = ((running - 1e-6).ceil().max(0.0) as usize).saturating_sub(1).max(1);
             let e = st.ceiling.entry(c).or_insert(fewer);
             *e = (*e).min(fewer);
         }
@@ -570,7 +604,7 @@ mod tests {
     #[test]
     fn the_cap_over_cores_and_memory() {
         // (memory GiB, CPUs, AV1 front at once)
-        for (mem, cpus, want) in [(15, 32, 2), (8, 32, 1), (2, 32, 1), (1, 1, 1), (4, 4, 2), (2, 4, 1), (64, 32, 10), (64, 64, 5), (128, 8, 4), (16, 2, 1)] {
+        for (mem, cpus, want) in [(15, 32, 2), (8, 32, 1), (2, 32, 1), (1, 1, 1), (4, 4, 1), (2, 4, 1), (64, 32, 11), (64, 64, 6), (128, 8, 4), (16, 2, 1)] {
             let h = host(mem * GIB, cpus);
             let l = limit(&h, seed_per_encode(CpuClass::Av1, cpus, true), None);
             assert_eq!(l.at_once, want, "{mem} GiB, {cpus} CPUs: {l:?}");
@@ -598,15 +632,19 @@ mod tests {
     fn an_out_of_memory_kill_lowers_the_ceiling_never_below_one() {
         let g = CpuGate::new();
         let h = host(64 * GIB, 64);
-        assert_eq!(g.limit_for(CpuClass::Av1, true, &h).at_once, 5);
-        g.note_oom(Some(CpuClass::Av1), 4);
+        assert_eq!(g.limit_for(CpuClass::Av1, true, &h).at_once, 6);
+        g.note_oom(Some(CpuClass::Av1), 4.0);
         let l = g.limit_for(CpuClass::Av1, true, &h);
         assert_eq!((l.at_once, l.reason), (3, "after-out-of-memory"));
-        g.note_oom(Some(CpuClass::Av1), 1);
+        g.note_oom(Some(CpuClass::Av1), 1.0);
         assert_eq!(g.limit_for(CpuClass::Av1, true, &h).at_once, 1);
         // x265 keeps its own
-        assert_eq!(g.limit_for(CpuClass::H265, true, &h).reason, "memory");
-        g.note_oom(None, 3);
+        assert_ne!(g.limit_for(CpuClass::H265, true, &h).reason, "after-out-of-memory");
+        // a front and a side ran (1.35 front-camera encodes): one front at once from now on
+        let g2 = CpuGate::new();
+        g2.note_oom(Some(CpuClass::Av1), 1.35);
+        assert_eq!(g2.limit_for(CpuClass::Av1, true, &h).at_once, 1);
+        g.note_oom(None, 3.0);
         assert_eq!(g.oom_kills(), 3);
     }
 
@@ -625,7 +663,7 @@ mod tests {
         let h = host(15 * GIB, 32);
         let one = g.try_take(CpuClass::Av1, true, &h).unwrap();
         let two = g.try_take(CpuClass::Av1, true, &h).unwrap();
-        assert_eq!(one.running_now(), 2);
+        assert_eq!(one.running_now(), 2.0);
         assert_eq!(g.try_take(CpuClass::Av1, true, &h).err(), Some(Wait::Memory));
         // room left for x265, but not once the AV1 encodes may still take all of it
         let mut tight = h.clone();
@@ -649,6 +687,76 @@ mod tests {
         assert_eq!(g.limit_for(CpuClass::H265, true, &h).at_once, 3);
         // the side cameras keep their own
         assert!(g.per_encode(CpuClass::H265, false, &h) < GIB);
+    }
+
+    /// Review: in a container with a memory limit, file cache a clip's encode and check read
+    /// twice (the active list) counted as used, so after a while every CPU encode but the first
+    /// waited for memory Linux would have freed at once.
+    #[test]
+    fn file_cache_active_or_not_is_free_in_a_container_with_a_limit() {
+        // cgroup v1, as measured: 4 GiB limit, a 2.6 GB file read three times
+        let v1 = |p: &str| match p {
+            "/proc/self/cgroup" => "4:memory:/a\n".to_string(),
+            "/proc/meminfo" => "MemTotal: 16000000 kB\nMemAvailable: 15000000 kB\n".to_string(),
+            "/sys/fs/cgroup/memory/a/memory.limit_in_bytes" => "4294967296\n".to_string(),
+            "/sys/fs/cgroup/memory/a/memory.usage_in_bytes" => "2740000000\n".to_string(),
+            "/sys/fs/cgroup/memory/a/memory.stat" => "cache 2736095232\nrss 0\ntotal_rss 0\ntotal_active_file 2726633472\ntotal_inactive_file 9461760\n".to_string(),
+            _ => String::new(),
+        };
+        let h = host_from(&v1, 4);
+        assert!(h.available > 4294967296 - 10_000_000, "the cache is free: {}", h.available);
+        // cgroup v2: active_file is free too
+        let v2 = |p: &str| match p {
+            "/proc/self/cgroup" => "0::/\n".to_string(),
+            "/proc/meminfo" => "MemTotal: 32000000 kB\nMemAvailable: 30000000 kB\n".to_string(),
+            "/sys/fs/cgroup/memory.max" => "16106127360\n".to_string(),
+            "/sys/fs/cgroup/memory.current" => "15032385536\n".to_string(),
+            "/sys/fs/cgroup/memory.stat" => "anon 1073741824\nfile 13958643712\nactive_file 12884901888\ninactive_file 1073741824\n".to_string(),
+            _ => String::new(),
+        };
+        let h = host_from(&v2, 32);
+        assert_eq!(h.available, 14 * GIB);
+        // so the owner's two front-camera AV1 encodes both get in with the cache full
+        let g = CpuGate::new();
+        let _one = g.try_take(CpuClass::Av1, true, &h).unwrap();
+        assert!(g.try_take(CpuClass::Av1, true, &h).is_ok(), "the second waited for memory the cache held");
+    }
+
+    /// Review: the limit counted every running encode of the class as a front camera, so two
+    /// side-camera AV1 encodes kept a front out though its memory was there.
+    #[test]
+    fn side_cameras_do_not_keep_a_front_camera_out_while_its_memory_is_there() {
+        // the owner's box: 15 GiB, 32 threads, no cgroup limit, 14 GiB available
+        let h = Host { limit: None, total: 15 * GIB, available: 14 * GIB, app_rss: 200 << 20, online_cpus: 32, usable_cpus: 32 };
+        let g = CpuGate::new();
+        assert_eq!(g.limit_for(CpuClass::Av1, true, &h).at_once, 2);
+        let sides: Vec<_> = (0..2).map(|_| g.try_take(CpuClass::Av1, false, &h).unwrap()).collect();
+        let front = g.try_take(CpuClass::Av1, true, &h).expect("two sides and a front fit");
+        // a second front does not (2 fronts and 2 sides are more than the memory for two fronts)
+        assert_eq!(g.try_take(CpuClass::Av1, true, &h).err(), Some(Wait::Memory));
+        drop(front);
+        // and sides alone: as many as two fronts' memory holds, not more
+        let mut more = vec![];
+        while let Ok(t) = g.try_take(CpuClass::Av1, false, &h) {
+            more.push(t);
+            assert!(more.len() < 20);
+        }
+        let n = sides.len() + more.len();
+        assert_eq!(n, (2.0 / SIDE_CAMERA_SHARE) as usize, "{n} sides");
+    }
+
+    /// Review: the first estimate was half what an encode took on a few CPUs (0.97 GiB planned,
+    /// 2.06 GiB measured for SVT-AV1 at 4 CPUs; x265 0.45 planned, 1.12 measured), so two could
+    /// start where one fits before one had been measured.
+    #[test]
+    fn the_first_estimate_is_what_an_encode_was_measured_to_take() {
+        let gib = |b: u64| b as f64 / GIB as f64;
+        // SVT-AV1 1.7 preset 8 at 4 CPUs: 2.06 GiB; at 32 (the owner's): about 4.5 GiB
+        assert!(gib(seed_per_encode(CpuClass::Av1, 4, true)) >= 2.06);
+        assert!((4.3..4.8).contains(&gib(seed_per_encode(CpuClass::Av1, 32, true))));
+        // x265 medium at 4 CPUs: 1.12 GiB; at 32 about 1.2 GiB (five peaked at 6 GB)
+        assert!(gib(seed_per_encode(CpuClass::H265, 4, true)) >= 1.12);
+        assert!((1.15..1.4).contains(&gib(seed_per_encode(CpuClass::H265, 32, true))));
     }
 
     #[test]

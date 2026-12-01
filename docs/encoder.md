@@ -189,23 +189,28 @@ says so. A Linux or Windows computer with a GPU can encode for it as a node.
 A CPU encoder's memory grows with the number of CPUs: SVT-AV1 sizes itself
 by every CPU the machine has online (in Docker that is the host's, whatever
 the container's CPU limit), and x265 less so. On a 32-thread CPU one AV1
-encode of a front camera takes about 4.6 GB, so five at once do not fit in a
+encode of a front camera takes about 4.5 GB, so five at once do not fit in a
 container with 15 GB, Linux kills some of them, and the rest run slower than
 two would. So the server runs at most as many CPU encodes at once as fit:
 
 - **The limit.** About 80% of the container's memory limit (or the machine's
   memory when there is none), less the app's own memory and 1 GB, divided by
-  what one encode takes: an estimate (AV1: about 0.45 GB plus 0.13 GB per
-  online CPU for a front camera; x265: about 0.35 GB plus 25 MB per CPU; a
-  side camera about a third of that), or the most an encode of that kind has
-  used on this server so far, whichever is more. Each CPU encode also gets at
-  least 2 of the CPUs the container may use. The limit is never below 1, and
-  *Clips at once* stays the upper bound: it is only ever fewer. With 15 GB and
-  32 threads that is 2 front-camera AV1 encodes at once; on a small 4-core
-  server the setting usually decides.
+  what one encode takes: an estimate (AV1: about 1.75 GB plus 0.085 GB per
+  online CPU for a front camera, measured 2.06 GB at 4 CPUs and about 4.5 GB
+  at 32; x265: about 1.1 GB plus 6 MB per CPU; a side camera about a third
+  of that), or the most an encode of that kind has used on this server so
+  far, whichever is more. Each CPU encode also gets at least 2 of the CPUs
+  the container may use. The limit is never below 1, and *Clips at once*
+  stays the upper bound: it is only ever fewer. With 15 GB and 32 threads
+  that is 2 front-camera AV1 encodes at once; with 4 CPUs and 4 GB, 1 (two
+  would plan on more than the 4 GB).
+- **It counts front-camera clips.** A side camera's encode counts as its
+  share of a front camera's (about a third), so with room for 2 front-camera
+  clips, 2 side-camera clips and a front one run together, or up to 5 side
+  ones; side clips never keep a front clip out while its memory is there.
 - **Room for one more.** Past the first, a CPU encode starts only while the
-  memory still free (MemAvailable, and the container's limit less its use)
-  leaves room for it beside what the running ones may still take.
+  memory still free (MemAvailable, and the container's limit less its use;
+  file cache counts as free, since Linux drops it before it kills) leaves room for it beside what the running ones may still take.
 - **Every job shares it**, automatic conversion too. Only the encode itself
   waits: reading, checking and saving other clips go on meanwhile. GPU
   encodes and nodes are not limited this way. A GPU lane's clip that falls
@@ -214,8 +219,9 @@ two would. So the server runs at most as many CPU encodes at once as fit:
   setting.
 - **Where it shows.** Under *Clips at once* (the Encoder, *Encoding per
   vehicle*, and each example interface), when fewer run than set: "AV1 on the
-  CPU: at most 2 at once on this server (each uses about 4.6 GB of its 15 GB
-  memory with 32 CPUs)." The `devices` answer carries it as `cpuLimits`
+  CPU: at most 2 front-camera clips at once on this server (each uses about
+  4.5 GB of its 15 GB memory with 32 CPUs; other cameras' clips use less, so
+  more of them run)." The `devices` answer carries it as `cpuLimits`
   (per codec: `atOnce`, `reason` memory, cpus, after-out-of-memory or none,
   `perEncodeBytes`, `memoryBytes`, `cpus`, `usableCpus`), and the job's live
   progress has `waitingForMemory` while clips wait for memory.

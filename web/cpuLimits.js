@@ -38,8 +38,9 @@ export function cpuLimitLine(answer, run = {}) {
     }
     if (!(setting > limit.atOnce)) return '';
     const n = limit.atOnce;
-    const head = `${NAMES[key]} on the CPU: at most ${n} at once on this server`;
-    if (limit.reason === 'memory') return `${head} (each uses about ${gb(limit.perEncodeBytes)} of its ${gb(limit.memoryBytes)} memory with ${limit.cpus} CPUs).`;
+    // (the server counts front-camera clips: another camera's clip counts less)
+    const head = `${NAMES[key]} on the CPU: at most ${n} front-camera ${n === 1 ? 'clip' : 'clips'} at once on this server`;
+    if (limit.reason === 'memory') return `${head} (each uses about ${gb(limit.perEncodeBytes)} of its ${gb(limit.memoryBytes)} memory with ${limit.cpus} CPUs; other cameras' clips use less, so more of them run).`;
     if (limit.reason === 'after-out-of-memory') return `${head}: an encode ran out of memory, so fewer run until the server restarts.`;
     if (limit.reason === 'cpus') return `${head}, so each gets at least 2 of its ${limit.usableCpus || limit.cpus} CPUs.`;
     return `${head}.`;

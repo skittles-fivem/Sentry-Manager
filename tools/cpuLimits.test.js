@@ -27,12 +27,12 @@ const OWNER = {
 test('fewer AV1 clips at once than set on the CPU say so, with the memory each takes', async () => {
   const { cpuLimitLine } = await load('web/cpuLimits.js');
   assert.equal(cpuLimitLine(OWNER, { codec: 'av1', profileId: 'balanced', concurrency: 5 }),
-    'AV1 on the CPU: at most 2 at once on this server (each uses about 4.6 GB of its 15 GB memory with 32 CPUs).');
+    "AV1 on the CPU: at most 2 front-camera clips at once on this server (each uses about 4.6 GB of its 15 GB memory with 32 CPUs; other cameras' clips use less, so more of them run).");
   // the setting is not above the limit: nothing to say
   assert.equal(cpuLimitLine(OWNER, { codec: 'av1', profileId: 'balanced', concurrency: 2 }), '');
   assert.equal(cpuLimitLine(OWNER, { codec: 'h265', profileId: 'balanced', concurrency: 5 }), '');
   // Smallest is x265 on the CPU, whatever the codec field says
-  assert.match(cpuLimitLine(OWNER, { codec: 'av1', profileId: 'smallest', concurrency: 12 }), /^H\.265 on the CPU: at most 9 at once/);
+  assert.match(cpuLimitLine(OWNER, { codec: 'av1', profileId: 'smallest', concurrency: 12 }), /^H\.265 on the CPU: at most 9 front-camera clips at once/);
   // no answer, or an old server without cpuLimits
   assert.equal(cpuLimitLine(null, { codec: 'av1', concurrency: 5 }), '');
   assert.equal(cpuLimitLine({ devices: [] }, { codec: 'av1', concurrency: 5 }), '');
@@ -43,17 +43,17 @@ test('only when the CPU encodes the run: a GPU default or lanes without the CPU 
   const gpu = { ...OWNER, devices: [{ id: 'dri:renderD128', kind: 'dri' }, { id: 'cpu', kind: 'cpu' }] };
   assert.equal(cpuLimitLine(gpu, { codec: 'av1', concurrency: 5 }), '');
   const lanes = { ...gpu, defaultDevices: { h265: 'dri:renderD128', av1: 'cpu' } };
-  assert.match(cpuLimitLine(lanes, { codec: 'av1', concurrency: 5 }), /at most 2 at once/);
+  assert.match(cpuLimitLine(lanes, { codec: 'av1', concurrency: 5 }), /at most 2 front-camera clips at once/);
   assert.equal(cpuLimitLine(lanes, { codec: 'av1', lanes: [{ device: 'dri:renderD128', concurrency: 5 }] }), '');
-  assert.match(cpuLimitLine(lanes, { codec: 'av1', lanes: [{ device: 'dri:renderD128', concurrency: 2 }, { device: 'cpu', concurrency: 4 }] }), /at most 2 at once/);
+  assert.match(cpuLimitLine(lanes, { codec: 'av1', lanes: [{ device: 'dri:renderD128', concurrency: 2 }, { device: 'cpu', concurrency: 4 }] }), /at most 2 front-camera clips at once/);
 });
 
 test('after an out-of-memory kill, and when the CPUs are the limit', async () => {
   const { cpuLimitLine } = await load('web/cpuLimits.js');
   const after = { ...OWNER, cpuLimits: { av1: { ...OWNER.cpuLimits.av1, atOnce: 1, reason: 'after-out-of-memory' } } };
-  assert.equal(cpuLimitLine(after, { codec: 'av1', concurrency: 2 }), 'AV1 on the CPU: at most 1 at once on this server: an encode ran out of memory, so fewer run until the server restarts.');
+  assert.equal(cpuLimitLine(after, { codec: 'av1', concurrency: 2 }), 'AV1 on the CPU: at most 1 front-camera clip at once on this server: an encode ran out of memory, so fewer run until the server restarts.');
   const cpus = { ...OWNER, cpuLimits: { h265: { atOnce: 2, reason: 'cpus', perEncodeBytes: GIB / 2, memoryBytes: 64 * GIB, cpus: 4, usableCpus: 4 } } };
-  assert.equal(cpuLimitLine(cpus, { codec: 'h265', concurrency: 3 }), 'H.265 on the CPU: at most 2 at once on this server, so each gets at least 2 of its 4 CPUs.');
+  assert.equal(cpuLimitLine(cpus, { codec: 'h265', concurrency: 3 }), 'H.265 on the CPU: at most 2 front-camera clips at once on this server, so each gets at least 2 of its 4 CPUs.');
   const none = { ...OWNER, cpuLimits: { av1: { ...OWNER.cpuLimits.av1, atOnce: 64, reason: 'none' } } };
   assert.equal(cpuLimitLine(none, { codec: 'av1', concurrency: 64 }), '');
 });

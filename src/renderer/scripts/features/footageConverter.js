@@ -325,11 +325,12 @@ function cpuLimitLine(answer, run = {}, message = (_key, fallback, params) => St
         const n = Math.round((Number(bytes) / 1024 ** 3) * 10) / 10;
         return `${Number.isInteger(n) ? n : n.toFixed(1)} GB`;
     };
-    const params = { codec: CPU_LIMIT_NAMES[key], count: limit.atOnce, each: gb(limit.perEncodeBytes), memory: gb(limit.memoryBytes), cpus: limit.cpus, usable: limit.usableCpus || limit.cpus };
-    if (limit.reason === 'memory') return message('cpuLimitMemory', '{codec} on the CPU: at most {count} at once on this server (each uses about {each} of its {memory} memory with {cpus} CPUs).', params);
-    if (limit.reason === 'after-out-of-memory') return message('cpuLimitAfterOom', '{codec} on the CPU: at most {count} at once on this server: an encode ran out of memory, so fewer run until the server restarts.', params);
-    if (limit.reason === 'cpus') return message('cpuLimitCpus', '{codec} on the CPU: at most {count} at once on this server, so each gets at least 2 of its {usable} CPUs.', params);
-    return message('cpuLimitOther', '{codec} on the CPU: at most {count} at once on this server.', params);
+    // (the server counts front-camera clips: another camera's clip counts less)
+    const params = { codec: CPU_LIMIT_NAMES[key], count: limit.atOnce, clips: limit.atOnce === 1 ? 'clip' : 'clips', each: gb(limit.perEncodeBytes), memory: gb(limit.memoryBytes), cpus: limit.cpus, usable: limit.usableCpus || limit.cpus };
+    if (limit.reason === 'memory') return message('cpuLimitMemory', '{codec} on the CPU: at most {count} front-camera {clips} at once on this server (each uses about {each} of its {memory} memory with {cpus} CPUs; other cameras\' clips use less, so more of them run).', params);
+    if (limit.reason === 'after-out-of-memory') return message('cpuLimitAfterOom', '{codec} on the CPU: at most {count} front-camera {clips} at once on this server: an encode ran out of memory, so fewer run until the server restarts.', params);
+    if (limit.reason === 'cpus') return message('cpuLimitCpus', '{codec} on the CPU: at most {count} front-camera {clips} at once on this server, so each gets at least 2 of its {usable} CPUs.', params);
+    return message('cpuLimitOther', '{codec} on the CPU: at most {count} front-camera {clips} at once on this server.', params);
 }
 
 // What a replace job did with leftover files of an earlier replace

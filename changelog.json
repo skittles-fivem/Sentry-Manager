@@ -16,8 +16,9 @@
         { "type": "improved", "text": "Recording card pictures and clip strips use less memory (38 pictures: 131 MB instead of 151 MB) and look exactly the same." },
         { "type": "improved", "text": "Busy Footage and Recordings pages use less memory while they load (about 10 MB instead of 30 MB with 40 requests at once) and answer a little faster." },
         { "type": "improved", "text": "Footage scans and timeline scrub previews use a little less memory, more so on machines with many cores; previews look exactly the same." },
-        { "type": "fixed", "text": "AV1 on the CPU no longer runs more clips at once than the server's memory holds: each uses about 4.6 GB on a 32-thread CPU, so a server with 15 GB runs 2 at once even when set to 5. The Encoder says when fewer run than set, and why. GPU encodes are unchanged." },
-        { "type": "fixed", "text": "A clip whose encode Linux stopped for lack of memory no longer shows as cancelled: it is encoded again (up to 3 times) once there is memory for it, and if it still fails it shows \"out of memory\" and Retry failed runs it again. A Cancel still shows as cancelled." }
+        { "type": "fixed", "text": "AV1 on the CPU no longer runs more clips at once than the server's memory holds: each front-camera clip uses about 4.5 GB on a 32-thread CPU, so a server with 15 GB runs 2 of them at once even when set to 5; side-camera clips use less, so more of those run. The Encoder says when fewer run than set, and why. GPU encodes are unchanged." },
+        { "type": "fixed", "text": "A clip whose encode Linux stopped for lack of memory no longer shows as cancelled: it is encoded again (up to 3 times) once there is memory for it, and if it still fails it shows \"out of memory\" and Retry failed runs it again. A Cancel still shows as cancelled." },
+        { "type": "fixed", "text": "Retry failed pressed just as a job finished could run the job where Pause and Cancel did not reach it; it now always runs where they do." }
       ]
     },
     {

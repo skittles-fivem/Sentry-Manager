@@ -470,6 +470,9 @@ pub struct Options {
     pub oom_kills: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
     /// the memory and CPUs CPU encodes are planned with (cpu_gate::read_host; tests: a fake)
     pub read_host: Arc<dyn Fn() -> cpu_gate::Host + Send + Sync>,
+    /// tests: called when a finished job's runtime is about to leave the map (forget_finished)
+    #[cfg(test)]
+    pub before_forget: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Options {
@@ -500,6 +503,8 @@ impl Options {
             originals_bin: None,
             oom_kills: Arc::new(cpu_gate::oom_kills),
             read_host: Arc::new(cpu_gate::read_host),
+            #[cfg(test)]
+            before_forget: None,
         }
     }
 }
@@ -1132,13 +1137,20 @@ impl Service {
     }
 
     fn forget_finished(&self, rt: &Arc<Runtime>) {
+        // (called with the commands' lock held; the map's lock first, then the runtime's, as
+        // list_summaries takes them: a relaunch between the check and the removal would leave
+        // the runtime running out of the map, and the next command make a second, idle one)
+        let mut jobs = self.0.jobs.lock().unwrap();
         let s = rt.lock();
         let id = s.manifest.id().to_string();
         if s.running || self.0.shutting_down.load(Ordering::SeqCst) || !s.manifest.state().is_terminal() || s.recovery_required {
             return;
         }
         drop(s);
-        let mut jobs = self.0.jobs.lock().unwrap();
+        #[cfg(test)]
+        if let Some(hook) = &self.0.o.before_forget {
+            hook();
+        }
         if jobs.get(&id).is_some_and(|r| Arc::ptr_eq(r, rt)) {
             jobs.remove(&id);
         }
