@@ -29,6 +29,8 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 ### Fixed
 
 - A clip whose car-made file has a frame lasting no time (two frames at the same moment), a frame that repeats the frame number of the one before it, or both, now converts instead of failing as source-invalid: a frame lasting no time is left out, like a frame the car skipped, a frame with a repeated number is kept like any other, and every kept frame keeps its original time.
+- AV1 on the CPU no longer runs more clips at once than the server's memory holds: each uses about 4.6 GB on a 32-thread CPU, so a server with 15 GB runs 2 at once even when set to 5. The Encoder says when fewer run than set, and why. GPU encodes are unchanged.
+- A clip whose encode Linux stopped for lack of memory no longer shows as cancelled: it is encoded again (up to 3 times) once there is memory for it, and if it still fails it shows "out of memory" and Retry failed runs it again. A Cancel still shows as cancelled.
 
 ## Build 173: Faster and lighter, part two
 

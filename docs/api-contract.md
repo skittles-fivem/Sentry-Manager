@@ -82,6 +82,12 @@ Server-Sent Events, signed-in. Keep-alive: ": ping" comment every 15 s. Limit: 2
 
 `chooseFolder`, `start`, `getCurrent`, `pause`, `setConcurrency`, `resume`, `cancel`, `discard`, `retryFailed`, `dismissSummary`, `getCapabilities`, `subscribeProgress`, `unsubscribeProgress`, `runBenchmark`, `cancelBenchmark`, `getAuto`, `setAuto`, `checkAutoNow`, `saveVehicle`, `forgetVehicle`, `devices`, `setLanes`
 
+Fields added since the Node server (no route changed; docs/encoder.md "CPU encodes and memory"):
+
+- `devices` answers `cpuLimits`: `{ av1, h265 }`, each `{ atOnce, reason, perEncodeBytes, memoryBytes, cpus, usableCpus }`, how many CPU encodes of a front camera run at once on this server and why no more (`reason`: `memory`, `cpus`, `after-out-of-memory`, or `none` when the setting decides).
+- `converter:progress` carries `waitingForMemory` (clips waiting for memory before their encode) only while it is above 0.
+- A clip's `resultCode` and `failure.code` can be `out-of-memory` (its encode was killed for lack of memory 4 times) or `encoder-killed` (killed by something else 4 times), both with `retryable: true`.
+
 ## Routes by area
 
 ### Accounts, sessions and access (18)
