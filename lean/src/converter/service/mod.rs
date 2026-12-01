@@ -10,6 +10,7 @@
 //! number at once, as Node does when none of a job's GPUs is found; helper
 //! servers are not ported yet).
 
+pub mod cpu_gate;
 mod encode;
 pub mod lanes;
 mod recover;
@@ -465,6 +466,10 @@ pub struct Options {
     pub decode_accel: Option<Arc<dyn Fn(&str, bool, Option<&super::planner::Device>) -> Option<Vec<String>> + Send + Sync>>,
     /// the Recycle Bin for an original left beside its converted copy (leftovers.rs)
     pub originals_bin: Option<Arc<dyn super::leftovers::OriginalsBin>>,
+    /// the kernel's OOM-kill counters (cpu_gate::oom_kills; tests: a fake)
+    pub oom_kills: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
+    /// the memory and CPUs CPU encodes are planned with (cpu_gate::read_host; tests: a fake)
+    pub read_host: Arc<dyn Fn() -> cpu_gate::Host + Send + Sync>,
 }
 
 impl Options {
@@ -493,6 +498,8 @@ impl Options {
             remote_nodes: None,
             compare_picture: None,
             originals_bin: None,
+            oom_kills: Arc::new(cpu_gate::oom_kills),
+            read_host: Arc::new(cpu_gate::read_host),
         }
     }
 }
@@ -692,6 +699,8 @@ pub struct RtState {
     pub consuming: bool,
     /// a node's clips being checked here, per node (takeCheckSlot)
     pub node_checks: HashMap<String, usize>,
+    /// clips waiting for memory before their encode (live progress waitingForMemory)
+    pub memory_waits: usize,
 }
 
 pub struct Runtime {
@@ -745,6 +754,7 @@ impl Runtime {
                 default_lane: None,
                 consuming: false,
                 node_checks: HashMap::new(),
+                memory_waits: 0,
             }),
             cv: Condvar::new(),
             persist: Mutex::new(()),
@@ -817,6 +827,8 @@ pub struct Inner {
     pub decode_broken: Mutex<std::collections::HashSet<String>>,
     /// verify decodes that fell back to the CPU, per GPU and encoder
     pub verify_fallbacks: Mutex<HashMap<String, u32>>,
+    /// CPU encodes at once on this server, by their memory (every job and automatic conversion)
+    pub cpu_gate: Arc<cpu_gate::CpuGate>,
 }
 
 /// createConverterJobService
@@ -841,11 +853,17 @@ impl Service {
             fallbacks: Arc::new((Mutex::new(0), Condvar::new())),
             decode_broken: Mutex::new(Default::default()),
             verify_fallbacks: Mutex::new(HashMap::new()),
+            cpu_gate: cpu_gate::CpuGate::new(),
         }))
     }
 
     pub fn store(&self) -> &Arc<JobStore> {
         &self.0.o.store
+    }
+
+    /// devices' cpuLimits (cpu_gate::CpuGate::limits_json)
+    pub fn cpu_limits(&self) -> Value {
+        self.0.cpu_gate.limits_json(&(self.0.o.read_host)())
     }
 
     // ---- events

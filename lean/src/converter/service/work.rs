@@ -1300,6 +1300,10 @@ impl Service {
         let mut under_source = 0usize;
         let mut attempts = rt.lock().item(&id).and_then(|i| i["attempts"].as_i64()).unwrap_or(0);
         let mut latest: Option<Own> = staged_own.cloned();
+        // (a front camera's encode takes the most memory; the others' are planned smaller)
+        let front = item.s("camera") == "front";
+        // encodes again after an out-of-memory kill (or another SIGKILL): kept here, not an attempt
+        let mut killed_retries = 0u32;
         while !rt.lock().stopped() {
             // a slower decode tier with the same encoder is not a new attempt
             if !tier_retry {
@@ -1325,7 +1329,16 @@ impl Service {
             };
             let used_tier = tiers.first().cloned();
             let fallback = if from_node { Some(self.take_fallback_slot(rt)?) } else { None };
-            let encoded = self.run_child(rt, &id, &EncodeRequest { source, target: &reserved.path, codec: &codec, encoder: &selected, bitrate, quality: quality.as_deref(), duration_us, hold_frames, drop_frames: &drop_frames, smallest, keep_order, decode: used_tier.as_ref().map(|t| t.1.as_slice()), lane_id: lane.map(|l| l.id.as_str()) });
+            // a CPU encoder whose memory grows with the CPUs: at most as many at once as fit
+            // (keyed by the encoder chosen now: a GPU lane's clip can fall back to the CPU)
+            let cpu_class = if selected.hardware || selected.remote { None } else { cpu_gate::CpuClass::of(&selected.codec) };
+            let ticket = match cpu_class {
+                Some(c) => Some(self.take_cpu_slot(rt, c, front)?),
+                None => None,
+            };
+            let encoded = self.run_child(rt, &id, &EncodeRequest { source, target: &reserved.path, codec: &codec, encoder: &selected, bitrate, quality: quality.as_deref(), duration_us, hold_frames, drop_frames: &drop_frames, smallest, keep_order, decode: used_tier.as_ref().map(|t| t.1.as_slice()), lane_id: lane.map(|l| l.id.as_str()), ticket: ticket.as_ref() });
+            let running_at_end = ticket.as_ref().map_or(0, |t| t.running_now());
+            drop(ticket);
             drop(fallback);
             timing.mark("encode");
             if let Err(code) = encoded {
@@ -1350,6 +1363,17 @@ impl Service {
                 // taken back from a node's queue: queued here again (see failItem)
                 if code == "withdrawn" {
                     return Err(service_error("NODE_WITHDRAWN"));
+                }
+                // killed for lack of memory (or by another SIGKILL): not this encoder's fault, so
+                // the same encoder and decode run it again once there is memory for it
+                if code == "out-of-memory" || code == "encoder-killed" {
+                    let oom = code == "out-of-memory";
+                    if oom {
+                        self.0.cpu_gate.note_oom(cpu_class, running_at_end);
+                    }
+                    self.after_kill(rt, item, oom, &mut killed_retries, cpu_class)?;
+                    tier_retry = true;
+                    continue;
                 }
                 // the same GPU encoder with a slower decode before giving up on it
                 if let Some(t) = used_tier {
@@ -1446,6 +1470,7 @@ impl Service {
             let verify_accel = if verify_mode == "full" { self.verify_decode_accel(&selected) } else { None };
             let verified_key = Self::decode_key(&selected);
             let me = self.clone();
+            let oom_before_verify = (self.0.o.oom_kills)();
             let verdict = self.0.o.tools.verify(&tools::VerifyRequest {
                 source,
                 candidate: &adopted.path,
@@ -1481,12 +1506,21 @@ impl Service {
                 eprintln!("[CONVERTER] Kept off its size target (option on): {} {}% smaller, target {}%", item.s("relativePath"), details["offTargetSavedPercent"], details["offTargetTargetPercent"]);
             }
             if !verdict.ok {
+                // a check's ffmpeg or ffprobe ended by a signal (no exit status) while the
+                // OOM-kill counters rose: killed for lack of memory, not a bad encode
+                let verify_oom = details.to_string().contains("invalid-runner-result") && matches!((oom_before_verify, (self.0.o.oom_kills)()), (Some(b), Some(a)) if a > b);
                 let retry = planner::decide_size_retry(size_retry, verdict.reason, &codec, &selected.codec, bitrate.unwrap_or(0.0), verdict.output_bytes.unwrap_or(0) as f64, target_bytes.unwrap_or(0.0)).unwrap_or((false, None));
                 let cleanup = self.cleanup_ownership(rt, &id, Some(&adopted_own), None, false);
                 if !cleanup.cleaned {
                     Self::compose_into(rt, &id, &adopted_own);
                     let detail = (verdict.reason == Some(super::super::verifier::reasons::SOURCE_CHANGED)).then(|| verify_source_detail(&details));
                     return Err(Fail { code: Some(verdict.reason.unwrap_or("VERIFICATION_FAILED").into()), retryable: verdict.retryable, detail, ..Default::default() });
+                }
+                if verify_oom && !rt.aborted() && !rt.lock().stopped() {
+                    self.0.cpu_gate.note_oom(None, 0);
+                    self.after_kill(rt, item, true, &mut killed_retries, None)?;
+                    tier_retry = true;
+                    continue;
                 }
                 if retry.0 {
                     size_retry += 1;
@@ -2022,6 +2056,11 @@ impl Drop for FallbackSlot {
     }
 }
 
+/// the memory a GPU encode (or a check) killed for lack of memory waits for before it runs again
+const MEMORY_FOR_ANOTHER_ENCODE: u64 = 1 << 30;
+/// at most this long, then it runs again anyway (OOM_RETRIES bounds the tries)
+const MEMORY_WAIT: Duration = Duration::from_secs(10 * 60);
+
 /// NODE_FALLBACK_AT_ONCE: clips a node gave back, encoded here at once
 pub const NODE_FALLBACK_AT_ONCE: usize = 2;
 /// NODE_CHECK_EXTRA: a node's clips checked here beyond its own number at once
@@ -2056,6 +2095,77 @@ impl Service {
         *n += 1;
         drop(n);
         Ok(FallbackSlot(slots.clone()))
+    }
+
+    /// A place at the CPU gate (cpu_gate.rs) for a CPU encode of `class`: waits while as many
+    /// run as fit the memory and CPUs, or there is no room for one more yet. A Cancel or
+    /// Stop ends the wait.
+    fn take_cpu_slot(&self, rt: &Arc<Runtime>, class: cpu_gate::CpuClass, front: bool) -> SResult<cpu_gate::Ticket> {
+        let gate = self.0.cpu_gate.clone();
+        let mut waiting = false;
+        let result = loop {
+            if rt.aborted() || rt.lock().stopped() {
+                break Err(service_error("CANCELLED"));
+            }
+            let host = (self.0.o.read_host)();
+            match gate.try_take(class, front, &host) {
+                Ok(t) => break Ok(t),
+                Err(why) => {
+                    let memory = why == cpu_gate::Wait::Memory;
+                    if memory != waiting {
+                        waiting = memory;
+                        self.note_memory_wait(rt, memory);
+                    }
+                    gate.wait(Duration::from_millis(250));
+                }
+            }
+        };
+        if waiting {
+            self.note_memory_wait(rt, false);
+        }
+        result
+    }
+
+    /// waitingForMemory in the job's live progress: one more clip waits (or one fewer)
+    fn note_memory_wait(&self, rt: &Arc<Runtime>, on: bool) {
+        {
+            let mut s = rt.lock();
+            s.memory_waits = if on { s.memory_waits + 1 } else { s.memory_waits.saturating_sub(1) };
+        }
+        self.note_waiting(rt);
+    }
+
+    /// After an encode (or a check) was killed for lack of memory or by another SIGKILL: up to
+    /// OOM_RETRIES more times, after a pause that doubles each time and, for an encode outside
+    /// the CPU gate, until the memory it needs is free (at most MEMORY_WAIT); then the clip fails
+    /// with out-of-memory (or encoder-killed), which Retry failed runs again.
+    fn after_kill(&self, rt: &Arc<Runtime>, item: &Item_, oom: bool, retries: &mut u32, class: Option<cpu_gate::CpuClass>) -> SResult<()> {
+        let code = if oom { "OUT_OF_MEMORY" } else { "ENCODER_KILLED" };
+        *retries += 1;
+        if *retries > cpu_gate::OOM_RETRIES {
+            eprintln!("[CONVERTER] Not converted: {} was {} {} times; Retry failed runs it again", item.s("relativePath"), if oom { "stopped for lack of memory" } else { "killed" }, *retries);
+            return Err(Fail { code: Some(code.into()), retryable: true, ..Default::default() });
+        }
+        eprintln!("[CONVERTER] Encoding {} again once there is memory for it (retry {} of {})", item.s("relativePath"), *retries, cpu_gate::OOM_RETRIES);
+        let pause = Duration::from_millis(self.0.o.backoff_initial_ms.saturating_mul(1 << (*retries - 1)).min(self.0.o.backoff_max_ms.max(self.0.o.backoff_initial_ms)));
+        self.note_memory_wait(rt, true);
+        let started = std::time::Instant::now();
+        let result = loop {
+            if rt.aborted() || rt.lock().stopped() {
+                break Err(service_error("CANCELLED"));
+            }
+            if started.elapsed() >= pause {
+                // (a CPU encode's room is checked at the gate itself)
+                let host = (self.0.o.read_host)();
+                let need = if class.is_some() { 0 } else { MEMORY_FOR_ANOTHER_ENCODE };
+                if host.available == 0 || host.available >= need || started.elapsed() >= pause + MEMORY_WAIT {
+                    break Ok(());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        self.note_memory_wait(rt, false);
+        result
     }
 
     /// takeCheckSlot(runtime, lane, signal): per node, its own number plus NODE_CHECK_EXTRA

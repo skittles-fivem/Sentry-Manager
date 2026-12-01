@@ -451,7 +451,13 @@ impl Converter {
 
     /// devices(): the `converter:devices` answer
     pub fn devices_answer(&self) -> Result<Value, String> {
-        self.devices.devices()
+        let mut v = self.devices.devices()?;
+        // how many CPU encodes run at once here, and why no more (service/cpu_gate.rs): the
+        // pages say so under "Clips at once" when it is below the setting
+        if let Value::Object(m) = &mut v {
+            m.insert("cpuLimits".into(), self.service.cpu_limits());
+        }
+        Ok(v)
     }
 
     pub fn jobs_root(&self) -> &Path {

@@ -291,6 +291,8 @@ impl Harness {
             }));
             so.default_device = Some(Arc::new(move |_c: &str| default.clone()));
             so.encode_stall_ms = 60_000;
+            // (the lanes run as many CPU encodes at once as set, on any machine)
+            so.read_host = Arc::new(super::cpu_gate::roomy_host);
         }));
         let conv = Converter::open(ro).unwrap();
         let _ = tools2.registry.set(conv.registry.clone());

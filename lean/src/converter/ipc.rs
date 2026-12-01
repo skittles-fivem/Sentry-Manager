@@ -407,7 +407,7 @@ pub fn sanitize_live_progress(p: &Value) -> R<Value> {
             _ => return fail("INVALID_PROGRESS"),
         }
     }
-    for k in ["waitingOnNode", "encodingNow"] {
+    for k in ["waitingOnNode", "encodingNow", "waitingForMemory"] {
         if let Some(v) = m.get(k) {
             match super::jobstore::normalize::safe_int_of(v) {
                 Some(n) if (0..=10_000).contains(&n) => {
