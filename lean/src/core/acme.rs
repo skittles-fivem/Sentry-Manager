@@ -905,7 +905,7 @@ impl AcmeManager {
             }
             None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::core::tls::crypto_provider();
         let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build().map_err(|e| aerr(e.to_string()))?;
         let verifier = Arc::new(Pinned { pinned, inner });
         let cfg = rustls::ClientConfig::builder_with_provider(provider)

@@ -638,7 +638,7 @@ pub fn server_config(m: &Material, alpn_h2: bool) -> Result<Arc<rustls::ServerCo
         return Err("no certificate in the PEM".into());
     }
     let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(&m.key[..])).map_err(|e| e.to_string())?.ok_or("no key in the PEM")?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::core::tls::crypto_provider();
     let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| e.to_string())?
@@ -686,4 +686,20 @@ mod tests {
         assert!(!dns_permitted("example.com", &[]));
         assert!(dns_permitted("a.example.com", &["example.com".into()]));
     }
+}
+
+/// The crypto every TLS connection here uses (the HTTPS server, the node
+/// links, Let's Encrypt and outgoing requests): aws-lc-rs with the
+/// post-quantum hybrids preferred, X25519MLKEM768 (what current browsers
+/// offer) then SECP256R1MLKEM768, so traffic recorded today stays private
+/// once quantum computers can break X25519 and P-256. A client that offers
+/// neither gets X25519, P-256 or P-384 as before. (Hybrids exist only in
+/// TLS 1.3; the certificates stay ECDSA P-256 until browsers accept
+/// post-quantum ones.)
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![kx_group::X25519MLKEM768, kx_group::SECP256R1MLKEM768, kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+        ..default_provider()
+    })
 }
