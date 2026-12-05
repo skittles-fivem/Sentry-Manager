@@ -988,7 +988,7 @@ fn rogue_server(m: &Material) -> u16 {
     use rustls::pki_types::pem::PemObject;
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> = rustls::pki_types::CertificateDer::pem_slice_iter(&m.cert).collect::<Result<_, _>>().unwrap();
     let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(&m.key).unwrap();
-    let cfg = Arc::new(rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(certs, key).unwrap());
+    let cfg = Arc::new(rustls::ServerConfig::builder_with_provider(crate::core::tls::crypto_provider()).with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(certs, key).unwrap());
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -1374,7 +1374,7 @@ fn call(port: u16, ca: &str, method: &str, path: &str, token: Option<&str>, head
     for c in rustls::pki_types::CertificateDer::pem_slice_iter(ca.as_bytes()) {
         roots.add(c.unwrap()).unwrap();
     }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(crate::core::tls::crypto_provider()).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
     let name = rustls::pki_types::ServerName::IpAddress(std::net::IpAddr::from([127, 0, 0, 1]).into());
     let conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
     let Ok(tcp) = std::net::TcpStream::connect(("127.0.0.1", port)) else { return json!({ "status": 0, "error": "ECONNREFUSED" }) };
