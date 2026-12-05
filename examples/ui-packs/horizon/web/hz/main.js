@@ -180,7 +180,7 @@ async function render() {
   qs('#radio-ch').textContent = `CH ${String(p.n).padStart(2, '0')}`;
   qs('#radio-name').textContent = p.label;
   radioSub();
-  document.title = `${p.label} · Horizon · Sentry Six Manager`;
+  document.title = `${p.label} · Horizon · Sentry Manager`;
   document.body.dataset.route = route;
   view.className = `view v-${route}`;
   // each visit gets its own box, so a late reply of the page just left only ever

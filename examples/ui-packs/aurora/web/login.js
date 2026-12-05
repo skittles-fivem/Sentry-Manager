@@ -21,7 +21,7 @@
   try {
     me = await fetch('/api/auth/me', { credentials: 'same-origin' }).then((r) => r.json());
   } catch {
-    err.textContent = 'Could not reach Sentry Six Manager. Check the address and reload.';
+    err.textContent = 'Could not reach Sentry Manager. Check the address and reload.';
   }
   if (me.user) {
     location.replace(next);
@@ -110,7 +110,7 @@
       countDown(data.error || 'Too many attempts. Try again later.');
       return;
     }
-    err.textContent = data.error || 'Could not reach Sentry Six Manager.';
+    err.textContent = data.error || 'Could not reach Sentry Manager.';
     form.password.select();
   });
 })();

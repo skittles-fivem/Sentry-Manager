@@ -95,7 +95,7 @@ export default {
   async mount(ctx) {
     const tab = pickSubTab('sentry-policies-tab', POLICY_TABS.map(([k]) => k), ctx.params[0]);
     const [, , mod] = POLICY_TABS.find(([k]) => k === tab);
-    if (tab !== 'retention') { document.title = 'Per car · Policies · Sentry Six Manager'; ctx.sub(''); }
+    if (tab !== 'retention') { document.title = 'Per car · Policies · Sentry Manager'; ctx.sub(''); }
     ctx.body.innerHTML = `${subTabsHtml(POLICY_TABS, tab, { href: (k) => `#/policies/${k}`, label: 'Policies sections', cls: 'seg' })}<div data-subbody></div>`;
     const ctl = await mod.mount({ ...ctx, body: ctx.body.querySelector('[data-subbody]'), params: ctx.params.slice(1) });
     return { destroy() { ctl?.destroy?.(); }, refresh: ctl?.refresh ? (t) => ctl.refresh(t) : undefined };

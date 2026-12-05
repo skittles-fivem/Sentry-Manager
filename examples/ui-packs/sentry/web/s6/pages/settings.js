@@ -4,7 +4,7 @@ import { icon } from '../icons.js';
 import { size, ago, plural } from '../format.js';
 import { forms } from './settings/forms.js';
 // the built-in interfaces with a picture in web/s6/previews (an uploaded pack gets the drawn one)
-const PREVIEWS = ['sentry-six', 'aurora', 'daylight', 'flux', 'horizon'];
+const PREVIEWS = ['sentry', 'aurora', 'daylight', 'flux', 'horizon'];
 const groups = [
   [
     'Your car',
@@ -77,7 +77,7 @@ async function renderPage(el, ctx) {
   if (settings.power) state.power = settings.power;
   const values = {
     vehicles: state.vehicles.map((v) => v.name).join(', ') || 'Add a vehicle',
-    look: 'Sentry Six',
+    look: 'Sentry',
   };
   el.innerHTML = `<div class="settings-layout ${sub ? 'detail-open' : ''}"><nav class="settings-nav" aria-label="Settings"><a class="account-card" href="#/settings/account"><span class="avatar">${esc((me.user || '?')[0].toUpperCase())}</span><span><b>${esc(me.user || 'Account')}</b><small>${esc(me.role || '')}</small></span><span>›</span></a>${(admin ? groups : []).map(([g, rows]) => `<h3>${g}</h3><div class="settings-group">${rows.map(([k, label, glyph]) => `<a href="#/settings/${k}" class="${key === k ? 'active' : ''}">${icon(glyph)}<span>${label}</span><small data-summary="${k}">${esc(k === 'vehicles' || k === 'look' ? values[k] || '' : '')}</small><span>›</span></a>`).join('')}</div>`).join('')}</nav><section class="settings-detail"><a class="settings-back" href="#/settings">‹ Settings</a><div data-detail></div></section></div>`;
   // Summary failures and slow endpoints never hold up the list or Account.
@@ -300,7 +300,7 @@ async function renderPage(el, ctx) {
         if (!ctx.alive()) return;
         box.querySelector('[data-metrics]').innerHTML = `<div class="card"><h2>Advanced</h2><h3>Metrics for your own monitoring</h3><p>Read-only numbers for Prometheus, Grafana or Home Assistant. Off until enabled; the token is required. Uses this server's existing port.</p><p>${m.enabled ? 'On' : 'Off'}</p>${
           token
-            ? `<p>Token shown once. Keep it like a password.</p><code class="secret">${esc(token)}</code><pre>- job_name: sentry-six-manager
+            ? `<p>Token shown once. Keep it like a password.</p><code class="secret">${esc(token)}</code><pre>- job_name: sentry-manager
 scheme: ${location.protocol.slice(0, -1)}
 static_configs: [{ targets: ['${esc(location.host)}'] }]
 authorization: { credentials: '${esc(token)}' }</pre><p>For HTTPS, install the <a href="#/settings/security">local certificate authority</a> in your monitoring client.</p>`
@@ -381,7 +381,7 @@ authorization: { credentials: '${esc(token)}' }</pre><p>For HTTPS, install the <
           del &&
           (await confirmDialog({
             title: 'Delete this interface?',
-            body: '<p>This uploaded pack is deleted from the server. If it is active, everyone gets Sentry Six.</p>',
+            body: '<p>This uploaded pack is deleted from the server. If it is active, everyone gets Sentry.</p>',
             ok: 'Delete',
             danger: true,
           }))

@@ -126,7 +126,7 @@ impl Accounts {
     }
 
     pub fn with_clock(db: Arc<Db>, now: Box<dyn Fn() -> i64 + Send + Sync>) -> Accounts {
-        Accounts { db, issuer: "Sentry Six Manager".into(), pending: Mutex::new(HashMap::new()), records: Mutex::new(()), now }
+        Accounts { db, issuer: "Sentry Manager".into(), pending: Mutex::new(HashMap::new()), records: Mutex::new(()), now }
     }
 
     /// `{ role: 'admin', ...stored }`; an error when the account's record cannot be read
@@ -508,7 +508,7 @@ mod tests {
         db.put_user("u", "s", "h").unwrap();
         let s = a.start_totp("u").unwrap();
         let secret = s["secret"].as_str().unwrap().to_string();
-        assert!(s["uri"].as_str().unwrap().starts_with("otpauth://totp/Sentry%20Six%20Manager%3Au?secret="));
+        assert!(s["uri"].as_str().unwrap().starts_with("otpauth://totp/Sentry%20Manager%3Au?secret="));
         let now = clock.load(Ordering::SeqCst);
         let code = totp(&secret, now / 1000 / 30);
         let recovery = a.enable_totp("u", &code).unwrap();

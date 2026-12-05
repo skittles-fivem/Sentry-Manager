@@ -107,7 +107,7 @@ export function createAccountPage(el, { scope } = {}) {
     if (recovery) {
       box.innerHTML = `<p><span class="sa-on">On.</span> Keep these recovery codes somewhere safe: each signs in once without the phone. They are not shown again.</p>
         <div class="sa-codes">${recovery.map((c) => `<code>${esc(c)}</code>`).join('')}</div>
-        <div class="sa-row"><a class="sa-btn" download="sentry-six-manager-recovery-codes.txt" href="data:text/plain;charset=utf-8,${encodeURIComponent(`Sentry Six Manager recovery codes for ${me?.user}\n\n${recovery.join('\n')}\n`)}">Download them</a><button type="button" class="sa-btn" data-done>Done</button></div>`;
+        <div class="sa-row"><a class="sa-btn" download="sentry-manager-recovery-codes.txt" href="data:text/plain;charset=utf-8,${encodeURIComponent(`Sentry Manager recovery codes for ${me?.user}\n\n${recovery.join('\n')}\n`)}">Download them</a><button type="button" class="sa-btn" data-done>Done</button></div>`;
       return;
     }
     if (setup) {

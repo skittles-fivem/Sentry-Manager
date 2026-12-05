@@ -46,7 +46,7 @@ async function open(builds, all) {
       dlg.addEventListener('keydown', trap);
       dlg.addEventListener('close', () => { dlg.classList.remove('dlg-news'); dlg.removeEventListener('keydown', trap); }, { once: true });
       const body = dlg.querySelector('.dlg-body');
-      if (!all) body.insertAdjacentHTML('afterbegin', '<p class="muted">Sentry Six Manager was updated. Here is what changed.</p>');
+      if (!all) body.insertAdjacentHTML('afterbegin', '<p class="muted">Sentry Manager was updated. Here is what changed.</p>');
       if (builds) return;
       const load = async () => {
         body.innerHTML = '<div class="loading"><span class="spin"></span><span>Reading the changelog…</span></div>';

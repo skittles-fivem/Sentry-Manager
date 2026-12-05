@@ -2,7 +2,7 @@
 
 <!-- Made from changelog.json by `node tools/changelog/changelog.js write`; edit changelog.json, not this file. -->
 
-What changed in each published build of Sentry Six Manager, newest first. The app shows the same list under
+What changed in each published build of Sentry Manager, newest first. The app shows the same list under
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
@@ -16,6 +16,7 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 
 ### Improved
 
+- The app is now called Sentry Manager everywhere, and its main interface is called Sentry. A server that uses the old Sentry Six interface moves to Sentry by itself, with the same look and settings. The example Docker Compose and TrueNAS files now name the container sentry-manager; an existing install keeps its own name and data.
 - A big conversion job keeps its clip list on disk instead of in memory: a 40,000-clip job peaks at about 108 MB instead of about 300 MB, and the Encoder page refreshes faster.
 - Update notices and the red critical-update bar no longer show an install command: they say which build is out and link to Settings → Updates, where the instructions are.
 - Converting on the CPU uses about 50 MB less per front camera and 15 MB less per side camera (a 12-clip test job peaked at 963 MB instead of 1,013 MB), with the same output and speed.
@@ -32,6 +33,11 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 - AV1 on the CPU no longer runs more clips at once than the server's memory holds: each front-camera clip uses about 4.5 GB on a 32-thread CPU, so a server with 15 GB runs 2 of them at once even when set to 5; side-camera clips use less, so more of those run. The Encoder says when fewer run than set, and why. GPU encodes are unchanged.
 - A clip whose encode Linux stopped for lack of memory no longer shows as cancelled: it is encoded again (up to 3 times) once there is memory for it, and if it still fails it shows "out of memory" and Retry failed runs it again. A Cancel still shows as cancelled.
 - Retry failed pressed just as a job finished could run the job where Pause and Cancel did not reach it; it now always runs where they do.
+
+### Security
+
+- HTTPS uses post-quantum key exchange (X25519MLKEM768) with browsers and devices that support it, for the page, nodes, Let's Encrypt and the app's own requests; older devices connect as before.
+- A post-quantum (ML-DSA-65) certificate can be turned on in Settings → Security, beside the usual one: browsers that can check it (Chrome 150 and newer) get it, every other device keeps the usual certificate. It is off until you install its certificate authority on your devices.
 
 ## Build 173: Faster and lighter, part two
 

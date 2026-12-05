@@ -1,4 +1,4 @@
-// Nodes: other Sentry Six servers that encode clips for this one (pair,
+// Nodes: other Sentry Manager servers that encode clips for this one (pair,
 // rename, trust, vehicles first, benchmark, remove), and this server as a node
 // for another ("let another server use this one").
 
@@ -84,7 +84,7 @@ export default {
       const keepCode = $('#n-code', body)?.value || '';
       body.innerHTML = `<div class="grid2" style="align-items:start">
         <section class="panel"><div class="panel-head"><h2>Nodes this server uses</h2><span class="chip">${plural(d.nodes.length, 'node')}</span></div>
-          <p class="lead">Other servers running Sentry Six Manager can encode clips for this one. Each clip goes to the node over HTTPS and is checked here before anything is saved. Nodes never get share passwords and never touch the footage.</p>
+          <p class="lead">Other servers running Sentry Manager can encode clips for this one. Each clip goes to the node over HTTPS and is checked here before anything is saved. Nodes never get share passwords and never touch the footage.</p>
           <div style="margin-top:16px">${d.nodes.length ? d.nodes.map((n) => nodeHtml(n, d, running)).join('') : empty('No nodes yet', 'Pair one below.')}</div>
           ${d.nodes.length ? `<p class="muted small" style="margin-top:12px">Each node is a constellation in the Encoder: open it to pick which of its GPUs (and its CPU) convert, and how many clips each takes at once.</p><div class="actions start"><a class="btn sm" href="#/encoder">${icon('orbit')} Encoder</a></div>` : ''}
           <form id="pair-form" class="form" style="margin-top:18px" novalidate>

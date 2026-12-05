@@ -149,7 +149,7 @@ export function forms(page, ctx) {
     const changelogButton = '<button class="btn" id="upd-changelog" type="button">Changelog</button>';
     if (!u.enabled) {
       return `<div class="card" data-section="updates"><h2>Updates</h2>
-        <p>${u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how} where you set up Sentry Six Manager.` : 'This copy was built from source. To update it, build the image again from the new code.'}</p>
+        <p>${u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how} where you set up Sentry Manager.` : 'This copy was built from source. To update it, build the image again from the new code.'}</p>
         <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd></dl>
         <div class="form-actions">${changelogButton}</div></div>`;
     }
@@ -161,7 +161,7 @@ export function forms(page, ctx) {
         : 'not checked yet';
     const behind = u.updateAvailable && bl.behindText(u);
     return `<div class="card" data-section="updates"><h2>Updates</h2>
-      <p>Updates come as a new image. To install one, run ${how} where you set up Sentry Six Manager. Settings, footage and the Recycle Bin stay as they are.</p>
+      <p>Updates come as a new image. To install one, run ${how} where you set up Sentry Manager. Settings, footage and the Recycle Bin stay as they are.</p>
       <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd>
         <dt>Newest</dt><dd${l ? ' class="mono"' : ''}>${latest}${u.checkedAt ? ` <span class="muted">(checked ${when(u.checkedAt)})</span>` : ''}</dd></dl>
       ${u.updateAvailable ? `<div class="note green">${behind ? `${esc(behind)}.` : 'An update is available.'}</div>` : ''}
@@ -189,10 +189,10 @@ export function forms(page, ctx) {
       body += `<dt>Certificate</dt><dd>${esc(tls.error)}</dd></dl>`;
     } else {
       body += `<dt>Certificate fingerprint (SHA-256)</dt><dd class="mono small">${esc(tls.certificate?.fingerprint || '?').replace(/:/g, ':<wbr>')}</dd>
-        <dt>Certificate</dt><dd>Sentry Six Manager's own · stays the same until ${esc(tls.certificate?.validTo || '?')}, then renews by itself</dd>
+        <dt>Certificate</dt><dd>Sentry Manager's own · stays the same until ${esc(tls.certificate?.validTo || '?')}, then renews by itself</dd>
         <dt>Certificate covers</dt><dd>${esc((tls.hostnames || []).join(', '))}</dd>
         <dt>Certificate authority</dt><dd>valid until ${esc(ca?.validTo || '?')} · fingerprint <span class="mono small">${esc(ca?.fingerprint || '?').replace(/:/g, ':<wbr>')}</span></dd></dl>
-        <p style="margin-top:14px">Every phone, tablet and computer shows the browser's certificate warning once; continue past it (Advanced, then Proceed / visit this website / Accept the Risk) and the device remembers. To be sure it is this server, compare the certificate fingerprint above with the one in the browser's certificate details or the container log (<code>docker logs sentry-six-manager</code>). If a device that continued before warns again and you changed nothing here, don't continue.</p>
+        <p style="margin-top:14px">Every phone, tablet and computer shows the browser's certificate warning once; continue past it (Advanced, then Proceed / visit this website / Accept the Risk) and the device remembers. To be sure it is this server, compare the certificate fingerprint above with the one in the browser's certificate details or the container log (<code>docker logs sentry-manager</code>). If a device that continued before warns again and you changed nothing here, don't continue.</p>
         <p style="margin-top:10px">No warning at all: install the certificate authority on a device instead (download it below and compare its fingerprint before trusting it). It can only vouch for local names and private IP addresses.</p>
         ${covered ? '' : `<div class="note amber">You opened this page as <b>${esc(host)}</b>, which the certificate does not cover, so it warns even on devices with the certificate authority installed. <button class="btn sm" type="button" id="sec-add-host" data-host="${esc(host)}">Add ${esc(host)}</button></div>`}
         <details class="more" style="margin-top:10px"><summary>How to install the certificate authority</summary>
@@ -462,7 +462,7 @@ export function forms(page, ctx) {
           if (
             !(await confirmDialog({
               title: 'Remove this vehicle?',
-              body: '<p>Sentry Six Manager forgets the vehicle and unmounts its share. No footage is deleted.</p>',
+              body: '<p>Sentry Manager forgets the vehicle and unmounts its share. No footage is deleted.</p>',
               ok: 'Remove',
               danger: true,
             }))

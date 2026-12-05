@@ -533,8 +533,8 @@ impl TlsManager {
         openssl(&gen)?;
         std::fs::set_permissions(&tmp_key, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
         let subj = match kind {
-            Kind::Classic => format!("/O=Sentry Six Manager/CN=Sentry Six Manager local CA {id}"),
-            Kind::PostQuantum => format!("/O=Sentry Six Manager/CN=Sentry Six Manager post-quantum CA {id}"),
+            Kind::Classic => format!("/O=Sentry Manager/CN=Sentry Manager local CA {id}"),
+            Kind::PostQuantum => format!("/O=Sentry Manager/CN=Sentry Manager post-quantum CA {id}"),
         };
         let nc = format!("nameConstraints=critical,{constraints}");
         let mut req = vec!["req", "-x509", "-new", "-key", tmp_key.as_str()];
@@ -573,7 +573,7 @@ impl TlsManager {
         openssl(&gen)?;
         std::fs::set_permissions(&tmp_key, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
         let cn = names.iter().find(|n| !is_ip(n)).cloned().unwrap_or_else(|| "localhost".into());
-        let subj = format!("/O=Sentry Six Manager/CN={cn}");
+        let subj = format!("/O=Sentry Manager/CN={cn}");
         openssl(&["req", "-new", "-key", &tmp_key, "-subj", &subj, "-out", &csr_s])?;
         let serial = format!("0x{}", super::auth::hex(&super::auth::random_bytes(16)));
         let days = LEAF_DAYS.to_string();

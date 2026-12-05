@@ -1,6 +1,6 @@
 // window.electronAPI for the Sentry Studio renderer running as a web page
-// inside Sentry Six Manager. Same method names and return shapes as
-// src/preload.js; calls go to the Sentry Six Manager server over HTTP, and
+// inside Sentry Manager. Same method names and return shapes as
+// src/preload.js; calls go to the Sentry Manager server over HTTP, and
 // converter progress arrives over Server-Sent Events.
 //
 // Two pages load it: Studio's index.html (the Viewer tab) and encoder.html
@@ -433,7 +433,7 @@
     removeAllListeners: (channel) => listeners.delete(channel)
   };
 
-  // Telemetry checks can never be Off in Sentry Six Manager (insurance requirement;
+  // Telemetry checks can never be Off in Sentry Manager (insurance requirement;
   // the server upgrades Off to Quick as well), so the choice is removed.
   window.addEventListener('DOMContentLoaded', () => {
     const select = document.getElementById('converterVerifyMode');

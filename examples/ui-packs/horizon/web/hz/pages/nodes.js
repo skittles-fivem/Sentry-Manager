@@ -50,7 +50,7 @@ export default {
       const pairing = worker.pairing;
       const mins = pairing ? Math.max(1, Math.round((pairing.expiresAt - Date.now()) / 60000)) : 0;
       el.innerHTML = `
-        <section class="ptitle hud"><div><h1 class="chrome">Nodes</h1><p>Other servers running Sentry Six Manager can convert clips for this one over pinned HTTPS. Nodes never get share passwords and never touch your footage.</p></div></section>
+        <section class="ptitle hud"><div><h1 class="chrome">Nodes</h1><p>Other servers running Sentry Manager can convert clips for this one over pinned HTTPS. Nodes never get share passwords and never touch your footage.</p></div></section>
         <div class="cols">
           <div class="stack">
             <div class="ph strip"><h2>${ico('nodes')}Nodes this server uses</h2><span class="small dim">${count(nodes.length, 'node')}</span></div>

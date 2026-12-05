@@ -1,4 +1,4 @@
-/* Sentry Studio running inside Sentry Six Manager: the Viewer tab (Studio's
+/* Sentry Studio running inside Sentry Manager: the Viewer tab (Studio's
    index.html) and the Encoder tab (encoder.html, the converter on its own;
    its look is in src/renderer/styles/encoderPage.css). */
 
@@ -43,7 +43,7 @@ html[data-embed="encoder"] #converterChooseSource {
 }
 .converter-path-control .sm-vehicle-select { flex: none; margin-left: 8px; }
 
-/* Verification can never be Off in Sentry Six Manager (insurance); the shim
+/* Verification can never be Off in Sentry Manager (insurance); the shim
    removes the option and the server upgrades Off to Quick. */
 #converterVerifyMode option[value="off"] {
   display: none !important;
@@ -105,7 +105,7 @@ html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
 /* above the playback bar, so its buttons (Export included) stay reachable */
 @media (min-width: 601px) { .xp { inset: auto 16px 84px auto; } }
 
-/* Sentry Six family colours; keep Original above unchanged. */
+/* Sentry family colours; keep Original above unchanged. */
 html:root {
 
     --bg-color: #07090c;

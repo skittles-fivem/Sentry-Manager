@@ -1,4 +1,4 @@
-# Sentry Six Manager: the Sentry Studio viewer and converter as a web app, plus
+# Sentry Manager: the Sentry Studio viewer and converter as a web app, plus
 # footage management, on port 9000. The server is the Rust port (lean/): two
 # binaries, the root supervisor and the app it runs unprivileged. The pages
 # (web/, the Studio pages, the interface packs) are the same files as before.

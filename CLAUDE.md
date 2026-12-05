@@ -1,4 +1,4 @@
-# Working on Sentry Six Manager
+# Working on Sentry Manager
 
 ## Pushing to main (owner's rule)
 

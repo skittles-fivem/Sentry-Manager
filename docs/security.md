@@ -11,7 +11,7 @@ HTTPS address. Manager sends no HSTS header: with its own certificate it
 would remove the browser's "continue" button on some devices, and force
 HTTPS on every other port of the NAS's address.
 
-Sentry Six Manager makes its own certificate, so browsers don't know it:
+Sentry Manager makes its own certificate, so browsers don't know it:
 
 - **Continue once per device.** The first time, each phone, tablet and
   computer shows a warning; continue past it (Chrome, Edge, Samsung
@@ -20,11 +20,11 @@ Sentry Six Manager makes its own certificate, so browsers don't know it:
   again after a while). The certificate stays the same for over two years,
   so devices are not asked again on every update.
 - **Check it is your server.** The certificate's SHA-256 fingerprint is in
-  `docker logs sentry-six-manager`, on the sign-in page and in
+  `docker logs sentry-manager`, on the sign-in page and in
   **Settings → Security**; compare it with the browser's certificate
   details. If a device that continued before warns again and you changed
   nothing, don't continue.
-- **No warning at all (optional):** install Sentry Six Manager's
+- **No warning at all (optional):** install Sentry Manager's
   certificate authority on a device. Download it in **Settings → Security**
   (or copy `data/tls/ca.crt`), compare its fingerprint with the log, and
   install it (the steps for iPhone, Android, Windows, macOS and Firefox are
@@ -82,7 +82,7 @@ authority's key.
 certificate names, permanent deletions, Clear jobs and clearing the logs
 are logged with who did them and from which address, never with a password.
 Look for `[audit]` in
-`docker logs sentry-six-manager` or in the Overview's Logs (tick
+`docker logs sentry-manager` or in the Overview's Logs (tick
 *Everything*).
 
 **Logs in the app.** The Overview's **Logs**, the last part of its Server
@@ -100,7 +100,7 @@ masked. No shell on the server is needed. (Old links to Settings > Logs,
 lines move to `logs/archive/` in the data folder, and *Cleared logs* under
 the list downloads them again.
 
-## Opening Sentry Six Manager to the internet
+## Opening Sentry Manager to the internet
 
 The safest way to reach it from away is not to open it at all: a VPN
 (**Tailscale** or **WireGuard**, both run on TrueNAS and on the router of
@@ -114,19 +114,19 @@ is reachable from the internet. If you do open it:
    - Get a domain name that points at your home (a domain of your own, or a
      free dynamic DNS name such as DuckDNS, kept up to date by the router or
      a DDNS client when your home address changes).
-   - **Or let Sentry Six Manager get it itself:** set `TLS_ACME_DOMAIN`
+   - **Or let Sentry Manager get it itself:** set `TLS_ACME_DOMAIN`
      and map ports 80 and 443 to 9000; see
      [Let's Encrypt certificates](#lets-encrypt-certificates-built-in).
    - **A reverse proxy in front (recommended):** Caddy or Nginx Proxy Manager
      (both are TrueNAS apps) gets and renews the certificate by itself. Point
-     it at `http://<nas>:9000` and run Sentry Six Manager with
+     it at `http://<nas>:9000` and run Sentry Manager with
      `TLS_MODE=off` and `TRUST_PROXY=true`. Then forward only port **443** on
      the router to the proxy. Port 9000 stays closed to the internet (with
      `TLS_MODE=off` it speaks plain HTTP: never forward it then).
    - **Or the certificate files themselves:** certbot (or the proxy) writes
      `fullchain.pem` and `privkey.pem`; mount them read-only and set
      `TLS_CERT_FILE` and `TLS_KEY_FILE`. Then forward port 9000 (or 443 to
-     9000) straight to Sentry Six Manager. The files are read again once a
+     9000) straight to Sentry Manager. The files are read again once a
      day, so a renewal is picked up within a day (or at once by restarting
      the container).
 2. **Turn on the rules in Settings → Security** (they are off until you do;
@@ -238,7 +238,7 @@ line with what changed.
 
 ## Let's Encrypt certificates (built in)
 
-For a server at a public domain name, Sentry Six Manager can get and renew a
+For a server at a public domain name, Sentry Manager can get and renew a
 Let's Encrypt certificate by itself, inside its one container (Let's Encrypt
 is the only outside service it talks to). One line:
 
@@ -337,7 +337,7 @@ but here.
 ## Reports to the developers (off by default)
 
 **Settings → Help & feedback** (admins only; watch-only accounts don't see it
-and the API refuses them). This is the one place where Sentry Six Manager
+and the API refuses them). This is the one place where Sentry Manager
 sends anything to anyone other than you, and only when you say so:
 
 - **Send feedback** sends one message (with diagnostics attached if you tick
@@ -375,7 +375,7 @@ triages support reports, and staff may file a public GitHub issue with the
 relevant, scrubbed evidence of a bug; Cloudflare carries the connection and
 sees only sealed data. Reports are not sold or given to anyone else. Who sees
 what, and for how long, is in [privacy.md](privacy.md). Each one is sealed to the receiver's key
-inside Sentry Six Manager before it leaves (X25519 + AES-256-GCM), so nothing
+inside Sentry Manager before it leaves (X25519 + AES-256-GCM), so nothing
 on the way can read it; it is sent over HTTPS with
 normal certificate checks, and redirects are never followed. A report that
 cannot go yet waits, still sealed, in `data/reports/outbox` (at most 20

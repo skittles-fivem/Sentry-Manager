@@ -316,7 +316,7 @@
     }
     document.body.classList.remove('igniting');
     const data = res ? await res.json().catch(() => ({})) : {};
-    const msg = data.error || (res ? `Sign-in failed (${res.status}).` : 'Sentry Six Manager cannot be reached.');
+    const msg = data.error || (res ? `Sign-in failed (${res.status}).` : 'Sentry Manager cannot be reached.');
     // (a banned address is told to try later: no countdown)
     if (res && res.status === 429 && data.code !== 'BANNED') {
       const m = /(\d+)\s*s/.exec(msg);

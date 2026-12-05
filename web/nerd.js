@@ -375,7 +375,7 @@ export function openNerdPanel() {
   // the sidecar's "format": both are read here, and both download as candump text
   const FORMAT = {
     'canbridge-candump-xz/1': ['candump', 'Candump text, xz'],
-    'canbridge-columns-xz/2': ['columns', 'The same lines as columns, xz: about 2.4 times smaller. Only Sentry Six Manager and the CAN Bridge read it; "candump .log" gives the text.']
+    'canbridge-columns-xz/2': ['columns', 'The same lines as columns, xz: about 2.4 times smaller. Only Sentry Manager and the CAN Bridge read it; "candump .log" gives the text.']
   };
   // the sidecar's "closed_because"
   const CLOSED = {
@@ -406,13 +406,13 @@ export function openNerdPanel() {
         ? `<p>On since ${esc(when(st.since))}. The app uploads finished logs to:</p>
            <div class="nd-box nd-mono">${esc(url)}</div>
            <p class="${st.port?.listening ? 'nd-muted' : 'nd-warn'}">${st.port?.listening ? `Port ${port} is open for the CAN Bridge (only its uploads; it closes when this is turned off).` : st.port?.error ? `Port ${port} could not open: ${esc(st.port.error)}` : `Port ${port} is opening…`}
-             If Sentry Six Manager runs in Docker, the port must also be published (<code>${port}:${port}</code>).</p>
+             If Sentry Manager runs in Docker, the port must also be published (<code>${port}:${port}</code>).</p>
            <div class="nd-row"><button type="button" class="nd-btn nd-danger" data-off>Turn off…</button></div>`
         : `<p>Off: port ${port} is closed, and the upload address answers "not found".</p>
            <div class="nd-row"><button type="button" class="nd-btn" data-on>Turn on…</button></div>`}
       ${carDataHtml()}
       ${deckHtml()}
-      ${https || st.port?.https ? '' : '<p class="nd-warn">This page is on plain HTTP. The app only uploads over HTTPS: open Sentry Six Manager with https:// for the address and the certificate it pins.</p>'}
+      ${https || st.port?.https ? '' : '<p class="nd-warn">This page is on plain HTTP. The app only uploads over HTTPS: open Sentry Manager with https:// for the address and the certificate it pins.</p>'}
 
       <h3>Tokens (one per car)</h3>
       <p class="nd-muted">Each token is for one car: its first upload ties it to that car's CAN Bridge key, and from then on it can only send that car's logs. A token can only upload: it cannot see footage, download logs or change anything else. Only a fingerprint of it is kept here.</p>

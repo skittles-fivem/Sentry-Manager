@@ -51,7 +51,7 @@ export default {
       const pairing = worker.pairing;
       const mins = pairing ? Math.max(1, Math.round((pairing.expiresAt - Date.now()) / 60000)) : 0;
       el.innerHTML = `
-        <div class="phead"><div><h1>Nodes</h1><p class="muted small">Other servers running Sentry Six Manager encode clips for this one over pinned HTTPS. Nodes never get share passwords and never touch footage.</p></div></div>
+        <div class="phead"><div><h1>Nodes</h1><p class="muted small">Other servers running Sentry Manager encode clips for this one over pinned HTTPS. Nodes never get share passwords and never touch footage.</p></div></div>
         <div class="node-cols">
           <section aria-label="Nodes this server uses">
             <div class="section-h"><h2>Nodes this server uses</h2><span class="faint small">${plural(nodes.length, 'node')}</span></div>

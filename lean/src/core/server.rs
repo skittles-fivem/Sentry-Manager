@@ -760,7 +760,7 @@ pub async fn serve(state: Arc<AppState>) -> std::io::Result<()> {
     let port = state.config.port;
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     if state.tls.is_none() {
-        state.log.warn(format!("Sentry Six Manager on http://{host}:{port} WITHOUT HTTPS (TLS_MODE=off): only use this behind a reverse proxy that does HTTPS."));
+        state.log.warn(format!("Sentry Manager on http://{host}:{port} WITHOUT HTTPS (TLS_MODE=off): only use this behind a reverse proxy that does HTTPS."));
         let cap = web_connections(open_files_limit());
         let slots = Arc::new(tokio::sync::Semaphore::new(cap));
         let loopback = Arc::new(tokio::sync::Semaphore::new(LOOPBACK_RESERVE));
@@ -819,7 +819,7 @@ pub async fn serve(state: Arc<AppState>) -> std::io::Result<()> {
             }
         }
     }
-    state.log.info(format!("Sentry Six Manager on https://{host}:{port} (lean)"));
+    state.log.info(format!("Sentry Manager on https://{host}:{port} (lean)"));
     let cap = web_connections(open_files_limit());
     let slots = Arc::new(tokio::sync::Semaphore::new(cap));
     let loopback = Arc::new(tokio::sync::Semaphore::new(LOOPBACK_RESERVE));

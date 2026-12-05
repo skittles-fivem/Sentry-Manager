@@ -1,6 +1,6 @@
-# Sentry Six
+# Sentry
 
-A dark Liquid Glass interface for Sentry Six Manager. Choose **Sentry Six** in
+A dark Liquid Glass interface for Sentry Manager. Choose **Sentry** in
 Original's Settings > Interface. In this pack, interface selection is under
 Settings > Look & interface. Original remains the default.
 

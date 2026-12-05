@@ -264,7 +264,7 @@ shows "2 × <CPU model>" and each socket's use, temperature and package power
 
 ## Nodes: other servers that encode
 
-Another computer running Sentry Six Manager (a gaming PC with a better GPU,
+Another computer running Sentry Manager (a gaming PC with a better GPU,
 say) can encode clips for this one. It becomes one more row under
 **Parallel conversions**, next to this server's GPUs and CPU.
 

@@ -30,7 +30,7 @@
   const setup = me.needsSetup;
   if (setup) {
     $('title').textContent = 'Create your account';
-    $('lead').textContent = 'This is the first start. Enter the setup code from the container log, then choose the user name and password that protect this Sentry Six Manager.';
+    $('lead').textContent = 'This is the first start. Enter the setup code from the container log, then choose the user name and password that protect this Sentry Manager.';
     $('confirm-row').hidden = false;
     $('code-row').hidden = false;
     $('submit').textContent = 'Create account';
@@ -65,6 +65,6 @@
     $('submit').disabled = false;
     if (res && res.ok) return location.replace(safeNext);
     const data = res ? await res.json().catch(() => ({})) : {};
-    $('err').textContent = data.error || 'Could not reach Sentry Six Manager.';
+    $('err').textContent = data.error || 'Could not reach Sentry Manager.';
   });
 })();

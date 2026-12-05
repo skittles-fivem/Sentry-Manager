@@ -522,7 +522,7 @@ impl Stats {
             .take(TOP_PROCESSES)
             .map(|x| {
                 let name = if x.pid == p.app_pid {
-                    "sentry-six-manager".to_string()
+                    "sentry-manager".to_string()
                 } else if let Some(enc) = encoders.get(&x.pid).and_then(|e| e.encoder.clone()).filter(|s| !s.is_empty()) {
                     format!("{} · {enc}", x.comm)
                 } else {

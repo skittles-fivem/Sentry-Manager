@@ -159,7 +159,7 @@ async function render() {
     if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   });
   $('#crumb-page').textContent = p.label.toLowerCase();
-  document.title = `${p.label} · Flux · Sentry Six Manager`;
+  document.title = `${p.label} · Flux · Sentry Manager`;
   document.body.dataset.route = route;
   page.className = `page page-${route}`;
   page.innerHTML = '<div class="loading"><i></i><i></i><i></i></div>';

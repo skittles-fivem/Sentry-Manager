@@ -121,7 +121,7 @@ export async function render(vehicleChanged = false, { quiet = false } = {}) {
     q = new URLSearchParams((sub || name).split('?')[1] || ''),
     key = name.split('?')[0];
   document.getElementById('title').textContent =
-    (key === 'drives' ? 'Trips & map' : nav.find((n) => n[0] === key)?.[1]) || 'Sentry Six';
+    (key === 'drives' ? 'Trips & map' : nav.find((n) => n[0] === key)?.[1]) || 'Sentry Manager';
   document.querySelectorAll('[data-route]').forEach((a) => {
     const active = a.dataset.route === key;
     a.classList.toggle('active', active);

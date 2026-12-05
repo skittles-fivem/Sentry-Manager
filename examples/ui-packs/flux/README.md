@@ -1,6 +1,6 @@
 # Flux
 
-A complete replacement interface for Sentry Six Manager: a sleek, information-dense
+A complete replacement interface for Sentry Manager: a sleek, information-dense
 control console for people who want every number. Every page is new code that calls
 the server's JSON API directly; nothing from the original `web/` or Studio pages is
 loaded, and the pack makes no request to `/studio/`.

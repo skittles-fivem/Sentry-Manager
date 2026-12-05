@@ -365,7 +365,7 @@ fn day_of<'d>(days: &'d mut BTreeMap<String, DayAcc>, d: String) -> &'d mut DayA
     days.entry(d).or_default()
 }
 
-/// analyze(): the gaps of one car, from what Sentry Six Manager holds (no I/O).
+/// analyze(): the gaps of one car, from what Sentry Manager holds (no I/O).
 pub fn analyze(files: &Files, inp: &Input) -> Analysis {
     let now_ms = inp.now_ms;
     let tz = if inp.tz.is_empty() { "UTC" } else { inp.tz };

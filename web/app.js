@@ -70,7 +70,7 @@
       clearTimeout(timer);
       if (ctrl?.signal.aborted) throw new Error('The server took too long to answer.');
       // the server is down, or its certificate changed and the browser no longer accepts it
-      throw new Error('Can\'t reach Sentry Six Manager. Reload the page; if the browser warns about the certificate, install the certificate authority (Settings → Security) so it trusts the page for good.');
+      throw new Error('Can\'t reach Sentry Manager. Reload the page; if the browser warns about the certificate, install the certificate authority (Settings → Security) so it trusts the page for good.');
     }
     if (res.status === 401 && !path.startsWith('/api/auth/')) {
       location.href = `/login?next=${encodeURIComponent(location.pathname + location.hash)}`;
@@ -91,7 +91,7 @@
   /** Ask for the password and confirm it with the server; throws if cancelled. */
   async function confirmPassword() {
     for (let attempt = 0; attempt < 3; attempt++) {
-      const password = await passwordDialog(attempt ? 'That password was not right. Try again.' : 'This change affects where footage comes from or what code runs, so Sentry Six Manager asks for your password again.');
+      const password = await passwordDialog(attempt ? 'That password was not right. Try again.' : 'This change affects where footage comes from or what code runs, so Sentry Manager asks for your password again.');
       if (password === null) throw new Error('Not changed: the password was not confirmed.');
       try {
         await api('/api/auth/confirm', { body: { password } }, true);
@@ -1791,7 +1791,7 @@
     policiesTab = pickSubTab('sentry-policies-tab', POLICY_TABS.map(([k]) => k), sub);
     const bar = subTabsHtml(POLICY_TABS, policiesTab, { href: (k) => `#/policies/${k}`, label: 'Policies sections', cls: 'pills', item: 'pill', on: 'active' });
     if (policiesTab === 'per-car') {
-      document.title = 'Per car · Policies · Sentry Six Manager';
+      document.title = 'Per car · Policies · Sentry Manager';
       return perCar(head('Your archive workspace', 'Policies') + bar);
     }
     const v = current();
@@ -1951,7 +1951,7 @@
     }
   };
 
-  // Nodes: other servers running Sentry Six Manager encode clips for this one
+  // Nodes: other servers running Sentry Manager encode clips for this one
   // (server/nodes.js), and this one can encode for another (server/nodeWorker.js).
   // Clips go over HTTPS to the paired certificate only; nodes never get share
   // passwords and never touch footage.
@@ -2014,10 +2014,10 @@
         <td class="small">Paired ${when(m.pairedAt)}${m.lastSeenAt ? `<br><span class="muted">last seen ${when(m.lastSeenAt)}</span>` : ''}</td>
         <td class="actions"><button class="btn sm" data-revoke-main="${esc(m.id)}">Revoke</button></td></tr>`).join('');
 
-    document.title = 'Nodes · Settings · Sentry Six Manager';
+    document.title = 'Nodes · Settings · Sentry Manager';
     page.innerHTML = head('Your archive workspace', 'Settings') + settingsBar('nodes') + `
       <div class="card"><h2>Nodes this server uses</h2>
-        <p class="muted" style="margin-top:6px">Other servers running Sentry Six Manager can encode clips for this one. This server reads each clip, sends it to the node over HTTPS and checks the encoded file before it saves anything, as with its own GPUs. Nodes never get your share passwords and never touch the footage.</p>
+        <p class="muted" style="margin-top:6px">Other servers running Sentry Manager can encode clips for this one. This server reads each clip, sends it to the node over HTTPS and checks the encoded file before it saves anything, as with its own GPUs. Nodes never get your share passwords and never touch the footage.</p>
         ${nodes.length ? `<table class="table" style="margin-top:14px"><thead><tr><th>Node</th><th>Status</th><th>Encoders</th><th>Clips</th><th></th></tr></thead><tbody>${nodeRows}</tbody></table>
           <p class="muted small" style="margin-top:10px">Each node is a group under <a href="#/encoder">Encoder</a> → Parallel conversions: open it to pick which of its GPUs (and its CPU) convert, and how many clips each converts at once.</p>` : '<p style="margin-top:12px">No nodes yet.</p>'}
         <form id="node-add" class="form" style="margin-top:18px">
@@ -2240,7 +2240,7 @@
     const tab = pickSubTab('sentry-drives-tab', DRIVES_TABS.map(([k]) => k), sub);
     const bar = subTabsHtml(DRIVES_TABS, tab, { href: (k) => `#/drives/${k}`, label: 'Drives sections', cls: 'pills', item: 'pill', on: 'active' });
     const label = DRIVES_TABS.find(([k]) => k === tab)[1];
-    if (tab !== 'trips') document.title = `${label} · Drives · Sentry Six Manager`;
+    if (tab !== 'trips') document.title = `${label} · Drives · Sentry Manager`;
     if (tab === 'driving') return mountShared('dr-page', 'Drives', '/web/driving.js', (m, el) => m.createDrivingPage(el, { vehicleId: v?.id, vehicleName: v?.name }), bar);
     if (tab === 'map') return mountShared('em-page', 'Drives', '/web/eventMap.js', (m, el) => m.createEventMapPage(el, { vehicleId: v?.id, vehicleName: v?.name, openEvent: (ev) => openStudio('viewer', { date: ev.day, at: `${ev.startKey}~0` }) }), bar);
     return mountShared('dv-page', 'Drives', '/web/drives.js', (m, el) => m.createDrivesPage(el, { vehicleId: v?.id, vehicleName: v?.name, h24: () => clockPref.h24, open: (at) => openStudio('viewer', { date: at.day, at: `${at.clip}~${at.second}` }) }), bar);
@@ -2460,7 +2460,7 @@
     const how = '<code>docker compose pull &amp;&amp; docker compose up -d</code>';
     if (!u.enabled) {
       return `<div class="card" data-section="updates"><h2>Updates</h2>
-        <p>${u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how} where you set up Sentry Six Manager.` : 'This copy was built from source. To update it, build the image again from the new code.'}</p>
+        <p>${u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how} where you set up Sentry Manager.` : 'This copy was built from source. To update it, build the image again from the new code.'}</p>
         <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd></dl>
         <div class="form-actions"><button class="btn" id="upd-changelog" type="button">Changelog</button></div></div>`;
     }
@@ -2468,7 +2468,7 @@
     const latest = l ? `<span${bl.latestTip(l) ? ` title="${esc(bl.latestTip(l))}"` : ''}>${esc(bl.latestText(l))}</span>` : u.error ? esc(u.error) : 'not checked yet';
     const behind = u.updateAvailable && bl.behindText(u);
     return `<div class="card" data-section="updates"><h2>Updates</h2>
-      <p>Updates come as a new image. To install one, run ${how} where you set up Sentry Six Manager. Settings, footage and the Recycle Bin stay as they are.</p>
+      <p>Updates come as a new image. To install one, run ${how} where you set up Sentry Manager. Settings, footage and the Recycle Bin stay as they are.</p>
       <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd>
         <dt>Newest</dt><dd${l ? ' class="mono"' : ''}>${latest}${u.checkedAt ? ` <span class="muted">(checked ${when(u.checkedAt)})</span>` : ''}</dd></dl>
       ${u.updateAvailable ? `<div class="note green">${behind ? `${esc(behind)}.` : 'An update is available.'}</div>` : ''}
@@ -2480,7 +2480,7 @@
   function interfaceCard(ui) {
     const day = (iso) => (iso ? new Date(iso).toLocaleDateString() : '');
     return `<div class="card" data-section="interface"><h2>Interface</h2>
-      <p class="muted small" style="margin-top:6px">How Sentry Six Manager looks and works for everyone who signs in. <b>Sentry Six</b> is the main interface; Daylight, Flux, Horizon and Aurora come with the app, and you can upload packs of your own. (This page is the classic interface, kept as the fallback at /original.)</p>
+      <p class="muted small" style="margin-top:6px">How Sentry Manager looks and works for everyone who signs in. <b>Sentry</b> is the main interface; Daylight, Flux, Horizon and Aurora come with the app, and you can upload packs of your own. (This page is the classic interface, kept as the fallback at /original.)</p>
       ${ui.original ? `<div class="ui-original-note"><p>This browser shows the <b>original</b> interface, as you opened <span class="mono">/original</span>${ui.active ? `; everyone else sees <b>${esc(ui.packs.find((x) => x.id === ui.active)?.name || '')}</b>` : ''}.</p><a class="btn sm" href="/original?off=1">Show the chosen interface</a></div>` : ''}
       <div class="form" style="margin-top:14px"><label class="field">Interface<select class="input" id="ui-pick">
         ${ui.packs.map((x) => `<option value="${esc(x.id)}"${x.id === ui.active ? ' selected' : ''}>${esc(x.name)}</option>`).join('')}
@@ -2577,10 +2577,10 @@
       body += `<dt>Certificate</dt><dd>${esc(tls.error)}</dd></dl>`;
     } else {
       body += `<dt>Certificate fingerprint (SHA-256)</dt><dd class="mono small">${esc(tls.certificate?.fingerprint || '?').replace(/:/g, ':<wbr>')}</dd>
-        <dt>Certificate</dt><dd>Sentry Six Manager's own · stays the same until ${esc(tls.certificate?.validTo || '?')}, then renews by itself</dd>
+        <dt>Certificate</dt><dd>Sentry Manager's own · stays the same until ${esc(tls.certificate?.validTo || '?')}, then renews by itself</dd>
         <dt>Certificate covers</dt><dd>${esc((tls.hostnames || []).join(', '))}</dd>
         <dt>Certificate authority</dt><dd>${ca?.key ? `${esc(ca.key)} · ` : ''}valid until ${esc(ca?.validTo || '?')} · fingerprint <span class="mono small">${esc(ca?.fingerprint || '?').replace(/:/g, ':<wbr>')}</span></dd></dl>
-        <p style="margin-top:14px">Every phone, tablet and computer shows the browser's certificate warning once; continue past it (Advanced, then Proceed / visit this website / Accept the Risk) and the device remembers. To be sure it is this server, compare the certificate fingerprint above with the one in the browser's certificate details or the container log (<code>docker logs sentry-six-manager</code>). If a device that continued before warns again and you changed nothing here, don't continue.</p>
+        <p style="margin-top:14px">Every phone, tablet and computer shows the browser's certificate warning once; continue past it (Advanced, then Proceed / visit this website / Accept the Risk) and the device remembers. To be sure it is this server, compare the certificate fingerprint above with the one in the browser's certificate details or the container log (<code>docker logs sentry-manager</code>). If a device that continued before warns again and you changed nothing here, don't continue.</p>
         <p style="margin-top:10px">No warning at all: install the certificate authority on a device instead (download it below and compare its fingerprint before trusting it). It can only vouch for local names and private IP addresses.</p>
         ${covered ? '' : `<div class="note amber">You opened this page as <b>${esc(host)}</b>, which the certificate does not cover, so it warns even on devices with the certificate authority installed. <button class="btn sm" type="button" id="sec-add-host" data-host="${esc(host)}">Add ${esc(host)}</button></div>`}
         <details class="more" style="margin-top:10px"><summary>How to install the certificate authority</summary>
@@ -2786,7 +2786,7 @@
       }
       if ($('veh-del')) {
         $('veh-del').onclick = async () => {
-          if (!(await confirmDialog({ title: 'Remove this vehicle?', body: '<p>Sentry Six Manager forgets the vehicle and unmounts its share. No footage is deleted.</p>', ok: 'Remove', danger: true }))) return;
+          if (!(await confirmDialog({ title: 'Remove this vehicle?', body: '<p>Sentry Manager forgets the vehicle and unmounts its share. No footage is deleted.</p>', ok: 'Remove', danger: true }))) return;
           await api(`/api/vehicles/${encodeURIComponent(editing)}`, { method: 'DELETE' }).catch((err) => toast(err.message, true));
           await loadVehicles();
           location.hash = '#/settings';
@@ -2947,8 +2947,8 @@
     if (state.route !== 'overview') stopMonitor();
     document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.route === state.route));
     const label = document.querySelector(`#nav a[data-route="${state.route}"] span`)?.textContent || '';
-    $('crumb').textContent = `Sentry Six Manager${label ? ` / ${label}` : ''}`;
-    document.title = `${label || 'Overview'} · Sentry Six Manager`;
+    $('crumb').textContent = `Sentry Manager${label ? ` / ${label}` : ''}`;
+    document.title = `${label || 'Overview'} · Sentry Manager`;
     const embedded = state.route === 'viewer' || (state.route === 'encoder' && !rest.length);
     $('topbar').hidden = embedded;
     // give Studio the room it needs on smaller windows; the sidebar comes back after

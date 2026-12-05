@@ -1,10 +1,10 @@
-# Privacy: what Sentry Six Manager collects
+# Privacy: what Sentry Manager collects
 
 [← Back to the README](../README.md)
 
 *Last updated: 12 November 2026.*
 
-Sentry Six Manager runs on your own hardware. Your footage, maps, vehicles,
+Sentry Manager runs on your own hardware. Your footage, maps, vehicles,
 accounts and settings stay there. This page lists everything that leaves
 your server: what goes out without being asked, and what goes to the
 developers only when an admin opts in.
@@ -14,7 +14,7 @@ developers only when an admin opts in.
 - **Nothing goes to the developers unless an admin opts in.** Sharing is off
   by default. Pressing **Send** on one message or one support report is
   consent for that one report only.
-- **Without opting in**, Sentry Six Manager makes only these outside
+- **Without opting in**, Sentry Manager makes only these outside
   connections: an update check, and the map tiles your browser loads when you
   open a map. Neither one carries your footage, settings or anything about
   your cars.
@@ -30,7 +30,7 @@ These happen with sharing off. None of them send anything to the developers.
 
 | What | Where it goes | What it reveals | How to stop it |
 |---|---|---|---|
-| **Update check**, twice a day | GitHub's container registry (`ghcr.io`) | It asks which image versions exist. Like any web request, it reveals your IP address. The request names the app (`sentry-six-manager`). | Set `UPDATE_CHECK=off` |
+| **Update check**, twice a day | GitHub's container registry (`ghcr.io`) | It asks which image versions exist. Like any web request, it reveals your IP address. The request names the app (`sentry-manager`). | Set `UPDATE_CHECK=off` |
 | **Map tiles**, when you open a map in your browser | OpenFreeMap (`tiles.openfreemap.org`), and Google for satellite view | Your browser's IP address and the map area you're looking at. Your server sends nothing. | Don't open map views |
 | **HTTPS certificate**, only if you choose automatic HTTPS | Let's Encrypt | Your domain name | Use another TLS mode |
 

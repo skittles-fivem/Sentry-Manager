@@ -1,4 +1,4 @@
-// Helper servers (Nodes): other servers running Sentry Six Manager that
+// Helper servers (Nodes): other servers running Sentry Manager that
 // convert clips for this one, and letting another server use this one.
 
 import { api, esc, enc, icon, plural, when, chip, emptyState, details, confirmDialog, promptDialog, toast, fail, busy, liveDraw } from '../core.js';
@@ -75,7 +75,7 @@ export async function render(ctx) {
     const pairing = w.pairing;
     const mins = pairing ? Math.max(1, Math.round((pairing.expiresAt - Date.now()) / 60000)) : 0;
     view.innerHTML = `<div class="page">
-      <div class="page-head"><div><h1>Helper servers</h1><p class="lede">Other computers running Sentry Six Manager can convert clips for this one (these are called Nodes). They never get your passwords and never touch your footage directly.</p></div></div>
+      <div class="page-head"><div><h1>Helper servers</h1><p class="lede">Other computers running Sentry Manager can convert clips for this one (these are called Nodes). They never get your passwords and never touch your footage directly.</p></div></div>
       <section><h2 style="margin-bottom:14px">Helpers this server uses</h2>
         ${data.nodes.length ? `<ul class="grid grid-2" style="padding:0;margin:0">${data.nodes.map(nodeCard).join('')}</ul>` : emptyState({ art: 'nodes', title: 'No helpers yet', text: 'Pair another server below and conversions get faster.' })}
         <form class="card section stack" id="add-node"><h3>Pair a helper</h3>

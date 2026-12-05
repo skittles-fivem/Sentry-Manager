@@ -78,7 +78,7 @@
       return;
     }
     const data = res ? await res.json().catch(() => ({})) : {};
-    const msg = data.error || (res ? `Sign-in failed (${res.status}).` : 'Could not reach Sentry Six Manager.');
+    const msg = data.error || (res ? `Sign-in failed (${res.status}).` : 'Could not reach Sentry Manager.');
     // (a banned address is told to try later: no countdown)
     if (res && res.status === 429 && data.code !== 'BANNED') {
       const m = /(\d+)\s*s/.exec(msg);

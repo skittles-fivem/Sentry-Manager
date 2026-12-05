@@ -1,6 +1,6 @@
 name: Image
 
-# Builds the Sentry Six Manager Docker image and publishes it to GitHub's
+# Builds the Sentry Manager Docker image and publishes it to GitHub's
 # registry, ghcr.io/<owner>/<repo>, for amd64 and arm64.
 #   - Every image gets a build number: this workflow's run number, which
 #     only ever goes up (runs that published nothing leave gaps). The app
@@ -198,7 +198,7 @@ jobs:
           context: .
           platforms: linux/${{ matrix.arch }}
           load: true
-          tags: sentry-six-manager:check
+          tags: sentry-manager:check
           build-args: |
             GIT_SHA=${{ needs.names.outputs.sha }}
             GIT_BRANCH=${{ needs.names.outputs.branch }}
@@ -215,7 +215,7 @@ jobs:
           docker run -d --name check -p 127.0.0.1:9000:9000 --cap-drop ALL \
             --cap-add SYS_ADMIN --cap-add DAC_READ_SEARCH --cap-add DAC_OVERRIDE --cap-add SETUID \
             --cap-add SETGID --cap-add SETPCAP --cap-add CHOWN --cap-add KILL \
-            --security-opt no-new-privileges:true -e UI_PASSWORD=check-the-image sentry-six-manager:check
+            --security-opt no-new-privileges:true -e UI_PASSWORD=check-the-image sentry-manager:check
           for i in $(seq 1 60); do curl -fs http://127.0.0.1:9000/healthz >/dev/null && break; sleep 2; done
           docker logs check 2>&1 | tail -20
           curl -fsk -o /dev/null https://127.0.0.1:9000/login
@@ -251,7 +251,7 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           outputs: type=image,name=${{ needs.names.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           labels: |
-            org.opencontainers.image.title=Sentry Six Manager
+            org.opencontainers.image.title=Sentry Manager
             org.opencontainers.image.description=Sentry Studio's viewer and converter as a self-hosted web app, with footage management for a TeslaCam archive
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ needs.names.outputs.sha }}

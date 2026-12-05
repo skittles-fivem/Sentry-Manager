@@ -184,7 +184,7 @@ async function render() {
   pending = new Set();
   state.route = route;
   document.body.dataset.route = route;
-  document.title = `${page.title} · Sentry Six Manager`;
+  document.title = `${page.title} · Sentry Manager`;
   $('#where').textContent = page.title;
   markDock();
   skyFx.hold('video', false);
@@ -194,7 +194,7 @@ async function render() {
   win.setAttribute('aria-labelledby', `title-${route}`);
   win.innerHTML = page.chrome === false
     ? `<h1 class="sr-only" id="title-${route}">${esc(page.title)}</h1><div class="win-body"></div>`
-    : `<header class="win-head"><div class="win-titles"><p class="win-kicker">${icon(page.icon || 'sky')}<span>${esc(page.kicker || 'Sentry Six')}</span></p><h1 id="title-${route}">${esc(page.title)}</h1><p class="win-sub muted" data-sub></p></div><div class="win-actions" data-actions></div></header><div class="win-body"></div>`;
+    : `<header class="win-head"><div class="win-titles"><p class="win-kicker">${icon(page.icon || 'sky')}<span>${esc(page.kicker || 'Sentry Manager')}</span></p><h1 id="title-${route}">${esc(page.title)}</h1><p class="win-sub muted" data-sub></p></div><div class="win-actions" data-actions></div></header><div class="win-body"></div>`;
   stage.append(win);
   requestAnimationFrame(() => requestAnimationFrame(() => win.classList.remove('entering')));
   const ctx = {

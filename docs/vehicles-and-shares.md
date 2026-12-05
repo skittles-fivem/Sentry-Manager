@@ -49,7 +49,7 @@ real car (only a Model Y so far), are in
 
 ## Footage on the same machine
 
-If the footage is on the server that runs Sentry Six Manager, no SMB share
+If the footage is on the server that runs Sentry Manager, no SMB share
 is needed: mount the folder into the container and add it as a **folder**
 vehicle. The Viewer, Footage, the Encoder (replacing originals included),
 the Recycle Bin and policies work the same as with a share.
@@ -77,7 +77,7 @@ Two things to check:
   as read-only and nothing can be converted or moved to the Recycle Bin.
 - **Replacing originals** needs a filesystem that can rename a file without
   ever overwriting another one. Local disks with ext4, XFS or Btrfs can.
-  Sentry Six Manager tests this when it opens the folder; where it can't
+  Sentry Manager tests this when it opens the folder; where it can't
   (for example Unraid's pooled `/mnt/user` shares), *Replace originals* is
   greyed out and only a separate destination is offered. On Unraid, use the
   disk or cache path (`/mnt/disk1/...`, `/mnt/cache/...`) instead.

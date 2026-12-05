@@ -91,7 +91,7 @@ function markdown(doc) {
     '',
     '<!-- Made from changelog.json by `node tools/changelog/changelog.js write`; edit changelog.json, not this file. -->',
     '',
-    'What changed in each published build of Sentry Six Manager, newest first. The app shows the same list under',
+    'What changed in each published build of Sentry Manager, newest first. The app shows the same list under',
     'Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.',
     'docs/updates.md says how updates work and how to add an entry.',
     ''

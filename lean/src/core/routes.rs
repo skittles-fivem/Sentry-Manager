@@ -359,7 +359,7 @@ fn set_post_quantum(c: &mut Ctx) -> Result<Reply, HttpError> {
     let Some(tls) = &st.tls else { return Err(HttpError::new(409, "HTTPS is turned off (TLS_MODE=off).")) };
     let on = c.field("on") == Some(&Value::Bool(true));
     if on && tls.pq_ca_pem().is_none() {
-        return Err(HttpError::new(409, "There is no post-quantum certificate here: it is made only for Sentry Six Manager's own certificate authority, not for your own certificate or Let's Encrypt."));
+        return Err(HttpError::new(409, "There is no post-quantum certificate here: it is made only for Sentry Manager's own certificate authority, not for your own certificate or Let's Encrypt."));
     }
     st.set_setting(super::server::PQ_SETTING, &Value::Bool(on)).map_err(|e| HttpError::internal(e.to_string()))?;
     super::server::reload_tls(&st).map_err(HttpError::internal)?;
@@ -373,7 +373,7 @@ fn pq_ca_crt(c: &mut Ctx) -> Result<Reply, HttpError> {
         Response::builder()
             .status(200)
             .header(header::CONTENT_TYPE, "application/x-x509-ca-cert")
-            .header(header::CONTENT_DISPOSITION, "attachment; filename=\"sentry-six-manager-post-quantum-ca.crt\"")
+            .header(header::CONTENT_DISPOSITION, "attachment; filename=\"sentry-manager-post-quantum-ca.crt\"")
             .header(header::CACHE_CONTROL, "no-store")
             .body(axum::body::Body::from(pem))
             .unwrap(),
@@ -408,7 +408,7 @@ fn ca_crt(c: &mut Ctx) -> Result<Reply, HttpError> {
         Response::builder()
             .status(200)
             .header(header::CONTENT_TYPE, "application/x-x509-ca-cert")
-            .header(header::CONTENT_DISPOSITION, "attachment; filename=\"sentry-six-manager-ca.crt\"")
+            .header(header::CONTENT_DISPOSITION, "attachment; filename=\"sentry-manager-ca.crt\"")
             .header(header::CACHE_CONTROL, "no-store")
             .body(axum::body::Body::from(pem))
             .unwrap(),
@@ -583,7 +583,7 @@ fn logs_search(c: &mut Ctx) -> Result<Reply, HttpError> {
     }
     let text = lines.iter().map(|l| l.line()).collect::<Vec<_>>().join("\n");
     let name = format!(
-        "sentry-six-manager-{}-to-{}.log",
+        "sentry-manager-{}-to-{}.log",
         q.get("from").filter(|s| !s.is_empty()).map(String::as_str).unwrap_or("start"),
         q.get("to").filter(|s| !s.is_empty()).map(String::as_str).unwrap_or("now")
     );
@@ -697,11 +697,11 @@ pub fn register(r: &mut Router) {
     r.get("/api/logs/archive/:name", |c| {
         let name = c.params.get("name").cloned().unwrap_or_default();
         let Some(text) = c.state.logger.archive_text(&name) else { return Err(HttpError::new(404, "No such archived log.")) };
-        Reply::text_download(text, &format!("sentry-six-manager-{}", &name["manager-".len()..]))
+        Reply::text_download(text, &format!("sentry-manager-{}", &name["manager-".len()..]))
     });
     r.get("/api/logs/download", |c| {
         let text = c.state.logger.file_text();
-        Reply::text_download(text, &format!("sentry-six-manager-{}.log", &iso(super::db::now_ms())[..10]))
+        Reply::text_download(text, &format!("sentry-manager-{}.log", &iso(super::db::now_ms())[..10]))
     });
     r.get("/api/logs/search", logs_search);
     r.get("/api/jobs", jobs);

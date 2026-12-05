@@ -1,12 +1,12 @@
-# CAN Bridge upload API (Sentry Six Manager side)
+# CAN Bridge upload API (Sentry Manager side)
 
 How the Screenmate CAN Bridge app (repo `skittles-fivem/SMO`) sends its CAN
-logs to Sentry Six Manager. The log format itself is defined by the app, in
+logs to Sentry Manager. The log format itself is defined by the app, in
 `docs/sentry-manager-format.md` in SMO: `candump -L` lines, xz-compressed
 (as text, or as columns: see Log formats), one file per minute, with a JSON
 sidecar.
 
-Sentry Six Manager keeps every log exactly as it arrives, including messages
+Sentry Manager keeps every log exactly as it arrives, including messages
 nobody can decode yet, so a message identified later also works on old
 drives. Decoding, syncing to the footage and the on-screen stats are built on
 top of the stored logs.
@@ -29,7 +29,7 @@ token, asks for the password and shows:
 The Viewer's car-data bar (the stat blocks under the cameras, the *Every
 stat* List, with Move, Customize and Hide; `web/statDash.js`) is part of the
 CAN Bridge, **only in the Horizon interface**, and **off by default** there.
-Sentry Six, Aurora, Daylight and Flux never show it (each keeps its own
+Sentry, Aurora, Daylight and Flux never show it (each keeps its own
 telemetry panel and on-video overlay). While off it is not made at all: no
 bar, no List, no *Show car data* button, no room kept for it.
 
@@ -86,7 +86,7 @@ removes it; each is in the audit log. Only a fingerprint of the token is kept.
 
 **The Stream Deck plugin** (*Download the Stream Deck plugin* in the same
 section; its source is `assets/streamdeck/`): open the downloaded
-`Sentry Six CAN Stats.streamDeckPlugin` to install it, drag its **CAN stat**
+`Sentry Manager CAN Stats.streamDeckPlugin` to install it, drag its **CAN stat**
 action onto a key, paste the link into the key's settings, and pick the stat
 for that key. The link, the units, an optional car and how often to ask
 (5 seconds by default) are shared by every key; each key picks its own stat.
@@ -95,7 +95,7 @@ A key shows the stat's name, its value big, the unit and how old it is
 reason when the server cannot be reached or the link is wrong. Pressing a key
 asks again at once. All keys share one request.
 
-The plugin runs on Stream Deck's own Node.js, so Sentry Six Manager's own
+The plugin runs on Stream Deck's own Node.js, so Sentry Manager's own
 certificate needs nothing installed: the link carries a pin
 (`pin=ca:<SHA-256>`, the server's local certificate authority; `pin=cert:` for
 a certificate of your own; none with Let's Encrypt). The plugin fetches the
@@ -539,7 +539,7 @@ digits. Anything else is refused with `400 bad_name`.
 ## Log formats
 
 Both are one xz stream under the same names, with the same sidecar; the
-sidecar's `format` says which, and Sentry Six Manager also tells them apart
+sidecar's `format` says which, and Sentry Manager also tells them apart
 by the first bytes after `xz -dc`:
 
 | `format` | After `xz -dc` | Size |
@@ -548,7 +548,7 @@ by the first bytes after `xz -dc`:
 | `canbridge-columns-xz/2` | `CANBRIDGE-COLUMNS/2` and LF, then the same lines kept as columns (SMO, `docs/sentry-manager-format.md`, "Columns format") | about 0.7 MB a minute (2.4 times smaller), lossless |
 
 A columns log decodes to exactly the candump text a `/1` log of the same
-frames holds, in the same order; Sentry Six Manager decodes it with the
+frames holds, in the same order; Sentry Manager decodes it with the
 bridge's own decoder (`server/canColumns.js`, a copy of SMO's
 `tools/columns-to-candump.js`), so the index, the raw view, the search and
 the sync read the same lines either way. The stored file is never re-encoded:
@@ -588,7 +588,7 @@ canbridge-log-sig-v1
 <prev_sha256>
 ```
 
-When a log and its sidecar have both arrived, Sentry Six Manager:
+When a log and its sidecar have both arrived, Sentry Manager:
 
 1. hashes the log as it is stored here (SHA-256 and length) and rebuilds the
    signed message from that, the file name and the sidecar's chain fields;
@@ -793,7 +793,7 @@ read anything, and watch-only accounts get 403.
 | Route | What |
 |---|---|
 | `GET /api/can/files/<name>/download` | One log (`….log.xz`) or its sidecar (`….log.xz.json`), exactly as received (the signed bytes). |
-| `GET /api/can/files/<name>/candump` | One log as candump text (`….log`, `text/plain`, streamed), whichever format it was stored in: for SavvyCAN, cantools and other tools that only read candump. A `/1` log is its `xz -dc`; a `/2` log is decoded on the fly. Not signed (check the `.log.xz`). A log that cannot be read (refused, or not xz at all) answers `422`; `503` while another download is being decoded; one cut off ends with a `# Sentry Six Manager: …` line saying so. |
+| `GET /api/can/files/<name>/candump` | One log as candump text (`….log`, `text/plain`, streamed), whichever format it was stored in: for SavvyCAN, cantools and other tools that only read candump. A `/1` log is its `xz -dc`; a `/2` log is decoded on the fly. Not signed (check the `.log.xz`). A log that cannot be read (refused, or not xz at all) answers `422`; `503` while another download is being decoded; one cut off ends with a `# Sentry Manager: …` line saying so. |
 | `GET /api/can/export/bundle?key=&from=&to=[&candump=1]` | A `.zip` (streamed) of that car key's logs and sidecars that start in the range (plus the one running at its start), and, after them, `ids.csv` (every CAN id seen: bus, id, DBC message or `unknown`, frames, Hz, first and last seen, minutes, from the index's frame counts) and `manifest.json` (each log's `format` and check). `candump=1` adds each log as candump text (`….log`) beside it (about 10 MB a minute; a log that cannot be read gets a one-line `#` note instead). Any time range, any number of logs and any size: past 4 GB or 65,535 files it is a Zip64 archive, which Windows File Explorer, macOS Archive Utility, 7-Zip and `unzip` open. `check=1`: what it would hold, as JSON. |
 | `GET /api/can/export/decoded?key=&from=&to=&signals=[&mode=changes\|every]` | The decoded signals as CSV (`timestamp_utc,signal,value,unit,value_name`), streamed, gzipped when the browser accepts it. `mode=changes` (the default without `signals`): a value when it changes, and once a minute while it stays the same. `mode=every` (the default with `signals`): every point the index keeps (a change, and once a second). At most 24 hours and 5,000,000 rows. `check=1`: `{ mode, minutes, estimatedRows, rowLimit, willStop }` before downloading. A cell that starts like a formula (`= + - @`) is written with a `'` first. |
 | `GET /api/can/export/new-ids?key=&since=[&format=csv]` | CAN ids first seen on or after `since`, with the DBC message or `UNKNOWN`, from per-day id summaries the index keeps (always complete). |
@@ -908,7 +908,7 @@ Times are ISO with a zone, or the car's own clock (`YYYY-MM-DD[THH:MM]`).
 most candump text it holds: each log's share comes from its sidecar's
 `frames` (64 bytes a frame, plus 64 KB), or from its size when it has no
 sidecar, and a log whose text is longer is cut there after a whole line,
-with a `# Sentry Six Manager: cut here: …` line (download it alone for all of it). The checks, the pairing and the chain
+with a `# Sentry Manager: cut here: …` line (download it alone for all of it). The checks, the pairing and the chain
 are kept in `<data>/can/<vehicleKey>/trust.json`.
 
 **TLS.** Port 10000 takes TLS 1.3 (the bridge uses only 1.3) and 1.2; older
@@ -919,7 +919,7 @@ never a silent close.
 
 Port 10000 can be opened to the internet on its own (for a bridge that
 uploads over LTE; the web port, 9000, only as described in
-[Opening Sentry Six Manager to the internet](security.md#opening-sentry-six-manager-to-the-internet)): it serves only this API,
+[Opening Sentry Manager to the internet](security.md#opening-sentry-manager-to-the-internet)): it serves only this API,
 and with Sentry Manager's own HTTPS (the default) every upload is encrypted
 by it. With `TLS_MODE=off`, a forwarded `X-Forwarded-Proto: https` on port
 10000 counts only from an address on the local network (a reverse proxy

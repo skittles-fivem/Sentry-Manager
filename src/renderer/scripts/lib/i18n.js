@@ -5,7 +5,7 @@
 
 import { translations } from '../data/translations.js';
 
-// Sentry Six Manager sends English with the page and every other language as
+// Sentry Manager sends English with the page and every other language as
 // null (server/studioTranslations.js): one is fetched when first shown. Until
 // then t() falls back to English, as for any missing key.
 async function ensureLanguage(lang) {

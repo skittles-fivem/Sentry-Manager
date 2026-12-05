@@ -228,7 +228,7 @@ impl Auth {
         let given: String = code.trim().to_uppercase().chars().filter(|c| c.is_ascii_uppercase() || c.is_ascii_digit()).collect();
         let want: String = self.code.lock().unwrap().clone().unwrap_or_default().replace('-', "");
         if want.is_empty() || given.len() != want.len() || !same(given.as_bytes(), want.as_bytes()) {
-            return Err(refuse(403, "That setup code is not right. It is printed in the container log (docker logs sentry-six-manager)."));
+            return Err(refuse(403, "That setup code is not right. It is printed in the container log (docker logs sentry-manager)."));
         }
         self.set_password(username, password)?;
         *self.code.lock().unwrap() = None;
