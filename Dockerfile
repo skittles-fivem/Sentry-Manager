@@ -35,7 +35,8 @@ FROM debian:trixie-slim
 #                  4918 AABC 486C A052 358D 778D 4902 3CD0 1DE2 1A7B.
 # cifs-utils       mounting the vehicles' SMB shares (the root supervisor)
 # fonts            for burned-in timestamps / dashboards in exports
-# tini             reaps ffmpeg children and forwards signals
+# tini             reaps ffmpeg children and forwards signals (-s: also when
+#                  it is not PID 1: pid: host, or docker --init)
 # openssl          the local HTTPS certificate authority
 # util-linux       setpriv: the app runs unprivileged (the supervisor)
 COPY jellyfin.gpg /etc/apt/keyrings/jellyfin.gpg
@@ -121,5 +122,5 @@ EXPOSE 10000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s \
   CMD ["/usr/local/bin/sentry-lean-supervisor", "healthcheck"]
 
-ENTRYPOINT ["/usr/bin/tini", "--"]
+ENTRYPOINT ["/usr/bin/tini", "-s", "--"]
 CMD ["/usr/local/bin/sentry-lean-supervisor"]
