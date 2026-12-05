@@ -40,6 +40,23 @@ be used against other websites. Its key never leaves the root-only folder
 `TRUST_PROXY=true`, or bring your own certificate with `TLS_CERT_FILE` and
 `TLS_KEY_FILE`.
 
+**Post-quantum.** Every HTTPS connection prefers the post-quantum key
+exchange `X25519MLKEM768` (Chrome, Edge, Firefox and Safari on iOS/macOS 26
+all use it), so traffic recorded today can't be read later by a quantum
+computer. Older clients get the classic exchange. New certificate
+authorities and certificates use ECDSA P-384: Chrome and Edge plan to stop
+trusting P-256 certificate authority keys from 15 March 2027.
+
+Beside the classic one there is a post-quantum certificate authority
+(ML-DSA-65, `data/tls/pq-ca.crt`) and certificate. It is off until you turn
+it on in **Settings → Security**. Install that second certificate authority
+on your devices first, the same way as the first one. Once it's on, Chrome
+150 and newer (and Firefox once it ships ML-DSA) get the post-quantum
+certificate, and every other browser and device gets the classic one.
+While it's on, Chrome on a device without the second certificate authority
+shows the certificate warning. It isn't made with your own certificate or
+with Let's Encrypt, which has no post-quantum certificates yet.
+
 **Signing in.** The first account needs the one-time setup code. Repeated
 wrong passwords slow down further attempts, and an address that keeps
 failing is banned for a while (see [Bans](#bans-after-failed-sign-ins)). Cookies are HttpOnly,

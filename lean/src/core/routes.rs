@@ -99,6 +99,11 @@ fn me(c: &mut Ctx) -> Result<Reply, HttpError> {
     out.insert("needsSetup".into(), json!(needs));
     out.insert("secure".into(), json!(c.secure));
     out.insert("fingerprint".into(), json!(if c.conn.encrypted { st.cert_fingerprint() } else { None }));
+    // the post-quantum certificate's, while Chrome 150+ and Firefox get it instead
+    let pq_fp = (c.conn.encrypted && super::server::pq_on(st)).then(|| st.tls.as_ref().and_then(|t| t.status().ok())).flatten().and_then(|s| s["postQuantum"]["certificate"]["fingerprint"].as_str().map(String::from));
+    if let Some(fp) = pq_fp {
+        out.insert("pqFingerprint".into(), json!(fp));
+    }
     if needs {
         let configured = match st.hooks.reports_configured.get() {
             Some(f) => f(),
@@ -335,11 +340,44 @@ fn security(c: &mut Ctx) -> Result<Reply, HttpError> {
         Some(t) => t.status().unwrap_or_else(|e| json!({ "error": e })),
     };
     let host = super::server::clean_host(st, &c.conn, &c.headers, None);
-    Ok(Reply::json(json!({
+    let has_pq = !tls["postQuantum"].is_null();
+    let mut out = json!({
         "https": c.secure, "tlsMode": st.config.tls_mode, "trustProxy": st.config.trust_proxy, "tls": tls,
         "supervised": st.config.supervised, "runningAsRoot": running_as_root(),
         "currentHost": host, "confirmed": st.auth.recently_confirmed(&c.view())
-    })))
+    });
+    if has_pq {
+        out["postQuantumOn"] = json!(super::server::pq_on(st));
+    }
+    Ok(Reply::json(out))
+}
+
+/// Settings > Security: serve the post-quantum certificate to the clients that can check it (or stop).
+fn set_post_quantum(c: &mut Ctx) -> Result<Reply, HttpError> {
+    c.require_confirmed()?;
+    let st = c.state.clone();
+    let Some(tls) = &st.tls else { return Err(HttpError::new(409, "HTTPS is turned off (TLS_MODE=off).")) };
+    let on = c.field("on") == Some(&Value::Bool(true));
+    if on && tls.pq_ca_pem().is_none() {
+        return Err(HttpError::new(409, "There is no post-quantum certificate here: it is made only for Sentry Six Manager's own certificate authority, not for your own certificate or Let's Encrypt."));
+    }
+    st.set_setting(super::server::PQ_SETTING, &Value::Bool(on)).map_err(|e| HttpError::internal(e.to_string()))?;
+    super::server::reload_tls(&st).map_err(HttpError::internal)?;
+    st.audit.info(format!("Post-quantum HTTPS certificate turned {}: {}", if on { "on" } else { "off" }, c.by(c.user.as_deref())));
+    Ok(Reply::json(json!({ "ok": true, "on": on })))
+}
+
+fn pq_ca_crt(c: &mut Ctx) -> Result<Reply, HttpError> {
+    let Some(pem) = c.state.tls.as_ref().and_then(|t| t.pq_ca_pem()) else { return Err(HttpError::new(404, "There is no post-quantum certificate authority here.")) };
+    Ok(Reply::Raw(
+        Response::builder()
+            .status(200)
+            .header(header::CONTENT_TYPE, "application/x-x509-ca-cert")
+            .header(header::CONTENT_DISPOSITION, "attachment; filename=\"sentry-six-manager-post-quantum-ca.crt\"")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(axum::body::Body::from(pem))
+            .unwrap(),
+    ))
 }
 
 fn set_hostnames(c: &mut Ctx) -> Result<Reply, HttpError> {
@@ -355,7 +393,7 @@ fn set_hostnames(c: &mut Ctx) -> Result<Reply, HttpError> {
     };
     let list = super::tls::parse_hostnames(&given)?;
     let (material, ca_replaced) = tls.set_hostnames(&list)?;
-    if let Ok(cfg) = super::tls::server_config(&material, true) {
+    if let Ok(cfg) = super::server::serving_config(&st, material) {
         *st.tls_config.write().unwrap() = Some(cfg);
     }
     st.audit.info(format!("HTTPS certificate names set to [{}]{}: {}", list.join(", "), if ca_replaced { " (new certificate authority)" } else { "" }, c.by(c.user.as_deref())));
@@ -648,6 +686,8 @@ pub fn register(r: &mut Router) {
     r.get("/api/security", security);
     r.add(Method::PUT, "/api/security/hostnames", Access::SignedIn, set_hostnames);
     r.get("/api/security/ca.crt", ca_crt);
+    r.get("/api/security/pq-ca.crt", pq_ca_crt);
+    r.add(Method::PUT, "/api/security/post-quantum", Access::SignedIn, set_post_quantum);
     r.get("/api/security/access", |c| Ok(Reply::json(access_view(c)?)));
     r.add(Method::PUT, "/api/security/access", Access::SignedIn, put_access);
     r.post("/api/security/unban", unban);

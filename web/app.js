@@ -2579,7 +2579,7 @@
       body += `<dt>Certificate fingerprint (SHA-256)</dt><dd class="mono small">${esc(tls.certificate?.fingerprint || '?').replace(/:/g, ':<wbr>')}</dd>
         <dt>Certificate</dt><dd>Sentry Six Manager's own · stays the same until ${esc(tls.certificate?.validTo || '?')}, then renews by itself</dd>
         <dt>Certificate covers</dt><dd>${esc((tls.hostnames || []).join(', '))}</dd>
-        <dt>Certificate authority</dt><dd>valid until ${esc(ca?.validTo || '?')} · fingerprint <span class="mono small">${esc(ca?.fingerprint || '?').replace(/:/g, ':<wbr>')}</span></dd></dl>
+        <dt>Certificate authority</dt><dd>${ca?.key ? `${esc(ca.key)} · ` : ''}valid until ${esc(ca?.validTo || '?')} · fingerprint <span class="mono small">${esc(ca?.fingerprint || '?').replace(/:/g, ':<wbr>')}</span></dd></dl>
         <p style="margin-top:14px">Every phone, tablet and computer shows the browser's certificate warning once; continue past it (Advanced, then Proceed / visit this website / Accept the Risk) and the device remembers. To be sure it is this server, compare the certificate fingerprint above with the one in the browser's certificate details or the container log (<code>docker logs sentry-six-manager</code>). If a device that continued before warns again and you changed nothing here, don't continue.</p>
         <p style="margin-top:10px">No warning at all: install the certificate authority on a device instead (download it below and compare its fingerprint before trusting it). It can only vouch for local names and private IP addresses.</p>
         ${covered ? '' : `<div class="note amber">You opened this page as <b>${esc(host)}</b>, which the certificate does not cover, so it warns even on devices with the certificate authority installed. <button class="btn sm" type="button" id="sec-add-host" data-host="${esc(host)}">Add ${esc(host)}</button></div>`}
@@ -2596,6 +2596,18 @@
           <p class="muted small full">The IP addresses or names you type in the browser to reach this server; only devices with the certificate authority installed need them. Saving makes a new certificate, so devices that continued past the warning see it once more. Names from TLS_HOSTNAMES: ${esc((tls.fromEnv || []).join(', ') || 'none')}.</p>
           <div class="full form-actions" style="margin-top:0"><a class="btn" href="/api/security/ca.crt" download>Download certificate authority</a><button class="btn solid" type="submit">Save names</button></div>
         </form>`;
+      const pq = tls.postQuantum;
+      if (pq) {
+        const on = !!sec.postQuantumOn;
+        body += `<h3 style="margin:26px 0 4px">Post-quantum certificate</h3>
+        <p class="muted small" style="margin:0 0 10px">The connection itself is already safe from future quantum computers on current browsers (post-quantum key exchange, always on). This adds a post-quantum (${esc(pq.algorithm)}) certificate, so a quantum computer could not pretend to be this server either. Install this second certificate authority on your devices the same way as the one above, then turn it on: Chrome 150 and newer (and Edge, and Firefox once it ships it) then get the post-quantum certificate; every other browser and device keeps the classic one. While it is on, Chrome on a device without this second certificate authority shows the certificate warning.</p>
+        <dl class="kv">
+          <dt>Post-quantum certificate</dt><dd>${on ? '<b>on</b> for the browsers that can check it' : 'off: every device gets the classic certificate'}</dd>
+          <dt>Its fingerprint (SHA-256)</dt><dd class="mono small">${esc(pq.certificate?.fingerprint || '?').replace(/:/g, ':<wbr>')}</dd>
+          <dt>Post-quantum certificate authority</dt><dd>${esc(pq.ca?.key || pq.algorithm)} · valid until ${esc(pq.ca?.validTo || '?')} · fingerprint <span class="mono small">${esc(pq.ca?.fingerprint || '?').replace(/:/g, ':<wbr>')}</span></dd>
+        </dl>
+        <div class="form-actions" style="margin-top:12px"><a class="btn" href="/api/security/pq-ca.crt" download>Download post-quantum certificate authority</a><button class="btn ${on ? '' : 'solid'}" type="button" id="sec-pq" data-on="${on ? '' : '1'}">${on ? 'Turn off' : 'Turn on'}</button></div>`;
+      }
     }
     // sign-in protection for a server open to the internet (web/accessSettings.js, the same in every interface)
     body += `<h3 style="margin:26px 0 4px">Sign-in protection</h3><p class="muted small" style="margin:0 0 14px">Rules for a server that is reachable from the internet. They decide by the address each request comes from; the home network is defined at the bottom.</p><div id="sec-access"></div>`;
@@ -2629,6 +2641,25 @@
     }
     const add = $('sec-add-host');
     if (add) add.onclick = () => save([...(sec.tls?.editable || []), add.dataset.host]);
+    const pqBtn = $('sec-pq');
+    if (pqBtn) {
+      pqBtn.onclick = async () => {
+        const on = pqBtn.dataset.on === '1';
+        const ok = await confirmDialog(on
+          ? { title: 'Turn on the post-quantum certificate?', body: '<p>Chrome 150 and newer will get the post-quantum certificate. On a device where only the first certificate authority is installed, Chrome then shows the certificate warning until you install the post-quantum one too (or continue past it once). Other browsers and devices don\'t change.</p>', ok: 'Turn on' }
+          : { title: 'Turn off the post-quantum certificate?', body: '<p>Every device gets the classic certificate again. The connection stays protected by the post-quantum key exchange.</p>', ok: 'Turn off' });
+        if (!ok) return;
+        pqBtn.disabled = true;
+        try {
+          await api('/api/security/post-quantum', { method: 'PUT', body: { on } });
+          toast(`${on ? 'Turned on' : 'Turned off'}. Reloading the page for the new certificate…`);
+          setTimeout(() => location.reload(), 2500);
+        } catch (err) {
+          toast(err.message, true);
+          pqBtn.disabled = false;
+        }
+      };
+    }
     const box = $('sec-access');
     if (box) {
       import('/web/accessSettings.js').then((m) => {

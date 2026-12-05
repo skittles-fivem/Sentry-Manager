@@ -19,7 +19,12 @@
   if (location.protocol !== 'https:') $('insecure').hidden = false;
   if (me.fingerprint) {
     // a line may break after each colon, never inside a byte
-    $('fingerprint').querySelector('.mono').replaceChildren(...me.fingerprint.split(':').flatMap((part, n) => (n ? [':', document.createElement('wbr'), part] : [part])));
+    const wrap = (fp) => fp.split(':').flatMap((part, n) => (n ? [':', document.createElement('wbr'), part] : [part]));
+    $('fingerprint').querySelector('.mono').replaceChildren(...wrap(me.fingerprint));
+    if (me.pqFingerprint) {
+      $('pq-fingerprint').querySelector('.mono').replaceChildren(...wrap(me.pqFingerprint));
+      $('pq-fingerprint').hidden = false;
+    }
     $('fingerprint').hidden = false;
   }
   const setup = me.needsSetup;
