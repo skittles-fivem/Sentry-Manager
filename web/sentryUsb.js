@@ -152,7 +152,7 @@ export function sentryUsbView(s, { timeZone, now = Date.now(), locale, h24 = fal
     if (s.state === 'transferring') add('Expected by', when(t.expectedFinishAt));
     add(s.state === 'waiting' ? 'Counted as waiting since' : 'Counted as waiting after', when(t.giveUpAt));
   }
-  add('Last archive', a.result ? `${RESULT[a.result] || a.result}${fin(a.startedAt) ? `, started ${when(a.startedAt)}` : ''}${fin(a.finishedAt) ? `, finished ${when(a.finishedAt)}` : ''}` : 'none yet');
+  add('Last archive', a.result ? `${RESULT[a.result] || a.result}${fin(a.startedAt) ? `, started ${when(a.startedAt)}` : ''}${fin(a.finishedAt) && a.result !== 'in_progress' ? `, finished ${when(a.finishedAt)}` : ''}` : 'none yet');
   if (a.result && a.result !== 'in_progress') add('Clips sent', num(a.filesArchived).toLocaleString('en-US'));
   if (num(a.filesNotArchived)) add('Clips not sent', `${num(a.filesNotArchived).toLocaleString('en-US')} (retried next archive)`);
   if (a.lastClip) add('Newest clip sent', `${clip(a.lastClip)}${String(a.lastClip).includes('/') ? ` (${String(a.lastClip).split('/')[0]})` : ''}`);
