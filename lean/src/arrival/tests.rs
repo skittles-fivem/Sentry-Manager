@@ -419,6 +419,39 @@ fn our_own_in_place_conversion_never_gets_a_line_of_the_converted_bytes() {
 }
 
 #[test]
+fn a_line_the_converter_wrote_counts_in_checksums_recorded() {
+    let s = setup(Setup::default());
+    let rel = s.clip_rel(&name(0.0, "front"));
+    let abs = s.root.join(&rel);
+    let original = random(6000);
+    s.write(&rel, &original);
+    // the converter's hook: the original's line, then the replace, then onClipConverted
+    let rec = Recorder::new(|_| true);
+    rec.record(&abs.to_string_lossy(), Some(&s.base.to_string_lossy()), &sha(&original)).unwrap();
+    s.arrival.original_recorded(&abs.to_string_lossy());
+    s.write(&rel, &random(2000));
+    s.encoded.lock().unwrap().insert(abs.to_string_lossy().into_owned());
+    s.arrival.converted(&abs.to_string_lossy());
+    s.run();
+    let v = s.view();
+    assert_eq!((n(&v, "today"), n(&v, "lines"), n(&v, "pending")), (1.0, 1.0, 0.0), "the converter's line counts");
+    assert!(n(&v, "lastAt") > start_now() - 60_000.0);
+    assert_eq!(s.arrival.hashed_bytes(), 0, "the converted bytes are never read");
+    // an output whose original got no line from the converter (a copy elsewhere) counts nothing
+    let rel2 = s.clip_rel(&name(60_000.0, "front"));
+    let abs2 = s.root.join(&rel2);
+    s.write(&rel2, &random(2000));
+    s.encoded.lock().unwrap().insert(abs2.to_string_lossy().into_owned());
+    s.arrival.converted(&abs2.to_string_lossy());
+    s.run();
+    assert_eq!(n(&s.view(), "today"), 1.0);
+    // and it survives a restart (the index keeps the kind)
+    let again = s.again(None);
+    again.kick_wait();
+    assert_eq!(n(&again.view("car1").unwrap(), "today"), 1.0);
+}
+
+#[test]
 fn an_h265_clip_we_did_not_convert_is_skipped_one_kept_as_h264_is_hashed() {
     let s = setup(Setup::default());
     let rel = s.clip_rel(&name(0.0, "front"));

@@ -1175,6 +1175,24 @@ Accepted by the owner (2026-11-22, who asked for `maxParallel`):
   files now, but its frozen answer is the `404 off` one, which is
   unchanged.)
 
+Asked for by the owner (2026-12-05), the app renamed Sentry Manager and its
+main interface pack Sentry:
+
+- the frozen answers that carry the name were updated to the new one, not
+  listed as differences: download file names (`sentry-manager-*.log`,
+  `-ca.crt`, `-stats-*.csv`, `-support-*.zip`, `-interface.zip`) and
+  `/api/ui-packs` (`"active": "sentry"`, the pack `"id": "sentry"`,
+  `"name": "Sentry"`, and each pack's new `bytes`), the Stream Deck
+  plugin's file name (`Sentry_Manager_CAN_Stats.streamDeckPlugin`), the
+  two-step sign-in's `otpauth://` label and issuer (`Sentry Manager`; an
+  authenticator set up before keeps its old label, and its codes still
+  work), and the app's own process in `/api/stats` (`sentry-manager`; the
+  recorded stats scenarios are read with the new name). A choice of `sentry-six` saved before the rename, or
+  set as `DEFAULT_UI`, is read as `sentry`. Names other devices or files
+  depend on stay: the `X-Requested-With: sentry-six-manager` header, node
+  pairing proofs, image labels, the converter's file markers and the Stream
+  Deck plugin's UUID.
+
 Accepted by the owner (2026-11-18), after the run on the real archive
 (1,236 of 1,247 answers the same; these are the only differences left):
 

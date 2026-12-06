@@ -67,7 +67,7 @@ function collectSei(frames) {
 }
 
 /**
- * Web version (Sentry Six Manager): the server reads the clip from the share
+ * Web version (Sentry Manager): the server reads the clip from the share
  * and sends each frame's timestamp and raw telemetry record, so the browser
  * does not download the whole file a second time next to the video. The
  * records are decoded here exactly as extractSeiFromBuffer decodes them.

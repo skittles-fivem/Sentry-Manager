@@ -471,13 +471,13 @@ impl Ops {
         let pretty = |v: &Value| super::js_pretty(v);
         let logs = lines.iter().map(|l| format!("{} {:<5} [{}] {}", super::js::iso(l.at), l.level.name().to_uppercase(), l.scope, l.message)).collect::<Vec<_>>().join("\n");
         let files: Vec<(&str, Vec<u8>)> = vec![
-            ("README.txt", b"Sentry Six Manager support bundle.\nsystem.json: version, GPUs, converter, shares (no paths or names).\nhealth.json: Settings > Health checks.\nlogs.txt: the last 7 days of logs.\nPasswords are masked in logs; footage paths, share names, vehicle names, IP addresses and e-mail addresses are replaced with <placeholders>.\n".to_vec()),
+            ("README.txt", b"Sentry Manager support bundle.\nsystem.json: version, GPUs, converter, shares (no paths or names).\nhealth.json: Settings > Health checks.\nlogs.txt: the last 7 days of logs.\nPasswords are masked in logs; footage paths, share names, vehicle names, IP addresses and e-mail addresses are replaced with <placeholders>.\n".to_vec()),
             ("system.json", scrub(&pretty(&system)).into_bytes()),
             ("health.json", scrub(&pretty(&results)).into_bytes()),
             ("logs.txt", scrub(&logs).into_bytes()),
         ];
         let zip = super::zip::write_zip(&files);
-        let disp = format!("attachment; filename=\"sentry-six-manager-support-{}.zip\"", &super::js::iso(now_ms())[..10]);
+        let disp = format!("attachment; filename=\"sentry-manager-support-{}.zip\"", &super::js::iso(now_ms())[..10]);
         let len = zip.len().to_string();
         Reply::raw(200, &[("Content-Type", "application/zip"), ("Content-Length", &len), ("Cache-Control", "no-store"), ("Content-Disposition", &disp)], zip)
     }
@@ -658,7 +658,7 @@ mod tests {
         assert_eq!(call(&o, "GET", "/api/vehicles/none/savings-by-month", &[], Value::Null, false).status, 404);
         assert_eq!(call(&o, "GET", "/api/vehicles/car/savings-by-month", &[("months", "6")], Value::Null, false).body_json()["months"].as_array().unwrap().len(), 6);
         let csv = call(&o, "GET", "/api/stats/export.csv", &[("range", "15m")], Value::Null, false);
-        assert!(csv.headers.iter().any(|(k, v)| k == "Content-Disposition" && v == "attachment; filename=\"sentry-six-manager-stats-15m.csv\""));
+        assert!(csv.headers.iter().any(|(k, v)| k == "Content-Disposition" && v == "attachment; filename=\"sentry-manager-stats-15m.csv\""));
         assert!(String::from_utf8(csv.body).unwrap().starts_with("time,cpu,memory,"));
         let h = call(&o, "GET", "/api/stats/history", &[("range", "24h")], Value::Null, false).body_json();
         assert_eq!(h["step"], 60000);

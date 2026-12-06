@@ -93,9 +93,18 @@ with *Load these*, which fills the form only when you click it.
   share) is stopped and redone the slower way, or fails. The automatic
   window resumes its job even when the pause had not taken effect yet.
 - **Unusual Tesla clips convert too.** Some clips start partway into a
-  group of frames, or have a frame Tesla's encoder skipped; both convert
-  with every frame at its original time and the telemetry intact, and are
-  verified like any other clip.
+  group of frames, have a frame Tesla's encoder skipped, have a frame
+  that lasts no time (two frames at the same moment), or have a frame that
+  repeats the frame number of the one before it (a clip can have both,
+  anywhere in it); all of them convert with every frame at its
+  original time and the telemetry intact, and are verified like any other
+  clip. A frame that lasts no time is left out like a skipped one (its
+  telemetry goes with the frame before it), so the converted clip has one
+  frame fewer. A frame with a repeated number is kept: the decoder shows it
+  like any other. Such a clip is always encoded on this
+  server, never on a node. A clip whose very first frame lasts no time, or
+  one before its first keyframe, is not converted: it fails as
+  `source-invalid` and the details say why.
 - **Frames stay on the GPU.** On NVIDIA (NVDEC into NVENC) and on AMD and
   Intel through VA-API, a clip is decoded and encoded on the GPU without
   copying each frame to the computer's memory and back. A GPU or driver that
@@ -175,6 +184,64 @@ macOS gives no GPU to, so on a Mac (Apple Silicon or Intel) conversions
 always use the CPU encoder; no setting can change that. Settings → System
 says so. A Linux or Windows computer with a GPU can encode for it as a node.
 
+## CPU encodes and memory
+
+A CPU encoder's memory grows with the number of CPUs: SVT-AV1 sizes itself
+by every CPU the machine has online (in Docker that is the host's, whatever
+the container's CPU limit), and x265 less so. On a 32-thread CPU one AV1
+encode of a front camera takes about 4.5 GB, so five at once do not fit in a
+container with 15 GB, Linux kills some of them, and the rest run slower than
+two would. So the server runs at most as many CPU encodes at once as fit:
+
+- **The limit.** About 80% of the container's memory limit (or the machine's
+  memory when there is none), less the app's own memory and 1 GB, divided by
+  what one encode takes: an estimate (AV1: about 1.75 GB plus 0.085 GB per
+  online CPU for a front camera, measured 2.06 GB at 4 CPUs and about 4.5 GB
+  at 32; x265: about 1.1 GB plus 6 MB per CPU; a side camera about a third
+  of that), or the most an encode of that kind has used on this server so
+  far, whichever is more. Each CPU encode also gets at least 2 of the CPUs
+  the container may use. The limit is never below 1, and *Clips at once*
+  stays the upper bound: it is only ever fewer. With 15 GB and 32 threads
+  that is 2 front-camera AV1 encodes at once; with 4 CPUs and 4 GB, 1 (two
+  would plan on more than the 4 GB).
+- **It counts front-camera clips.** A side camera's encode counts as its
+  share of a front camera's (about a third), so with room for 2 front-camera
+  clips, 2 side-camera clips and a front one run together, or up to 5 side
+  ones; side clips never keep a front clip out while its memory is there.
+- **Room for one more.** Past the first, a CPU encode starts only while the
+  memory still free (MemAvailable, and the container's limit less its use;
+  file cache counts as free, since Linux drops it before it kills) leaves room for it beside what the running ones may still take.
+- **Every job shares it**, automatic conversion too. Only the encode itself
+  waits: reading, checking and saving other clips go on meanwhile. GPU
+  encodes and nodes are not limited this way. A GPU lane's clip that falls
+  back to the CPU encoder is. The benchmark's CPU levels run under the same
+  limit, so a level above it shows what the server really does at that
+  setting.
+- **Where it shows.** Under *Clips at once* (the Encoder, *Encoding per
+  vehicle*, and each example interface), when fewer run than set: "AV1 on the
+  CPU: at most 2 front-camera clips at once on this server (each uses about
+  4.5 GB of its 15 GB memory with 32 CPUs; other cameras' clips use less, so
+  more of them run)." The `devices` answer carries it as `cpuLimits`
+  (per codec: `atOnce`, `reason` memory, cpus, after-out-of-memory or none,
+  `perEncodeBytes`, `memoryBytes`, `cpus`, `usableCpus`), and the job's live
+  progress has `waitingForMemory` while clips wait for memory.
+
+**An encode Linux stops for lack of memory** (the kernel's OOM killer) is not
+a cancel. The app tells the two apart by the kernel's OOM-kill counters
+(cgroup v2 `memory.events`, cgroup v1 `memory.oom_control`, and
+`/proc/vmstat`), which the kernel raises before it kills: an encode ended by
+SIGKILL while they rose ran out of memory. Such a clip is encoded again with
+the same encoder (not counted as a new attempt), after a short pause and once
+there is memory for it, up to 3 times; from then on, one fewer of that kind
+runs at once until the server restarts. If it still runs out of memory, the
+clip fails as `out-of-memory`, which can be retried (*Retry failed*), and the
+original is kept as it was. A check (Quick or Full) that Linux stops for lack
+of memory is treated the same way. A SIGKILL the counters did not count
+(another program killed it) fails as `encoder-killed` after the same 3 tries.
+A Cancel or Stop, and an encode the app ends itself (one that stalls), still
+read as before. Replacing originals keeps its backups and rollback as always:
+a clip encoded again starts from a fresh encode.
+
 ## Several GPUs or CPUs
 
 Pass the whole of `/dev/dri` (and, for NVIDIA, every GPU in the `deploy:`
@@ -197,7 +264,7 @@ shows "2 × <CPU model>" and each socket's use, temperature and package power
 
 ## Nodes: other servers that encode
 
-Another computer running Sentry Six Manager (a gaming PC with a better GPU,
+Another computer running Sentry Manager (a gaming PC with a better GPU,
 say) can encode clips for this one. It becomes one more row under
 **Parallel conversions**, next to this server's GPUs and CPU.
 

@@ -249,7 +249,8 @@ impl Converter {
         Ok(Converter { service, store, staging, registry, temp_path, started: Mutex::new(None), converted_index, devices, auto, template, ffprobe: o.ffprobe.clone(), power_meter: o.power_meter.clone(), bench, shut: AtomicBool::new(false), encoder_stats: Default::default() })
     }
 
-    /// start(): every unfinished job reconciled, then recovered one after the other
+    /// start(): every unfinished job reconciled, then recovered one after the other; the jobs
+    /// recovered, each as its snapshot without "items"
     pub fn start(&self) -> CResult<Vec<Value>> {
         let mut started = self.started.lock().unwrap();
         if let Some(r) = &*started {
@@ -266,8 +267,10 @@ impl Converter {
                 continue;
             }
             let id = m["id"].as_str().unwrap_or("").to_string();
-            match self.service.recover(&id, true) {
-                Ok(snap) => recovered.push(snap),
+            match self.service.recover_snap(&id, true) {
+                // (each job as recovered, without its clips: a 40,000-clip job's copy was kept for
+                // the life of the app)
+                Ok(snap) => recovered.push(Value::Object(snap.head().clone())),
                 Err(e) => {
                     let code = e.code.as_deref().unwrap_or("RECOVERY_FAILED").to_string();
                     eprintln!("[CONVERTER] The interrupted job {id} could not be recovered yet ({code}); it is tried again");
@@ -448,7 +451,13 @@ impl Converter {
 
     /// devices(): the `converter:devices` answer
     pub fn devices_answer(&self) -> Result<Value, String> {
-        self.devices.devices()
+        let mut v = self.devices.devices()?;
+        // how many CPU encodes run at once here, and why no more (service/cpu_gate.rs): the
+        // pages say so under "Clips at once" when it is below the setting
+        if let Value::Object(m) = &mut v {
+            m.insert("cpuLimits".into(), self.service.cpu_limits());
+        }
+        Ok(v)
     }
 
     pub fn jobs_root(&self) -> &Path {
@@ -801,7 +810,7 @@ fn retry_recoveries(service: &Service, mut ids: Vec<(String, Option<i64>)>) {
                 eprintln!("[CONVERTER] The interrupted job {id} changed since the restart; it is no longer tried again");
                 continue;
             }
-            match service.recover(&id, true) {
+            match service.recover_snap(&id, true) {
                 Ok(_) => {
                     eprintln!("[CONVERTER] The interrupted job {id} is recovered and carries on");
                     let _ = service.continue_recovery(&id);

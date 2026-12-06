@@ -198,6 +198,23 @@ dialog.dlg[open] { animation: pop 240ms var(--ease) both; }
 .dlg-body { padding: 8px 24px 8px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
 .dlg-foot { display: flex; justify-content: flex-end; gap: 10px; padding: 16px 24px 22px; flex-wrap: wrap; }
 @media (max-width: 520px) { .dlg-foot .btn { flex: 1; } }
+/* What's new / Changelog (whatsnew.js): a roomy window, near full screen on a phone */
+dialog.dlg.dlg-news { width: min(640px, calc(100vw - 24px)); }
+.dlg-news .dlg-body { gap: 0; }
+.news-build { padding: 16px 0 18px; border-top: 1px solid var(--border); }
+.news-build:first-of-type { border-top: 0; }
+.news-build h3 { overflow-wrap: anywhere; }
+.news-title { margin: 4px 0 0; color: var(--text-2); font-weight: 550; }
+.news-groups { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 12px; }
+.news-group h4 { font-size: 13.5px; }
+.news-group ul { margin: 6px 0 0; padding-left: 22px; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
+@media (max-width: 520px) {
+  dialog.dlg.dlg-news { width: calc(100vw - 16px); height: calc(100vh - 16px); height: calc(100dvh - 16px); max-height: none; border-radius: 18px; }
+  .dlg-news .dlg-form { height: 100%; max-height: none; }
+  .dlg-news .dlg-head { padding: 12px 8px 4px 18px; }
+  .dlg-news .dlg-body { flex: 1; padding: 4px 18px; }
+  .dlg-news .dlg-foot { padding: 12px 18px 16px; }
+}
 /* a long button label ("Download the original to start from") wraps on a phone instead of widening the page */
 @media (max-width: 520px) { .btn { max-width: 100%; white-space: normal; text-align: center; } }
 

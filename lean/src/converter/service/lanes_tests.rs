@@ -130,13 +130,15 @@ pub struct FakeTools {
     /// the snapshot registry a passing verdict records its snapshot in
     pub registry: OnceLock<Arc<crate::converter::snapshot::Registry>>,
     pub verified: Mutex<Vec<String>>,
+    /// every clip's timeline (None: sample_timeline's)
+    pub timeline: Option<Timeline>,
 }
 impl Tools for FakeTools {
     fn inspect_video(&self, _s: &str, _c: &Arc<AtomicBool>) -> CResult<Inspected> {
         Ok(Inspected { codec: "h264".into(), duration_seconds: 2.0 })
     }
     fn read_timeline(&self, _s: &str, _c: &AtomicBool) -> CResult<Timeline> {
-        Ok(sample_timeline())
+        Ok(self.timeline.clone().unwrap_or_else(sample_timeline))
     }
     fn write_telemetry(&self, _codec: &str, _p: &str, _t: &Timeline, _c: &AtomicBool) -> CResult<()> {
         Ok(())
@@ -223,11 +225,12 @@ pub struct HarnessOptions {
     pub nodes: Option<Arc<dyn super::lanes::NodeLanes>>,
     pub compare: Option<Arc<dyn Fn(&str, &str, &Arc<AtomicBool>, Option<f64>) -> Value + Send + Sync>>,
     pub hold_discovered: Option<Arc<dyn Fn(&Value, &Value) -> bool + Send + Sync>>,
+    pub timeline: Option<Timeline>,
 }
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None }
+        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None }
     }
 }
 
@@ -259,7 +262,7 @@ impl Harness {
         }
         let probe = Arc::new(FakeProbe { works: o.works.clone(), calls: AtomicUsize::new(0), advertised: None });
         let planner = Arc::new(Planner::new(probe.clone(), "linux", "ffmpeg"));
-        let tools = Arc::new(FakeTools { planner: planner.clone(), ffmpeg: ffmpeg.to_string_lossy().to_string(), verify_ok: o.verify_ok, registry: OnceLock::new(), verified: Mutex::new(vec![]) });
+        let tools = Arc::new(FakeTools { planner: planner.clone(), ffmpeg: ffmpeg.to_string_lossy().to_string(), verify_ok: o.verify_ok, registry: OnceLock::new(), verified: Mutex::new(vec![]), timeline: o.timeline.clone() });
         let tools2 = tools.clone();
         let devices = o.devices.clone();
         let resolved = Arc::new(Mutex::new(vec![]));
@@ -288,6 +291,8 @@ impl Harness {
             }));
             so.default_device = Some(Arc::new(move |_c: &str| default.clone()));
             so.encode_stall_ms = 60_000;
+            // (the lanes run as many CPU encodes at once as set, on any machine)
+            so.read_host = Arc::new(super::cpu_gate::roomy_host);
         }));
         let conv = Converter::open(ro).unwrap();
         let _ = tools2.registry.set(conv.registry.clone());

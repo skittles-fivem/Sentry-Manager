@@ -213,8 +213,10 @@ impl OpsCtx for CoreOps {
     }
     fn job_progress(&self, job: &str) -> Option<(f64, f64)> {
         let conv = self.srv()?.converter()?.clone();
-        let s = conv.runtime.service.get(job).ok()?;
-        Some(super::converter::job_progress(&s))
+        // (the job without copies of its clips: what job_progress reads of them, their counts,
+        // is what slim keeps; a 40,000-clip job was copied whole at every sample)
+        let s = conv.runtime.service.get_snap(job).ok()?;
+        Some(super::converter::job_progress(&super::converter::slim_snap(&s)))
     }
     fn request_rapl(&self) {
         if let Some(link) = self.state.supervisor.get() {

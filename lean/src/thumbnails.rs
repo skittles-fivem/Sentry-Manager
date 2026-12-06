@@ -238,16 +238,9 @@ impl Thumbnails {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let tmp = PathBuf::from(format!("{}.{}.tmp.jpg", out.to_string_lossy(), std::process::id()));
         let (clip, to) = (real.to_string_lossy(), tmp.to_string_lossy());
-        let tail = ["-frames:v", "1", "-vf", "scale=320:-2", "-q:v", "5", &to];
-        let head = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y"];
-        // (one decoding thread: ffmpeg otherwise starts one per CPU for a single frame, which on
-        // 16 CPUs took twice the memory and longer; several thumbnails run at once instead)
-        let input = ["-threads", "1", "-protocol_whitelist", "file", "-i", &clip];
-        let seek: Vec<&str> = head.iter().copied().chain(["-ss", "1"]).chain(input).chain(tail).collect();
-        if run(&self.ffmpeg, &seek) != 0 {
+        if run(&self.ffmpeg, &picture_args(&clip, &to, true)) != 0 {
             // very short clip: the first frame instead
-            let first: Vec<&str> = head.iter().copied().chain(input).chain(tail).collect();
-            if run(&self.ffmpeg, &first) != 0 {
+            if run(&self.ffmpeg, &picture_args(&clip, &to, false)) != 0 {
                 let _ = std::fs::remove_file(&tmp);
                 return Ok(false);
             }
@@ -259,6 +252,21 @@ impl Thumbnails {
         }
         Ok(true)
     }
+}
+
+/// The ffmpeg arguments of a card picture: the frame at one second (`seek`) or the first one,
+/// 320 wide.
+fn picture_args<'a>(clip: &'a str, to: &'a str, seek: bool) -> Vec<&'a str> {
+    // (one scaling thread: ffmpeg otherwise starts one per CPU to scale this one frame, each
+    // with its own buffers, about 1 MB a thread; the picture is the same)
+    let head = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-filter_threads", "1"];
+    // (one decoding thread: ffmpeg otherwise starts one per CPU for a single frame, which on
+    // 16 CPUs took twice the memory and longer; several thumbnails run at once instead)
+    let input = ["-threads", "1", "-protocol_whitelist", "file", "-i", clip];
+    // (and one encoding thread for the 320-wide JPEG, not one per CPU: the same bytes)
+    let tail = ["-frames:v", "1", "-vf", "scale=320:-2", "-threads", "1", "-q:v", "5", to];
+    let seek: &[&str] = if seek { &["-ss", "1"] } else { &[] };
+    head.iter().chain(seek).chain(&input).chain(&tail).copied().collect()
 }
 
 /// Stand-in tools for tests: they note when each run starts and ends.
@@ -298,6 +306,18 @@ pub(crate) mod fake {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_card_picture_runs_on_one_thread_to_decode_scale_and_encode() {
+        let a = picture_args("/c/a.mp4", "/t/x.jpg", true);
+        assert_eq!(
+            a.join(" "),
+            "-hide_banner -loglevel error -nostdin -y -filter_threads 1 -ss 1 -threads 1 -protocol_whitelist file -i /c/a.mp4 -frames:v 1 -vf scale=320:-2 -threads 1 -q:v 5 /t/x.jpg"
+        );
+        let first = picture_args("/c/a.mp4", "/t/x.jpg", false);
+        assert!(!first.contains(&"-ss"));
+        assert_eq!(first.len(), a.len() - 2);
+    }
 
     #[test]
     fn one_who_stops_waiting_gives_up_the_place_and_the_line_goes_on() {

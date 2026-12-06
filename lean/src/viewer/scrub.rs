@@ -32,6 +32,13 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// A keyframe sample larger than this is not read (a damaged sample table)
 const MAX_PICK_BYTES: u32 = 16 << 20;
 const SETTLE_MS: f64 = 2.0 * 60_000.0;
+/// What follows the filters in every grid's ffmpeg: one JPEG at -q:v 6, made with one encoder
+/// thread and one filter-graph thread. Left out, both counts follow every core the machine has
+/// (not the container's share), and each thread holds frames and tables of its own: about 3 MB
+/// more per ffmpeg on 4 cores, 10 to 20 MB on 32. The decoder is what takes the time; the scale
+/// to 240 pixels and the one JPEG are not measurably slower, and their output is the same at
+/// any thread count.
+const GRID_TAIL: [&str; 12] = ["-an", "-sn", "-dn", "-frames:v", "1", "-q:v", "6", "-threads", "1", "-filter_threads", "1", "-y"];
 
 /// A keyframe: (sample index, pts, duration, offset, size)
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -426,7 +433,7 @@ impl ScrubFrames {
             };
             let quick = gap <= 1.1;
             let vf_tile = format!("scale={FRAME_WIDTH}:-2,setsar=1,tile={COLS}x{ROWS}");
-            let tail = ["-an", "-sn", "-dn", "-frames:v", "1", "-q:v", "6", "-y"];
+            let tail = GRID_TAIL;
             let status = match plan.as_ref().filter(|p| quick && p.config.is_some() && !p.picks.is_empty()) {
                 Some(p) => {
                     let mut cmd = Command::new(&self.ffmpeg);
@@ -444,7 +451,9 @@ impl ScrubFrames {
                     let mut cmd = Command::new(&self.ffmpeg);
                     cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
                     if quick {
-                        cmd.args(["-skip_frame", "nokey"]);
+                        // (keyframes alone: each stands by itself, so frame threads only add a
+                        // decoder copy and frames in flight; slice threads are as fast or faster)
+                        cmd.args(["-skip_frame", "nokey", "-thread_type", "slice"]);
                     } else {
                         cmd.args(["-skip_loop_filter", "all"]);
                     }
@@ -897,6 +906,45 @@ mod tests {
         let began = Instant::now();
         for (i, a) in asks.into_iter().enumerate() {
             assert!(a.join().unwrap().is_some(), "ask {i} after {:?}", began.elapsed());
+        }
+    }
+
+    /// An ffmpeg that writes its arguments, one a line, to `log` and a byte to its output.
+    fn arg_logger(dir: &Path, log: &Path) -> String {
+        script(&dir.join("ffmpeg"), &format!("cat > /dev/null\nfor a; do echo \"$a\" >> '{0}'; last=$a; done\necho -- >> '{0}'\necho x > \"$last\"\n", log.display()))
+    }
+
+    #[test]
+    fn every_grid_is_encoded_and_filtered_on_one_thread() {
+        let dir = testkit::tmp("scrub-args");
+        let log = dir.join("args.log");
+        let ffmpeg = arg_logger(&dir, &log);
+        // keyframes every second for a clip the sample table cannot read (the decoder's own way)
+        let ffprobe = script(&dir.join("ffprobe"), "printf '0.0,K__\\n0.5,___\\n1.0,K__\\n'\n");
+        let frames = ScrubFrames::new(dir.join("scrub"), ffmpeg.clone(), Some(ffprobe), || 1);
+        let keyed = dir.join("2026-10-01_10-00-00-front.mp4");
+        testkit::clip(&keyed, 4, &vec![None; 16], 4);
+        let other = dir.join("2026-10-01_10-01-00-front.mp4");
+        std::fs::write(&other, b"not parsed: the probe decides").unwrap();
+        let sparse = dir.join("2026-10-01_10-02-00-front.mp4");
+        testkit::clip(&sparse, 4, &vec![None; 16], 8);
+        for clip in [&keyed, &other, &sparse] {
+            assert!(frames.get(clip, true, false, true).is_some());
+        }
+        let text = std::fs::read_to_string(&log).unwrap();
+        let runs: Vec<Vec<&str>> = text.split("--\n").filter(|r| !r.is_empty()).map(|r| r.lines().collect()).collect();
+        assert_eq!(runs.len(), 3);
+        assert!(runs[0].contains(&"pipe:0"), "the keyframes piped in: {:?}", runs[0]);
+        assert!(runs[1].windows(4).any(|w| w == ["-skip_frame", "nokey", "-thread_type", "slice"]), "{:?}", runs[1]);
+        assert!(runs[2].contains(&"-skip_loop_filter"), "{:?}", runs[2]);
+        assert!(!runs[0].contains(&"-thread_type") && !runs[2].contains(&"-thread_type"), "every frame decoded: frame threads as before");
+        for run in &runs {
+            let out = run.iter().position(|a| *a == "-vf").unwrap();
+            let after = &run[out + 2..run.len() - 1];
+            assert_eq!(after, &GRID_TAIL[..], "{run:?}");
+            // (the decoder's own count stays before the input)
+            let input = run.iter().position(|a| *a == "-i").unwrap();
+            assert_eq!(run[..input].iter().filter(|a| **a == "-threads").count(), 1, "{run:?}");
         }
     }
 

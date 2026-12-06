@@ -1,5 +1,5 @@
 // encoder.html: Sentry Studio's converter on a page of its own (the Encoder
-// tab of Sentry Six Manager). The converter controller is the same as in the
+// tab of Sentry Manager). The converter controller is the same as in the
 // viewer (scripts/features/footageConverter.js, driven through the same
 // element IDs); this page only starts it. Until the converter shows its last
 // job, its stylesheets and fonts have arrived and the manager's setup is done

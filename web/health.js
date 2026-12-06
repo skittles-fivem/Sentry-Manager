@@ -224,7 +224,7 @@ export function createHealthPage(el, { h24 = null } = {}) {
     const url = `${location.origin}/metrics`;
     $('[data-metrics]').innerHTML = d.enabled
       ? `<p><b>On.</b> ${token ? `Your token (shown once; keep it like a password):<br><code style="user-select:all">${esc(token)}</code></p>
-          <p class="sh-muted">Prometheus:</p><pre class="sh-log" style="max-height:none">- job_name: sentry-six-manager\n  scheme: ${esc(location.protocol.replace(':', ''))}\n  static_configs: [{ targets: ['${esc(location.host)}'] }]\n  authorization: { credentials: '${esc(token)}' }${location.protocol === 'https:' ? '\n  tls_config: { insecure_skip_verify: true }  # or the CA from Settings → Security' : ''}</pre>`
+          <p class="sh-muted">Prometheus:</p><pre class="sh-log" style="max-height:none">- job_name: sentry-manager\n  scheme: ${esc(location.protocol.replace(':', ''))}\n  static_configs: [{ targets: ['${esc(location.host)}'] }]\n  authorization: { credentials: '${esc(token)}' }${location.protocol === 'https:' ? '\n  tls_config: { insecure_skip_verify: true }  # or the CA from Settings → Security' : ''}</pre>`
         : `Scraped at <code>${esc(url)}</code> with the token made when it was turned on.</p>`}
         <div class="sh-row"><button type="button" class="sh-btn" data-metrics-on>New token</button><button type="button" class="sh-btn" data-metrics-off>Turn off</button></div>`
       : '<p class="sh-muted">Off.</p><div class="sh-row"><button type="button" class="sh-btn" data-metrics-on>Turn on…</button></div>';

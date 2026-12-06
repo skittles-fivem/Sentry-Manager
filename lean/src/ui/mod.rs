@@ -61,7 +61,7 @@ pub fn parse_cookies(header: &str) -> HashMap<String, String> {
 pub struct UiConfig {
     pub app_root: PathBuf,
     pub data: PathBuf,
-    /// DEFAULT_UI (sentry-six): the interface everyone gets until an admin chooses one; None for Original
+    /// DEFAULT_UI (sentry): the interface everyone gets until an admin chooses one; None for Original
     pub default_ui: Option<String>,
     /// APP_VERSION (named in the original interface's ui.json)
     pub app_version: String,
@@ -77,7 +77,7 @@ impl UiConfig {
     /// From the Node server's environment names.
     pub fn from_env(app_root: PathBuf, data: PathBuf) -> UiConfig {
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let ui = env("DEFAULT_UI").unwrap_or_else(|| "sentry-six".into()).trim().to_lowercase();
+        let ui = env("DEFAULT_UI").unwrap_or_else(|| "sentry".into()).trim().to_lowercase();
         let build = std::fs::read_to_string(app_root.join("BUILD_INFO.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
         let sha = build.as_ref().and_then(|b| b.get("sha")).filter(|s| js::truthy(s)).map(js::string);
         UiConfig {
@@ -593,7 +593,7 @@ impl Ui {
                 };
                 Response::builder()
                     .header(header::CONTENT_TYPE, "application/zip")
-                    .header(header::CONTENT_DISPOSITION, "attachment; filename=\"sentry-six-manager-interface.zip\"")
+                    .header(header::CONTENT_DISPOSITION, "attachment; filename=\"sentry-manager-interface.zip\"")
                     .header(header::CONTENT_LENGTH, zip.len())
                     .header(header::CACHE_CONTROL, "no-store")
                     .body(Body::from((*zip).clone()))

@@ -1,6 +1,6 @@
 # Aurora
 
-A complete interface pack for Sentry Six Manager, written from scratch (new HTML,
+A complete interface pack for Sentry Manager, written from scratch (new HTML,
 CSS and JavaScript; nothing from the built-in pages or from Studio). A night sky
 with slowly drifting northern lights sits behind a frosted-glass, spatial
 interface: glass windows float over the sky and a dock floats at the bottom.

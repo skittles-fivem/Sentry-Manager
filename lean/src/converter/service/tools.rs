@@ -136,13 +136,13 @@ pub fn inspect_recovery(m: &Manifest, cancel: &AtomicBool) -> CResult<Facts> {
     let replacing = m.state() == JobState::Replacing || recovery_from == Some(JobState::Replacing);
     let copying = m.state() == JobState::Copying || recovery_from == Some(JobState::Copying);
     // item.ownedPaths || manifest.ownedPaths || {}
-    let owned = item.and_then(|i| i.get("ownedPaths")).filter(|v| v.is_object()).or_else(|| m.get("ownedPaths").filter(|v| v.is_object()));
-    let path_of = |k: &str| owned.and_then(|o| o.get(k)).and_then(Value::as_str).map(str::to_string);
+    let owned = item.and_then(|i| i.get("ownedPaths")).filter(|v| v.is_object()).or_else(|| m.get("ownedPaths").filter(|v| v.is_object()).cloned());
+    let path_of = |k: &str| owned.as_ref().and_then(|o| o.get(k)).and_then(Value::as_str).map(str::to_string);
     let config = m.config();
     let separate_final = if config["outputMode"] == "replace" {
         None
     } else {
-        match (config.get("destinationRoot").and_then(Value::as_str), item.and_then(|i| i.str("relativePath"))) {
+        match (config.get("destinationRoot").and_then(Value::as_str), item.and_then(|i| i.str("relativePath")).as_deref()) {
             (Some(d), Some(rel)) if !d.is_empty() && !rel.is_empty() => {
                 let mut p = super::super::owned::resolve(Path::new(d));
                 for part in rel.split('/') {
@@ -156,9 +156,9 @@ pub fn inspect_recovery(m: &Manifest, cancel: &AtomicBool) -> CResult<Facts> {
     let artifact: Option<Artifact> = item
         .and_then(|i| i.get("publicationArtifact"))
         .filter(|v| v.is_object())
-        .or_else(|| m.get("publicationArtifact").filter(|v| v.is_object()))
-        .and_then(|v| serde_json::from_value(v.clone()).ok());
-    let source = item.and_then(|i| i.str("sourcePath")).map(str::to_string);
+        .or_else(|| m.get("publicationArtifact").filter(|v| v.is_object()).cloned())
+        .and_then(|v| serde_json::from_value(v).ok());
+    let source = item.and_then(|i| i.str("sourcePath"));
     let (rc, ec, dp, rb) = (path_of("replacementCandidate"), path_of("encodedCandidate"), path_of("destinationPartial"), path_of("replacementBackup"));
     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(CError::code("CANCELLED"));

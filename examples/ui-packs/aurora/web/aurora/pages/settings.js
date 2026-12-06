@@ -34,7 +34,7 @@ export default {
     const sub = params[1] || null;
     let dead = false;
     let inner = null; // the Nodes page, when that section shows
-    if (section === 'nodes') document.title = 'Nodes · Settings · Sentry Six Manager';
+    if (section === 'nodes') document.title = 'Nodes · Settings · Sentry Manager';
     body.innerHTML = `<div class="set-layout"><nav class="set-nav" aria-label="Settings sections">${shown.map(([k, label, ico]) => `<a href="#/settings/${k}" class="${k === section ? 'on' : ''}"${k === section ? ' aria-current="page"' : ''}>${icon(ico)}${label}</a>`).join('')}</nav><div id="set-body"><p class="loading">Loading…</p></div></div>`;
     const box = $('#set-body', body);
     const draw = async () => {
@@ -176,7 +176,7 @@ async function vehicles(box, sub) {
     } catch (x) { toast(x.message, 'bad'); }
   });
   $('#veh-del', form)?.addEventListener('click', async () => {
-    if (!(await confirmDialog({ title: `Remove ${editing.name}?`, body: '<p>Sentry Six Manager forgets the vehicle and disconnects its share. No footage is deleted.</p>', ok: 'Remove', danger: true }))) return;
+    if (!(await confirmDialog({ title: `Remove ${editing.name}?`, body: '<p>Sentry Manager forgets the vehicle and disconnects its share. No footage is deleted.</p>', ok: 'Remove', danger: true }))) return;
     try {
       await api(`/api/vehicles/${encodeURIComponent(editing.id)}`, { method: 'DELETE' });
       await loadVehicles();
@@ -241,7 +241,7 @@ async function iface(box) {
     <section class="panel"><div class="panel-head"><h2>Clock</h2><span class="muted small">for everyone</span></div>
       <label class="check" style="margin-top:6px"><input type="checkbox" id="clock24"${clockPref.h24 ? ' checked' : ''}> 24-hour clock (otherwise times read like 3:10 PM)</label></section>
     <section class="panel"><div class="panel-head"><h2>Interface</h2></div>
-      <p class="lead">How Sentry Six Manager looks and works for everyone who signs in. <b>Sentry Six</b> is the main interface; the others come with the app or were uploaded.</p>
+      <p class="lead">How Sentry Manager looks and works for everyone who signs in. <b>Sentry</b> is the main interface; the others come with the app or were uploaded.</p>
       ${ui.original ? `<div class="note warn" style="margin-top:12px">This browser shows the original interface because you opened <span class="mono">/original</span>${ui.active ? `; everyone else sees <b>${esc(ui.packs.find((x) => x.id === ui.active)?.name || '')}</b>` : ''}. <div class="actions start"><a class="btn sm" href="/original?off=1">Show the chosen interface</a></div></div>` : ''}
       <label class="field" style="margin-top:16px;max-width:420px">Interface for everyone<select class="input" id="ui-pick">${ui.packs.map((x) => `<option value="${esc(x.id)}"${x.id === ui.active ? ' selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>
       <div style="margin-top:16px">${ui.packs.map((x) => `<div class="pack-row"><div style="min-width:0"><b>${esc(x.name)}</b>${x.id === ui.active ? ' <span class="chip green">In use</span>' : ''}${x.description ? `<br><span class="muted small">${esc(x.description)}</span>` : ''}<br><span class="muted tiny">${x.author ? `by ${esc(x.author)} · ` : ''}${(x.replaces || []).map((k) => (k === 'web' ? 'pages' : 'Viewer and Encoder')).join(', ')} · ${x.files} files${x.builtin ? ' · built in' : ` · uploaded ${esc(day(x.uploadedAt))}`}</span></div>
@@ -325,11 +325,13 @@ async function updates(box) {
   const l = u.latest;
   const behind = u.updateAvailable && behindText(u);
   box.innerHTML = `<section class="panel"><div class="panel-head"><h2>Updates</h2>${u.updateAvailable ? '<span class="chip green">Update available</span>' : ''}</div>
-    <p class="lead">${!u.enabled ? (u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how} where you set up Sentry Six Manager.` : 'This copy was built from source. To update it, build the image again from the new code.') : `Updates come as a new image: run ${how} where you set up Sentry Six Manager. Settings, footage and the Recycle Bin stay as they are.`}</p>
+    <p class="lead">${!u.enabled ? (u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how} where you set up Sentry Manager.` : 'This copy was built from source. To update it, build the image again from the new code.') : `Updates come as a new image: run ${how} where you set up Sentry Manager. Settings, footage and the Recycle Bin stay as they are.`}</p>
     ${behind ? `<p><b>${esc(behind)}.</b></p>` : ''}
     <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd>
       ${u.enabled ? `<dt>Newest</dt><dd>${l ? `<span class="mono"${latestTip(l) ? ` title="${esc(latestTip(l))}"` : ''}>${esc(latestText(l))}</span>` : u.error ? esc(u.error) : 'not checked yet'}${u.checkedAt ? ` <span class="muted">(checked ${esc(whenFull(u.checkedAt))})</span>` : ''}</dd>` : ''}</dl>
-    ${u.enabled ? `<div class="actions start"><button class="btn" type="button" id="upd">${icon('refresh')} Check now</button></div>` : ''}</section>`;
+    <div class="actions start">${u.enabled ? `<button class="btn" type="button" id="upd">${icon('refresh')} Check now</button>` : ''}<button class="btn" type="button" id="changelog">${icon('sparkle')} Changelog</button></div></section>`;
+  // every build's changes, any time (../whatsnew.js)
+  $('#changelog', box).addEventListener('click', () => import('../whatsnew.js').then((w) => w.showWhatsNew(null, { all: true })).catch((err) => toast(err.message, 'bad')));
   $('#upd', box)?.addEventListener('click', async (e) => {
     e.target.disabled = true;
     try {
@@ -355,7 +357,7 @@ async function security(box) {
   else if (tls.error) html += `<dt>Certificate</dt><dd>${esc(tls.error)}</dd></dl>`;
   else {
     html += `<dt>Certificate fingerprint</dt><dd class="mono small">${fp(tls.certificate?.fingerprint)}</dd>
-      <dt>Certificate</dt><dd>Sentry Six Manager’s own · until ${esc(tls.certificate?.validTo || '?')}, then renews by itself</dd>
+      <dt>Certificate</dt><dd>Sentry Manager’s own · until ${esc(tls.certificate?.validTo || '?')}, then renews by itself</dd>
       <dt>Covers</dt><dd>${esc((tls.hostnames || []).join(', '))}</dd>
       <dt>Certificate authority</dt><dd>until ${esc(tls.ca?.validTo || '?')} · <span class="mono small">${fp(tls.ca?.fingerprint)}</span></dd></dl>
       <p class="lead" style="margin-top:14px">Each device shows the browser’s certificate warning once; continue past it and the device remembers. To be sure it is this server, compare the fingerprint above with the browser’s certificate details or the container log. If a device that continued before warns again and nothing changed here, don’t continue. No warning at all: install the certificate authority below (compare its fingerprint first).</p>

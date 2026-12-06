@@ -289,7 +289,7 @@ until it stops. A parked, sleeping car never warns. A car whose archive leaves
 RecentClips out (its Sentry and Saved clips go on arriving long after its last
 Recent clip) is not checked for missing drives; one whose archive stopped
 altogether is. CAN logs that line up with the footage a whole number of hours
-away (the car's time zone set wrongly in Sentry Six Manager, a road trip into
+away (the car's time zone set wrongly in Sentry Manager, a road trip into
 another zone) are not taken as missing footage; check the car's time zone. A
 CAN Bridge key not mapped to a car counts for the only car once some of its
 drives have matched that car's footage.
@@ -358,7 +358,7 @@ and each marked stretch in words, for example "8:40–8:49 AM: The car wrote
 these clips, but Sentry USB didn't keep or upload them." **Unknown** minutes
 are ones the list can't speak for (Sentry USB was off or restarting, or the
 list doesn't cover that time yet); they are only counted, never a warning.
-Clips you deleted for good in Sentry Six Manager (emptying the Recycle Bin,
+Clips you deleted for good in Sentry Manager (emptying the Recycle Bin,
 or a policy) are never "Pi missed": they show only as a neutral **Deleted in
 Manager** count. Parked time, Sentry Mode included, is never marked. Details:
 [Sentry USB](sentry-usb.md#what-the-car-wrote-car-filestsv).

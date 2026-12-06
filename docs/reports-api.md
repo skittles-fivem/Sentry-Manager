@@ -2,7 +2,7 @@
 
 [← Back to the README](../README.md)
 
-Sentry Six Manager can send feedback and diagnostics to its developers.
+Sentry Manager can send feedback and diagnostics to its developers.
 **It is opt-in only**: nothing is sent unless an admin turns on *Share
 diagnostics with the developers* (Settings → Help & feedback, or the same
 box on the first-start page, unticked by default: `POST /api/auth/setup`

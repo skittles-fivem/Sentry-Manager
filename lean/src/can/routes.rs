@@ -1383,7 +1383,7 @@ impl Can {
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .header(header::CONTENT_LENGTH, zip.len())
             .header(header::CACHE_CONTROL, "no-store")
-            .header(header::CONTENT_DISPOSITION, attachment("Sentry Six CAN Stats.streamDeckPlugin"))
+            .header(header::CONTENT_DISPOSITION, attachment("Sentry Manager CAN Stats.streamDeckPlugin"))
             .body(Body::from(zip))
             .unwrap())
     }
@@ -1701,7 +1701,7 @@ impl Can {
                             return false;
                         }
                     }
-                    let note = format!("\n# Sentry Six Manager: cut here: this bundle holds at most {} bytes of this log's candump text; download the log alone (\"candump .log\") for all of it\n", max);
+                    let note = format!("\n# Sentry Manager: cut here: this bundle holds at most {} bytes of this log's candump text; download the log alone (\"candump .log\") for all of it\n", max);
                     if let Err(e) = put(note.as_bytes()) {
                         err = Some(e);
                     }
@@ -1726,13 +1726,13 @@ impl Can {
         match r {
             Ok(()) => {
                 if let Some(t) = found.truncated {
-                    put(format!("\n# Sentry Six Manager: this log ends early: {}\n", t.replace(['\r', '\n'], " ")).as_bytes())?;
+                    put(format!("\n# Sentry Manager: this log ends early: {}\n", t.replace(['\r', '\n'], " ")).as_bytes())?;
                 }
             }
             // (the decoder stayed busy with another download: the bundle goes on without this text)
-            Err(e) if e.busy => put(b"\n# Sentry Six Manager: skipped: the columns decoder was busy with another download; download this log alone (\"candump .log\") for its candump text\n")?,
+            Err(e) if e.busy => put(b"\n# Sentry Manager: skipped: the columns decoder was busy with another download; download this log alone (\"candump .log\") for its candump text\n")?,
             Err(e) if e.retry => return Err(std::io::Error::other(e.message)),
-            Err(e) => put(format!("\n# Sentry Six Manager: could not read this log as candump text: {}\n", e.message.replace(['\r', '\n'], " ")).as_bytes())?,
+            Err(e) => put(format!("\n# Sentry Manager: could not read this log as candump text: {}\n", e.message.replace(['\r', '\n'], " ")).as_bytes())?,
         }
         Ok(())
     }
@@ -1771,7 +1771,7 @@ impl Can {
                     if let Some(t) = tx.take() {
                         let _ = t.send(Err(e));
                     } else if !e.retry {
-                        let _ = w.write_all(format!("\n# Sentry Six Manager: could not read this log as candump text: {}\n", e.message.replace(['\r', '\n'], " ")).as_bytes());
+                        let _ = w.write_all(format!("\n# Sentry Manager: could not read this log as candump text: {}\n", e.message.replace(['\r', '\n'], " ")).as_bytes());
                     }
                 }
                 Ok(()) => {
@@ -1782,7 +1782,7 @@ impl Can {
                         }
                     } else if failed.is_none() {
                         if let Some(t) = found.truncated {
-                            let _ = w.write_all(format!("\n# Sentry Six Manager: this log ends early: {}\n", t.replace(['\r', '\n'], " ")).as_bytes());
+                            let _ = w.write_all(format!("\n# Sentry Manager: this log ends early: {}\n", t.replace(['\r', '\n'], " ")).as_bytes());
                         }
                     }
                 }
@@ -1898,7 +1898,7 @@ impl Can {
                         Ok((f, len)) => (None, zip::Source::Sized(len, Box::new(f))),
                         Err(e) => {
                             gone.lock().unwrap().push(name.clone());
-                            (Some(format!("{entry}.missing.txt")), zip::Source::Data(format!("Sentry Six Manager: {name} was deleted while this bundle was being made ({e}), so it is not in it.\n").into_bytes()))
+                            (Some(format!("{entry}.missing.txt")), zip::Source::Data(format!("Sentry Manager: {name} was deleted while this bundle was being made ({e}), so it is not in it.\n").into_bytes()))
                         }
                     })),
                 });
@@ -1993,7 +1993,7 @@ impl Can {
             let v = json!({
                 "vehicleKey": k3, "from": iso_of(from), "to": iso_of(to), "madeAt": iso_of(util::now_ms()), "logs": manifest,
                 "ids": { "count": list.len(), "unknown": list.iter().filter(|e| e.name.is_none()).count() },
-                "note": format!("The .log.xz files are exactly as the CAN Bridge uploaded them and signed them (xz; \"format\" says which: canbridge-candump-xz/1 is candump text, canbridge-columns-xz/2 the same lines as columns, which only Sentry Six Manager and the CAN Bridge's tools/columns-to-candump.js read).{} ids.csv is every CAN id seen in the range, from the index (frames per minute); \"unknown\" ones are not in the DBC set this server decodes the car with (its model's: model3dbc with opendbc's and the firmware overrides for a Model 3/Y, docs/can-bridge-api.md).", if with_text { " Each .log beside it is that log as candump text, made from it for this download (not signed: check the .log.xz)." } else { "" })
+                "note": format!("The .log.xz files are exactly as the CAN Bridge uploaded them and signed them (xz; \"format\" says which: canbridge-candump-xz/1 is candump text, canbridge-columns-xz/2 the same lines as columns, which only Sentry Manager and the CAN Bridge's tools/columns-to-candump.js read).{} ids.csv is every CAN id seen in the range, from the index (frames per minute); \"unknown\" ones are not in the DBC set this server decodes the car with (its model's: model3dbc with opendbc's and the firmware overrides for a Model 3/Y, docs/can-bridge-api.md).", if with_text { " Each .log beside it is that log as candump text, made from it for this download (not signed: check the .log.xz)." } else { "" })
             });
             format!("{}\n", json::pretty(&v)).into_bytes()
         };

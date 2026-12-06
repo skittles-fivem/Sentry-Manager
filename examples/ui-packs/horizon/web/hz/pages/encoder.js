@@ -3,6 +3,7 @@
 // Everything goes through /api/converter/invoke/* and /api/converter/events.
 import '/web/vehicleEncoding.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
+import { cpuLimitLine } from '/web/cpuLimits.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import { h, ico, api, conv, app, car, carRoot, size, perSec, pc, fixed, count, span, stampFull, watt, wh, cash, ok, toast, ask, act, local, segs, onSegs, pill, bar, panelHead, bus, debounce, CLIENT, liveDraw } from '../core.js';
 import { dial, setDial, ring, setRing } from '../gauges.js';
@@ -54,6 +55,7 @@ export default {
     let price = null;
     let power = null; // /api/stats power (with nodes: every server's)
     let devices = [];
+    let devAnswer = null; // the devices answer (cpuLimits: CPU encodes at once here)
     let caps = {};
     let auto = null;
     let outRoots = [];
@@ -247,10 +249,10 @@ export default {
         if (Array.isArray(lanes) && lanes.length) {
           const all = devices.length ? devices : lanes.map((l) => ({ id: l.device, name: l.device }));
           const running = jobLanes(all, lanes);
-          ctl = `<div class="live-ctl"><span class="small dim">Conversions at once per device, for the running job</span>${laneFields(all, 'live', (d) => running.get(d.id) ?? 0)}<div class="row"><button class="btn go sm" type="button" id="e-lanes">Apply</button></div></div>`;
+          ctl = `<div class="live-ctl"><span class="small dim">Conversions at once per device, for the running job</span>${laneFields(all, 'live', (d) => running.get(d.id) ?? 0)}<div class="row"><button class="btn go sm" type="button" id="e-lanes">Apply</button></div>${liveCpu(s)}</div>`;
         } else {
           const cc = s.config?.concurrency || enc?.concurrency || 1;
-          ctl = `<div class="live-ctl"><span class="small dim">Cylinders firing (conversions at once), for the running job</span><div class="row"><button class="btn icon" type="button" data-cc="-1" aria-label="Fewer at once (−)">${ico('minus')}</button><output class="cc num" id="e-cc" aria-live="polite">${cc}</output><button class="btn icon" type="button" data-cc="1" aria-label="More at once (+)">${ico('plus')}</button></div></div>`;
+          ctl = `<div class="live-ctl"><span class="small dim">Cylinders firing (conversions at once), for the running job</span><div class="row"><button class="btn icon" type="button" data-cc="-1" aria-label="Fewer at once (−)">${ico('minus')}</button><output class="cc num" id="e-cc" aria-live="polite">${cc}</output><button class="btn icon" type="button" data-cc="1" aria-label="More at once (+)">${ico('plus')}</button></div>${liveCpu(s)}</div>`;
         }
       }
       const blocks = (devs.length ? devs : ws.length ? [{ name: 'CPU', workers: ws.length }] : []).map((d) => {
@@ -387,15 +389,16 @@ export default {
           <div class="fld">Clip groups, in order<ol class="grouplist">${form.groupOrder.map((g, i) => `<li><label class="chk"><input type="checkbox" name="g-${g}"${form.groups.includes(g) ? ' checked' : ''}> ${h(g)}</label><span class="row"><button class="btn icon ghost" type="button" data-up="${g}" aria-label="Move ${g} up"${i ? '' : ' disabled'}>${ico('up')}</button><button class="btn icon ghost" type="button" data-down="${g}" aria-label="Move ${g} down"${i < 2 ? '' : ' disabled'}>${ico('down')}</button></span></li>`).join('')}</ol></div>
           ${multi ? `<div class="fld">Conversions at once per device${laneFields(devices, 'next', laneNext)}</div>`
             : `<label class="fld">Conversions at once<input class="in num" type="number" inputmode="numeric" name="concurrency" min="1" max="64" value="${h(form.concurrency)}"></label>`}
+          <p class="hint cpu-limit" id="e-cpulimit" role="status" hidden></p>
           <button class="btn go wide" type="submit" id="e-start"${busyJob ? ' disabled' : ''}>${ico('play')}Start the engine</button>
           <p class="hint" id="e-startnote" role="status"${busyJob ? '' : ' hidden'}>${h(busyNote())}</p>
         </fieldset>`;
       const f = $('#e-form');
-      onSegs(f, 'codec', (x) => { form.codec = x; save(); });
+      onSegs(f, 'codec', (x) => { form.codec = x; save(); cpuNote(); });
       onSegs(f, 'outputMode', (x) => { form.outputMode = x; f.querySelectorAll('[data-out]').forEach((n) => { n.hidden = n.dataset.out !== x; }); save(); });
       onSegs(f, 'verifyMode', (x) => { form.verifyMode = x; save(); });
       if (f.profileId) {
-        f.profileId.onchange = () => { form.profileId = f.profileId.value; f.querySelectorAll('[data-show]').forEach((n) => { n.hidden = n.dataset.show !== form.profileId; }); f.querySelectorAll('[data-sized]').forEach((n) => { n.hidden = ['custom', 'quality'].includes(form.profileId); }); f.querySelectorAll('[data-unsized]').forEach((n) => { n.hidden = !['custom', 'quality'].includes(form.profileId); }); save(); };
+        f.profileId.onchange = () => { form.profileId = f.profileId.value; f.querySelectorAll('[data-show]').forEach((n) => { n.hidden = n.dataset.show !== form.profileId; }); f.querySelectorAll('[data-sized]').forEach((n) => { n.hidden = ['custom', 'quality'].includes(form.profileId); }); f.querySelectorAll('[data-unsized]').forEach((n) => { n.hidden = !['custom', 'quality'].includes(form.profileId); }); save(); cpuNote(); };
         f.keepOffTarget.onchange = () => { form.keepOffTarget = f.keepOffTarget.checked; save(); };
         f.keepLarger.onchange = () => { form.keepLarger = f.keepLarger.checked; save(); };
         f.vehicle.onchange = () => { form.vehicle = f.vehicle.value; form.dest = ''; save(); drawForm(); drawAuto(); };
@@ -412,9 +415,10 @@ export default {
           f.querySelector(`[data-${b.dataset.up ? 'up' : 'down'}="${g}"]`)?.focus();
         };
       });
-      f.oninput = () => { read(); save(); groupTotals(f); };
+      f.oninput = () => { read(); save(); groupTotals(f); cpuNote(); };
       wireGroups(f, groupMem);
       showSaved(veh);
+      cpuNote();
     }
     // the vehicle's saved settings (Encoding per vehicle) in one line;
     // "Load these" fills the sheet, nothing changes by itself
@@ -452,6 +456,20 @@ export default {
       });
     }
     const save = () => local.set('enc.form', form);
+    // under "Conversions at once": fewer CPU encodes run at once here than set, and why
+    function cpuNote() {
+      const n = $('#e-cpulimit');
+      if (!n) return;
+      const lanes = devices.length > 1 ? devices.map((d) => ({ device: d.id, concurrency: laneNext(d) })) : null;
+      const line = cpuLimitLine(devAnswer, { codec: form.codec, profileId: form.profileId, concurrency: form.concurrency, lanes });
+      n.textContent = line;
+      n.hidden = !line;
+    }
+    // the running job: fewer CPU encodes at once than set, and why
+    const liveCpu = (s) => {
+      const line = cpuLimitLine(devAnswer, { codec: s.config?.codec, profileId: s.config?.profileId, concurrency: s.config?.concurrency, lanes: s.config?.lanes });
+      return line ? `<span class="hint cpu-limit">${h(line)}</span>` : '';
+    };
     function read() {
       const f = $('#e-form');
       if (!f.vehicle) return;
@@ -691,6 +709,7 @@ export default {
     // ---------- start ----------
     const [d, c, a, st] = await Promise.all([call('devices'), call('getCapabilities'), call('getAuto'), api('/api/stats').catch(() => ({}))]);
     devices = d.ok ? d.value?.devices || [] : [];
+    devAnswer = d.ok ? d.value : null;
     caps = c.ok ? c.value || {} : {};
     auto = a.ok ? a.value : null;
     const dataVol = (st?.filesystems || []).find((x) => !x.vehicle)?.path;

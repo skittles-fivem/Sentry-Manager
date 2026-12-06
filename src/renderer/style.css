@@ -5247,6 +5247,11 @@ body>.dashboard-vis-compact.draggable:not(.fixed-to-camera) {
     color: var(--success-color);
 }
 
+.changelog-item-type.security {
+    background: rgba(251, 191, 36, 0.25);
+    color: var(--amber-color);
+}
+
 /* Update Progress */
 .update-progress {
     margin-top: 16px;

@@ -2,6 +2,7 @@
 // the /api/converter/events stream. Per-lane throughput comes from /api/stats.
 import '/web/vehicleEncoding.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
+import { cpuLimitLine } from '/web/cpuLimits.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import { esc, api, invoke, state, current, sourceOf, bytes, rate, pct, num, dur, energy, watts, money, icon, toast, confirmDialog, busy, store, fin, plural, isoish, debounce, bus, CLIENT_ID, liveDraw } from '../core.js';
 import { split, seg, wireSeg, meter, chip, empty } from '../ui.js';
@@ -53,6 +54,7 @@ export default {
     let price = null;
     let power = null; // /api/stats power (with nodes: every server's)
     let devices = [];
+    let devAnswer = null; // the devices answer (cpuLimits: CPU encodes at once here)
     let caps = {};
     let auto = null;
     let ctx = { outputRoots: [] };
@@ -241,10 +243,10 @@ export default {
         if (Array.isArray(lanesCfg) && lanesCfg.length) {
           const all = devices.length ? devices : lanesCfg.map((l) => ({ id: l.device, name: l.device }));
           const running = jobLanes(all, lanesCfg);
-          ctl = `<div class="live-ctl"><span class="small muted">Conversions at once per device</span><div class="lanes-in live-lanes">${laneFields(all, 'live', (d) => running.get(d.id) ?? 0)}</div><button class="btn sm primary" type="button" id="lanes-apply">Apply</button></div>`;
+          ctl = `<div class="live-ctl"><span class="small muted">Conversions at once per device</span><div class="lanes-in live-lanes">${laneFields(all, 'live', (d) => running.get(d.id) ?? 0)}</div><button class="btn sm primary" type="button" id="lanes-apply">Apply</button>${liveCpu(s)}</div>`;
         } else {
           const cc = s.config?.concurrency || enc?.concurrency || 1;
-          ctl = `<div class="live-ctl"><span class="small muted">Conversions at once</span><div class="stepper-row"><button class="btn icon" type="button" data-cc="-1" aria-label="Fewer at once (−)">−</button><output class="num big-out" id="cc-out">${cc}</output><button class="btn icon" type="button" data-cc="1" aria-label="More at once (+)">+</button></div><span class="faint small">applies to the running job at once</span></div>`;
+          ctl = `<div class="live-ctl"><span class="small muted">Conversions at once</span><div class="stepper-row"><button class="btn icon" type="button" data-cc="-1" aria-label="Fewer at once (−)">−</button><output class="num big-out" id="cc-out">${cc}</output><button class="btn icon" type="button" data-cc="1" aria-label="More at once (+)">+</button></div><span class="faint small">applies to the running job at once</span>${liveCpu(s)}</div>`;
         }
       }
       const box = $('#enc-lanes');
@@ -266,6 +268,11 @@ export default {
         toast('Lanes changed for the running job.');
       }));
     }
+    // the running job: fewer CPU encodes at once than set, and why
+    const liveCpu = (s) => {
+      const line = cpuLimitLine(devAnswer, { codec: s.config?.codec, profileId: s.config?.profileId, concurrency: s.config?.concurrency, lanes: s.config?.lanes });
+      return line ? `<span class="faint small cpu-limit">${esc(line)}</span>` : '';
+    };
     let ccPending = null;
     function changeConcurrency(d) {
       if (!snap || !ACTIVE.has(snap.state) || snap.config?.lanes?.length) return;
@@ -360,11 +367,12 @@ export default {
             <ol class="grouplist">${form.groupOrder.map((g, i) => `<li><label class="check"><input type="checkbox" name="g-${g}"${form.groups.includes(g) ? ' checked' : ''}> ${esc(g)}</label><span><button class="btn sm icon" type="button" data-gup="${g}" aria-label="Move ${g} up"${i ? '' : ' disabled'}>${icon('up')}</button><button class="btn sm icon" type="button" data-gdown="${g}" aria-label="Move ${g} down"${i < 2 ? '' : ' disabled'}>${icon('down')}</button></span></li>`).join('')}</ol></div>
           ${lanesMode ? `<div class="field">Conversions at once per device<div class="lanes-in">${laneFields(devices, 'next', laneNext)}</div></div>`
             : `<label class="field">Conversions at once<input class="input num" type="number" name="concurrency" min="1" max="64" value="${esc(form.concurrency)}"></label>`}
+          <p class="faint small cpu-limit" id="enc-cpulimit" role="status" hidden></p>
           <div class="row-actions"><button class="btn primary" type="submit" id="enc-start"${busyJob ? ' disabled' : ''}>${icon('play')}Start conversion</button></div>
           <p class="faint small" id="enc-startnote" role="status"${busyJob ? '' : ' hidden'}>${esc(busyNote())}</p>
         </fieldset>`;
       const f = $('#enc-form');
-      wireSeg(f, 'codec', (x) => { form.codec = x; save(); });
+      wireSeg(f, 'codec', (x) => { form.codec = x; save(); cpuNote(); });
       wireSeg(f, 'outputMode', (x) => {
         form.outputMode = x;
         f.querySelectorAll('[data-out]').forEach((n) => { n.hidden = n.dataset.out !== x; });
@@ -377,6 +385,7 @@ export default {
         f.querySelectorAll('[data-sized]').forEach((n) => { n.hidden = ['custom', 'quality'].includes(form.profileId); });
         f.querySelectorAll('[data-unsized]').forEach((n) => { n.hidden = !['custom', 'quality'].includes(form.profileId); });
         save();
+        cpuNote();
       };
       f.keepOffTarget.onchange = () => { form.keepOffTarget = f.keepOffTarget.checked; save(); };
       f.keepLarger.onchange = () => { form.keepLarger = f.keepLarger.checked; save(); };
@@ -392,8 +401,9 @@ export default {
           drawForm();
         };
       });
-      f.oninput = () => { readForm(); save(); groupTotals(f); };
+      f.oninput = () => { readForm(); save(); groupTotals(f); cpuNote(); };
       wireGroups(f, groupMem);
+      cpuNote();
       showSaved(veh);
     }
     // the vehicle's saved settings (Encoding per vehicle) in one line;
@@ -455,6 +465,15 @@ export default {
       });
     }
     function save() { store.set('enc:form', form); }
+    // under "Conversions at once": fewer CPU encodes run at once here than set, and why
+    function cpuNote() {
+      const n = $('#enc-cpulimit');
+      if (!n) return;
+      const lanes = devices.length > 1 ? devices.map((d) => ({ device: d.id, concurrency: laneNext(d) })) : null;
+      const line = cpuLimitLine(devAnswer, { codec: form.codec, profileId: form.profileId, concurrency: form.concurrency, lanes });
+      n.textContent = line;
+      n.hidden = !line;
+    }
     function readForm() {
       const f = $('#enc-form');
       if (!f.vehicle) return;
@@ -722,6 +741,7 @@ export default {
     // ---------- start ----------
     const [d, c, a, x] = await Promise.all([invoke('devices'), invoke('getCapabilities'), invoke('getAuto'), api('/api/stats').catch(() => ({}))]);
     devices = d.ok ? d.value?.devices || [] : [];
+    devAnswer = d.ok ? d.value : null;
     caps = c.ok ? c.value || {} : {};
     auto = a.ok ? a.value : null;
     const dataVol = (x?.filesystems || []).find((f) => !f.vehicle)?.path;

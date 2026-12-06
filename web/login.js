@@ -19,13 +19,18 @@
   if (location.protocol !== 'https:') $('insecure').hidden = false;
   if (me.fingerprint) {
     // a line may break after each colon, never inside a byte
-    $('fingerprint').querySelector('.mono').replaceChildren(...me.fingerprint.split(':').flatMap((part, n) => (n ? [':', document.createElement('wbr'), part] : [part])));
+    const wrap = (fp) => fp.split(':').flatMap((part, n) => (n ? [':', document.createElement('wbr'), part] : [part]));
+    $('fingerprint').querySelector('.mono').replaceChildren(...wrap(me.fingerprint));
+    if (me.pqFingerprint) {
+      $('pq-fingerprint').querySelector('.mono').replaceChildren(...wrap(me.pqFingerprint));
+      $('pq-fingerprint').hidden = false;
+    }
     $('fingerprint').hidden = false;
   }
   const setup = me.needsSetup;
   if (setup) {
     $('title').textContent = 'Create your account';
-    $('lead').textContent = 'This is the first start. Enter the setup code from the container log, then choose the user name and password that protect this Sentry Six Manager.';
+    $('lead').textContent = 'This is the first start. Enter the setup code from the container log, then choose the user name and password that protect this Sentry Manager.';
     $('confirm-row').hidden = false;
     $('code-row').hidden = false;
     $('submit').textContent = 'Create account';
@@ -60,6 +65,6 @@
     $('submit').disabled = false;
     if (res && res.ok) return location.replace(safeNext);
     const data = res ? await res.json().catch(() => ({})) : {};
-    $('err').textContent = data.error || 'Could not reach Sentry Six Manager.';
+    $('err').textContent = data.error || 'Could not reach Sentry Manager.';
   });
 })();

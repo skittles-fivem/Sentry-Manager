@@ -644,9 +644,26 @@ where
 pub fn reload_tls(state: &AppState) -> Result<(), String> {
     let Some(tls) = &state.tls else { return Ok(()) };
     let m = tls.load()?;
-    let cfg = super::tls::server_config(&m, true)?;
+    let cfg = serving_config(state, m)?;
     *state.tls_config.write().unwrap() = Some(cfg);
     Ok(())
+}
+
+/// The setting (Settings > Security) that serves the post-quantum certificate to
+/// the clients that can check it. Off until the owner turns it on: a device that
+/// trusts only the classic CA would otherwise warn in Chrome 150+.
+pub const PQ_SETTING: &str = "tlsPostQuantum";
+
+pub fn pq_on(state: &AppState) -> bool {
+    matches!(state.setting(PQ_SETTING), Ok(Some(serde_json::Value::Bool(true))))
+}
+
+/// The TLS settings for this key and certificate, with the post-quantum twin only while it is on.
+pub fn serving_config(state: &AppState, mut m: super::tls::Material) -> Result<std::sync::Arc<rustls::ServerConfig>, String> {
+    if !pq_on(state) {
+        m.pq = None;
+    }
+    super::tls::server_config(&m, true)
 }
 
 /// Connections open on the web port in all (more than a household's devices ever need),
@@ -743,7 +760,7 @@ pub async fn serve(state: Arc<AppState>) -> std::io::Result<()> {
     let port = state.config.port;
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     if state.tls.is_none() {
-        state.log.warn(format!("Sentry Six Manager on http://{host}:{port} WITHOUT HTTPS (TLS_MODE=off): only use this behind a reverse proxy that does HTTPS."));
+        state.log.warn(format!("Sentry Manager on http://{host}:{port} WITHOUT HTTPS (TLS_MODE=off): only use this behind a reverse proxy that does HTTPS."));
         let cap = web_connections(open_files_limit());
         let slots = Arc::new(tokio::sync::Semaphore::new(cap));
         let loopback = Arc::new(tokio::sync::Semaphore::new(LOOPBACK_RESERVE));
@@ -802,7 +819,7 @@ pub async fn serve(state: Arc<AppState>) -> std::io::Result<()> {
             }
         }
     }
-    state.log.info(format!("Sentry Six Manager on https://{host}:{port} (lean)"));
+    state.log.info(format!("Sentry Manager on https://{host}:{port} (lean)"));
     let cap = web_connections(open_files_limit());
     let slots = Arc::new(tokio::sync::Semaphore::new(cap));
     let loopback = Arc::new(tokio::sync::Semaphore::new(LOOPBACK_RESERVE));

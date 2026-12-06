@@ -70,7 +70,7 @@
       clearTimeout(timer);
       if (ctrl?.signal.aborted) throw new Error('The server took too long to answer.');
       // the server is down, or its certificate changed and the browser no longer accepts it
-      throw new Error('Can\'t reach Sentry Six Manager. Reload the page; if the browser warns about the certificate, install the certificate authority (Settings → Security) so it trusts the page for good.');
+      throw new Error('Can\'t reach Sentry Manager. Reload the page; if the browser warns about the certificate, install the certificate authority (Settings → Security) so it trusts the page for good.');
     }
     if (res.status === 401 && !path.startsWith('/api/auth/')) {
       location.href = `/login?next=${encodeURIComponent(location.pathname + location.hash)}`;
@@ -91,7 +91,7 @@
   /** Ask for the password and confirm it with the server; throws if cancelled. */
   async function confirmPassword() {
     for (let attempt = 0; attempt < 3; attempt++) {
-      const password = await passwordDialog(attempt ? 'That password was not right. Try again.' : 'This change affects where footage comes from or what code runs, so Sentry Six Manager asks for your password again.');
+      const password = await passwordDialog(attempt ? 'That password was not right. Try again.' : 'This change affects where footage comes from or what code runs, so Sentry Manager asks for your password again.');
       if (password === null) throw new Error('Not changed: the password was not confirmed.');
       try {
         await api('/api/auth/confirm', { body: { password } }, true);
@@ -1791,7 +1791,7 @@
     policiesTab = pickSubTab('sentry-policies-tab', POLICY_TABS.map(([k]) => k), sub);
     const bar = subTabsHtml(POLICY_TABS, policiesTab, { href: (k) => `#/policies/${k}`, label: 'Policies sections', cls: 'pills', item: 'pill', on: 'active' });
     if (policiesTab === 'per-car') {
-      document.title = 'Per car · Policies · Sentry Six Manager';
+      document.title = 'Per car · Policies · Sentry Manager';
       return perCar(head('Your archive workspace', 'Policies') + bar);
     }
     const v = current();
@@ -1951,7 +1951,7 @@
     }
   };
 
-  // Nodes: other servers running Sentry Six Manager encode clips for this one
+  // Nodes: other servers running Sentry Manager encode clips for this one
   // (server/nodes.js), and this one can encode for another (server/nodeWorker.js).
   // Clips go over HTTPS to the paired certificate only; nodes never get share
   // passwords and never touch footage.
@@ -2014,10 +2014,10 @@
         <td class="small">Paired ${when(m.pairedAt)}${m.lastSeenAt ? `<br><span class="muted">last seen ${when(m.lastSeenAt)}</span>` : ''}</td>
         <td class="actions"><button class="btn sm" data-revoke-main="${esc(m.id)}">Revoke</button></td></tr>`).join('');
 
-    document.title = 'Nodes · Settings · Sentry Six Manager';
+    document.title = 'Nodes · Settings · Sentry Manager';
     page.innerHTML = head('Your archive workspace', 'Settings') + settingsBar('nodes') + `
       <div class="card"><h2>Nodes this server uses</h2>
-        <p class="muted" style="margin-top:6px">Other servers running Sentry Six Manager can encode clips for this one. This server reads each clip, sends it to the node over HTTPS and checks the encoded file before it saves anything, as with its own GPUs. Nodes never get your share passwords and never touch the footage.</p>
+        <p class="muted" style="margin-top:6px">Other servers running Sentry Manager can encode clips for this one. This server reads each clip, sends it to the node over HTTPS and checks the encoded file before it saves anything, as with its own GPUs. Nodes never get your share passwords and never touch the footage.</p>
         ${nodes.length ? `<table class="table" style="margin-top:14px"><thead><tr><th>Node</th><th>Status</th><th>Encoders</th><th>Clips</th><th></th></tr></thead><tbody>${nodeRows}</tbody></table>
           <p class="muted small" style="margin-top:10px">Each node is a group under <a href="#/encoder">Encoder</a> → Parallel conversions: open it to pick which of its GPUs (and its CPU) convert, and how many clips each converts at once.</p>` : '<p style="margin-top:12px">No nodes yet.</p>'}
         <form id="node-add" class="form" style="margin-top:18px">
@@ -2240,7 +2240,7 @@
     const tab = pickSubTab('sentry-drives-tab', DRIVES_TABS.map(([k]) => k), sub);
     const bar = subTabsHtml(DRIVES_TABS, tab, { href: (k) => `#/drives/${k}`, label: 'Drives sections', cls: 'pills', item: 'pill', on: 'active' });
     const label = DRIVES_TABS.find(([k]) => k === tab)[1];
-    if (tab !== 'trips') document.title = `${label} · Drives · Sentry Six Manager`;
+    if (tab !== 'trips') document.title = `${label} · Drives · Sentry Manager`;
     if (tab === 'driving') return mountShared('dr-page', 'Drives', '/web/driving.js', (m, el) => m.createDrivingPage(el, { vehicleId: v?.id, vehicleName: v?.name }), bar);
     if (tab === 'map') return mountShared('em-page', 'Drives', '/web/eventMap.js', (m, el) => m.createEventMapPage(el, { vehicleId: v?.id, vehicleName: v?.name, openEvent: (ev) => openStudio('viewer', { date: ev.day, at: `${ev.startKey}~0` }) }), bar);
     return mountShared('dv-page', 'Drives', '/web/drives.js', (m, el) => m.createDrivesPage(el, { vehicleId: v?.id, vehicleName: v?.name, h24: () => clockPref.h24, open: (at) => openStudio('viewer', { date: at.day, at: `${at.clip}~${at.second}` }) }), bar);
@@ -2460,18 +2460,19 @@
     const how = '<code>docker compose pull &amp;&amp; docker compose up -d</code>';
     if (!u.enabled) {
       return `<div class="card" data-section="updates"><h2>Updates</h2>
-        <p>${u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how} where you set up Sentry Six Manager.` : 'This copy was built from source. To update it, build the image again from the new code.'}</p>
-        <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd></dl></div>`;
+        <p>${u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how} where you set up Sentry Manager.` : 'This copy was built from source. To update it, build the image again from the new code.'}</p>
+        <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd></dl>
+        <div class="form-actions"><button class="btn" id="upd-changelog" type="button">Changelog</button></div></div>`;
     }
     const l = u.latest;
     const latest = l ? `<span${bl.latestTip(l) ? ` title="${esc(bl.latestTip(l))}"` : ''}>${esc(bl.latestText(l))}</span>` : u.error ? esc(u.error) : 'not checked yet';
     const behind = u.updateAvailable && bl.behindText(u);
     return `<div class="card" data-section="updates"><h2>Updates</h2>
-      <p>Updates come as a new image. To install one, run ${how} where you set up Sentry Six Manager. Settings, footage and the Recycle Bin stay as they are.</p>
+      <p>Updates come as a new image. To install one, run ${how} where you set up Sentry Manager. Settings, footage and the Recycle Bin stay as they are.</p>
       <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd>
         <dt>Newest</dt><dd${l ? ' class="mono"' : ''}>${latest}${u.checkedAt ? ` <span class="muted">(checked ${when(u.checkedAt)})</span>` : ''}</dd></dl>
       ${u.updateAvailable ? `<div class="note green">${behind ? `${esc(behind)}.` : 'An update is available.'}</div>` : ''}
-      <div class="form-actions"><button class="btn" id="upd-check" type="button">Check now</button></div></div>`;
+      <div class="form-actions"><button class="btn" id="upd-changelog" type="button">Changelog</button><button class="btn" id="upd-check" type="button">Check now</button></div></div>`;
   }
 
   // Settings > Interface: the built-in interface or a pack of the owner's own
@@ -2479,7 +2480,7 @@
   function interfaceCard(ui) {
     const day = (iso) => (iso ? new Date(iso).toLocaleDateString() : '');
     return `<div class="card" data-section="interface"><h2>Interface</h2>
-      <p class="muted small" style="margin-top:6px">How Sentry Six Manager looks and works for everyone who signs in. <b>Sentry Six</b> is the main interface; Daylight, Flux, Horizon and Aurora come with the app, and you can upload packs of your own. (This page is the classic interface, kept as the fallback at /original.)</p>
+      <p class="muted small" style="margin-top:6px">How Sentry Manager looks and works for everyone who signs in. <b>Sentry</b> is the main interface; Daylight, Flux, Horizon and Aurora come with the app, and you can upload packs of your own. (This page is the classic interface, kept as the fallback at /original.)</p>
       ${ui.original ? `<div class="ui-original-note"><p>This browser shows the <b>original</b> interface, as you opened <span class="mono">/original</span>${ui.active ? `; everyone else sees <b>${esc(ui.packs.find((x) => x.id === ui.active)?.name || '')}</b>` : ''}.</p><a class="btn sm" href="/original?off=1">Show the chosen interface</a></div>` : ''}
       <div class="form" style="margin-top:14px"><label class="field">Interface<select class="input" id="ui-pick">
         ${ui.packs.map((x) => `<option value="${esc(x.id)}"${x.id === ui.active ? ' selected' : ''}>${esc(x.name)}</option>`).join('')}
@@ -2576,10 +2577,10 @@
       body += `<dt>Certificate</dt><dd>${esc(tls.error)}</dd></dl>`;
     } else {
       body += `<dt>Certificate fingerprint (SHA-256)</dt><dd class="mono small">${esc(tls.certificate?.fingerprint || '?').replace(/:/g, ':<wbr>')}</dd>
-        <dt>Certificate</dt><dd>Sentry Six Manager's own · stays the same until ${esc(tls.certificate?.validTo || '?')}, then renews by itself</dd>
+        <dt>Certificate</dt><dd>Sentry Manager's own · stays the same until ${esc(tls.certificate?.validTo || '?')}, then renews by itself</dd>
         <dt>Certificate covers</dt><dd>${esc((tls.hostnames || []).join(', '))}</dd>
-        <dt>Certificate authority</dt><dd>valid until ${esc(ca?.validTo || '?')} · fingerprint <span class="mono small">${esc(ca?.fingerprint || '?').replace(/:/g, ':<wbr>')}</span></dd></dl>
-        <p style="margin-top:14px">Every phone, tablet and computer shows the browser's certificate warning once; continue past it (Advanced, then Proceed / visit this website / Accept the Risk) and the device remembers. To be sure it is this server, compare the certificate fingerprint above with the one in the browser's certificate details or the container log (<code>docker logs sentry-six-manager</code>). If a device that continued before warns again and you changed nothing here, don't continue.</p>
+        <dt>Certificate authority</dt><dd>${ca?.key ? `${esc(ca.key)} · ` : ''}valid until ${esc(ca?.validTo || '?')} · fingerprint <span class="mono small">${esc(ca?.fingerprint || '?').replace(/:/g, ':<wbr>')}</span></dd></dl>
+        <p style="margin-top:14px">Every phone, tablet and computer shows the browser's certificate warning once; continue past it (Advanced, then Proceed / visit this website / Accept the Risk) and the device remembers. To be sure it is this server, compare the certificate fingerprint above with the one in the browser's certificate details or the container log (<code>docker logs sentry-manager</code>). If a device that continued before warns again and you changed nothing here, don't continue.</p>
         <p style="margin-top:10px">No warning at all: install the certificate authority on a device instead (download it below and compare its fingerprint before trusting it). It can only vouch for local names and private IP addresses.</p>
         ${covered ? '' : `<div class="note amber">You opened this page as <b>${esc(host)}</b>, which the certificate does not cover, so it warns even on devices with the certificate authority installed. <button class="btn sm" type="button" id="sec-add-host" data-host="${esc(host)}">Add ${esc(host)}</button></div>`}
         <details class="more" style="margin-top:10px"><summary>How to install the certificate authority</summary>
@@ -2595,6 +2596,18 @@
           <p class="muted small full">The IP addresses or names you type in the browser to reach this server; only devices with the certificate authority installed need them. Saving makes a new certificate, so devices that continued past the warning see it once more. Names from TLS_HOSTNAMES: ${esc((tls.fromEnv || []).join(', ') || 'none')}.</p>
           <div class="full form-actions" style="margin-top:0"><a class="btn" href="/api/security/ca.crt" download>Download certificate authority</a><button class="btn solid" type="submit">Save names</button></div>
         </form>`;
+      const pq = tls.postQuantum;
+      if (pq) {
+        const on = !!sec.postQuantumOn;
+        body += `<h3 style="margin:26px 0 4px">Post-quantum certificate</h3>
+        <p class="muted small" style="margin:0 0 10px">The connection itself is already safe from future quantum computers on current browsers (post-quantum key exchange, always on). This adds a post-quantum (${esc(pq.algorithm)}) certificate, so a quantum computer could not pretend to be this server either. Install this second certificate authority on your devices the same way as the one above, then turn it on: Chrome 150 and newer (and Edge, and Firefox once it ships it) then get the post-quantum certificate; every other browser and device keeps the classic one. While it is on, Chrome on a device without this second certificate authority shows the certificate warning.</p>
+        <dl class="kv">
+          <dt>Post-quantum certificate</dt><dd>${on ? '<b>on</b> for the browsers that can check it' : 'off: every device gets the classic certificate'}</dd>
+          <dt>Its fingerprint (SHA-256)</dt><dd class="mono small">${esc(pq.certificate?.fingerprint || '?').replace(/:/g, ':<wbr>')}</dd>
+          <dt>Post-quantum certificate authority</dt><dd>${esc(pq.ca?.key || pq.algorithm)} · valid until ${esc(pq.ca?.validTo || '?')} · fingerprint <span class="mono small">${esc(pq.ca?.fingerprint || '?').replace(/:/g, ':<wbr>')}</span></dd>
+        </dl>
+        <div class="form-actions" style="margin-top:12px"><a class="btn" href="/api/security/pq-ca.crt" download>Download post-quantum certificate authority</a><button class="btn ${on ? '' : 'solid'}" type="button" id="sec-pq" data-on="${on ? '' : '1'}">${on ? 'Turn off' : 'Turn on'}</button></div>`;
+      }
     }
     // sign-in protection for a server open to the internet (web/accessSettings.js, the same in every interface)
     body += `<h3 style="margin:26px 0 4px">Sign-in protection</h3><p class="muted small" style="margin:0 0 14px">Rules for a server that is reachable from the internet. They decide by the address each request comes from; the home network is defined at the bottom.</p><div id="sec-access"></div>`;
@@ -2628,6 +2641,25 @@
     }
     const add = $('sec-add-host');
     if (add) add.onclick = () => save([...(sec.tls?.editable || []), add.dataset.host]);
+    const pqBtn = $('sec-pq');
+    if (pqBtn) {
+      pqBtn.onclick = async () => {
+        const on = pqBtn.dataset.on === '1';
+        const ok = await confirmDialog(on
+          ? { title: 'Turn on the post-quantum certificate?', body: '<p>Chrome 150 and newer will get the post-quantum certificate. On a device where only the first certificate authority is installed, Chrome then shows the certificate warning until you install the post-quantum one too (or continue past it once). Other browsers and devices don\'t change.</p>', ok: 'Turn on' }
+          : { title: 'Turn off the post-quantum certificate?', body: '<p>Every device gets the classic certificate again. The connection stays protected by the post-quantum key exchange.</p>', ok: 'Turn off' });
+        if (!ok) return;
+        pqBtn.disabled = true;
+        try {
+          await api('/api/security/post-quantum', { method: 'PUT', body: { on } });
+          toast(`${on ? 'Turned on' : 'Turned off'}. Reloading the page for the new certificate…`);
+          setTimeout(() => location.reload(), 2500);
+        } catch (err) {
+          toast(err.message, true);
+          pqBtn.disabled = false;
+        }
+      };
+    }
     const box = $('sec-access');
     if (box) {
       import('/web/accessSettings.js').then((m) => {
@@ -2754,13 +2786,14 @@
       }
       if ($('veh-del')) {
         $('veh-del').onclick = async () => {
-          if (!(await confirmDialog({ title: 'Remove this vehicle?', body: '<p>Sentry Six Manager forgets the vehicle and unmounts its share. No footage is deleted.</p>', ok: 'Remove', danger: true }))) return;
+          if (!(await confirmDialog({ title: 'Remove this vehicle?', body: '<p>Sentry Manager forgets the vehicle and unmounts its share. No footage is deleted.</p>', ok: 'Remove', danger: true }))) return;
           await api(`/api/vehicles/${encodeURIComponent(editing)}`, { method: 'DELETE' }).catch((err) => toast(err.message, true));
           await loadVehicles();
           location.hash = '#/settings';
         };
       }
     }
+    if ($('upd-changelog')) $('upd-changelog').onclick = () => openChangelog();
     const check = $('upd-check');
     if (check) {
       check.onclick = async () => {
@@ -2785,6 +2818,83 @@
         toast(err.message, true);
       }
     };
+  }
+
+  // ---------- What's new (web/changelog.js) ----------
+  // One window for both: after an update (the builds this account has not
+  // been shown, once) and Settings > Updates > Changelog (every build, any time).
+  let whatsNewDlg = null;
+  let whatsNewBack = null;
+  function whatsNewDialog() {
+    if (whatsNewDlg) return whatsNewDlg;
+    const dlg = document.createElement('dialog');
+    dlg.className = 'wn';
+    dlg.setAttribute('aria-labelledby', 'wn-title');
+    dlg.innerHTML = `<div class="wn-head"><h2 id="wn-title">What's new</h2>
+      <button class="btn ghost wn-x" type="button" aria-label="Close"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div>
+      <div class="wn-body"></div>
+      <div class="form-actions wn-foot"><button class="btn solid" type="button">Close</button></div>`;
+    dlg.querySelectorAll('.wn-x, .wn-foot .btn').forEach((b) => { b.onclick = () => dlg.close(); });
+    // a click on the dimmed page around it closes it too
+    dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
+    // Tab goes round inside it, never out to the browser's bar
+    dlg.addEventListener('keydown', (e) => {
+      if (e.key !== 'Tab') return;
+      const all = [...dlg.querySelectorAll('button:not(:disabled), [href]')];
+      const edge = e.shiftKey ? all[0] : all[all.length - 1];
+      if (document.activeElement === edge || !dlg.contains(document.activeElement)) {
+        e.preventDefault();
+        (e.shiftKey ? all[all.length - 1] : all[0]).focus();
+      }
+    });
+    // (Escape closes it by itself) back to what opened it
+    dlg.addEventListener('close', () => {
+      const back = whatsNewBack;
+      whatsNewBack = null;
+      if (back?.isConnected) back.focus();
+    });
+    document.body.append(dlg);
+    whatsNewDlg = dlg;
+    return dlg;
+  }
+  function openWhatsNew(title, bodyHtml) {
+    const dlg = whatsNewDialog();
+    dlg.querySelector('#wn-title').textContent = title;
+    const body = dlg.querySelector('.wn-body');
+    body.innerHTML = bodyHtml;
+    body.scrollTop = 0;
+    if (!dlg.open) {
+      whatsNewBack = document.activeElement;
+      dlg.showModal();
+    }
+    dlg.querySelector('.wn-x').focus();
+    return body;
+  }
+  // each build: "Build 173 · Nov 30, 2026", its title, then its changes by kind
+  // (the kind as words, its mark only for the eye)
+  function whatsNewHtml(cl, builds) {
+    if (!builds.length) return '<p>No changes are listed yet.</p>';
+    const tone = { new: 'green', improved: 'blue', fixed: 'violet', security: 'amber' };
+    return builds.map((b) => {
+      const day = cl.changelogDate(b.date);
+      return `<section class="wn-build"><h3>${esc(cl.buildHeading(b))}${day ? ` <span class="wn-date">${esc(day)}</span>` : ''}</h3>
+        ${b.title ? `<p class="wn-sum">${esc(b.title)}</p>` : ''}
+        ${cl.groupChanges(b).map((g) => `<h4 class="wn-kind"><span class="chip ${tone[g.type] || ''}"><span aria-hidden="true">${esc(g.mark)}</span> ${esc(g.label)}</span></h4>
+          <ul>${g.items.map((t) => `<li>${esc(t)}</li>`).join('')}</ul>`).join('')}</section>`;
+    }).join('');
+  }
+  // Settings > Updates > Changelog: every build, read now
+  async function openChangelog() {
+    const body = openWhatsNew('Changelog', '<p class="muted" role="status">Reading the changelog…</p>');
+    try {
+      const cl = await import('/web/changelog.js');
+      const { builds } = await cl.loadChangelog();
+      if (whatsNewDlg.open) body.innerHTML = whatsNewHtml(cl, builds);
+    } catch (err) {
+      if (!whatsNewDlg.open) return;
+      body.innerHTML = `<p role="alert">${esc(err?.message || 'The changelog could not be read.')}</p><div class="form-actions" style="justify-content:flex-start"><button class="btn" type="button" data-retry>Try again</button></div>`;
+      body.querySelector('[data-retry]').onclick = () => openChangelog();
+    }
   }
 
   // Phones show each table row as a stacked block; the cells carry their column name.
@@ -2837,8 +2947,8 @@
     if (state.route !== 'overview') stopMonitor();
     document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.route === state.route));
     const label = document.querySelector(`#nav a[data-route="${state.route}"] span`)?.textContent || '';
-    $('crumb').textContent = `Sentry Six Manager${label ? ` / ${label}` : ''}`;
-    document.title = `${label || 'Overview'} · Sentry Six Manager`;
+    $('crumb').textContent = `Sentry Manager${label ? ` / ${label}` : ''}`;
+    document.title = `${label || 'Overview'} · Sentry Manager`;
     const embedded = state.route === 'viewer' || (state.route === 'encoder' && !rest.length);
     $('topbar').hidden = embedded;
     // give Studio the room it needs on smaller windows; the sidebar comes back after
@@ -2956,6 +3066,8 @@
     if (LOGS_HASH.test(location.hash)) revealUntil = Date.now() + 8000;
     render();
     connect();
+    // after an update: what changed, once per account (web/changelog.js)
+    import('/web/changelog.js').then((cl) => cl.whatsNewOnce((builds) => openWhatsNew(`What's new`, whatsNewHtml(cl, builds)))).catch(() => {});
   })();
 })();
 

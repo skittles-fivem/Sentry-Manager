@@ -1,9 +1,9 @@
-# Sentry Six Manager
+# Sentry Manager
 
 [![Downloads](docs/badges/downloads.svg)](https://github.com/skittles-fivem/Sentry-Manager/pkgs/container/sentry-manager)
 
 Watch, convert and look after your Tesla's dashcam archive from any browser.
-Sentry Six Manager runs on your NAS or home server in Docker. It brings the
+Sentry Manager runs on your NAS or home server in Docker. It brings the
 [Sentry Studio](https://github.com/ChadR23/Sentry-Six) viewer and converter to
 the web, and adds what an always-on archive needs: vehicles on SMB shares, a
 Recycle Bin, retention policies, jobs and notifications.
@@ -46,10 +46,10 @@ every command, what you should see after it, and what to do if you don't
 The short version, with Docker and Compose 2.24 or newer:
 
 ```bash
-mkdir sentry-six-manager && cd sentry-six-manager
+mkdir sentry-manager && cd sentry-manager
 curl -fsSLO https://raw.githubusercontent.com/skittles-fivem/Sentry-Manager/main/docker-compose.yml
 docker compose up -d
-docker logs sentry-six-manager
+docker logs sentry-manager
 ```
 
 Open `https://<server>:9000`, continue past the one-time certificate
@@ -96,7 +96,7 @@ in *System → Shell*, then stop and start the app ([TrueNAS](docs/truenas.md#up
 | [Automatic updates](docs/auto-updates.md) | Watchtower, to install new versions for you |
 | [Security](docs/security.md) | HTTPS and the certificate, sign-in, what runs as root |
 | [Privacy](docs/privacy.md) | Everything that leaves your server: what goes out by itself, and what the developers get only if you opt in |
-| [Your own interface](docs/interface-packs.md) | Sentry Six (the main interface, by Chad), the four others that come with the app, and making your own |
+| [Your own interface](docs/interface-packs.md) | Sentry (the main interface, by Chad), the four others that come with the app, and making your own |
 | [Settings](docs/settings.md) | Every `.env` setting |
 | [Development](docs/development.md) | Building and testing |
 
@@ -110,7 +110,7 @@ in *System → Shell*, then stop and start the app ([TrueNAS](docs/truenas.md#up
 
 ## Credits and license
 
-Sentry Six Manager is built on [Sentry Studio](https://github.com/ChadR23/Sentry-Six),
+Sentry Manager is built on [Sentry Studio](https://github.com/ChadR23/Sentry-Six),
 the Sentry Six viewer and converter. [skittles](https://github.com/skittles-fivem)
 turned it into this server app and built much of it before handing it to the
 Sentry Six project. Thank you, skittles.

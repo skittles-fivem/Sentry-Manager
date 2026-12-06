@@ -383,6 +383,12 @@ fn replay(file: &Path) -> Vec<String> {
                 want["host"][k] = json!(here);
             }
         }
+        // (the app's own process, named sentry-six-manager when recorded: Sentry Manager since)
+        if let Some(top) = want["processes"]["top"].as_array_mut() {
+            for x in top.iter_mut().filter(|x| x["name"] == "sentry-six-manager") {
+                x["name"] = json!("sentry-manager");
+            }
+        }
         diff(&format!("{name}#{p}"), &want, &r.stats.snapshot(), &mut out);
     }
     let spawned: Vec<Value> = r.launcher.calls.lock().unwrap().iter().map(|(c, a)| json!({ "cmd": c, "args": a })).collect();
@@ -593,7 +599,7 @@ fn this_machine() {
     assert!(snap["host"]["kernel"].is_string());
     assert!(snap["processes"]["top"].as_array().unwrap().len() <= 40);
     let me = std::process::id() as i64;
-    assert!(snap["processes"]["top"].as_array().unwrap().iter().all(|p| p["pid"] != json!(me) || p["name"] == "sentry-six-manager"));
+    assert!(snap["processes"]["top"].as_array().unwrap().iter().all(|p| p["pid"] != json!(me) || p["name"] == "sentry-manager"));
     assert_eq!(s.snapshot()["filesystems"][0]["label"], "Temp");
     if !Path::new("/dev/nvidia0").exists() && !Path::new("/proc/driver/nvidia/version").exists() {
         assert!(!launcher.calls.lock().unwrap().iter().any(|c| c.0 == "nvidia-smi"), "no NVIDIA device, no nvidia-smi");

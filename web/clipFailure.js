@@ -43,14 +43,21 @@ const SOURCE_CHANGED = [
 
 const TABLES = { 'unsafe-owned-path': UNSAFE_OWNED_PATH, 'source-changed': SOURCE_CHANGED };
 
+// failures without a detail that still need plain words: an encode stopped
+// from outside (out of memory, or killed), tried again 3 times by the server
+const NO_DETAIL = {
+    'out-of-memory': 'The server ran out of memory while encoding this clip, so Linux stopped the encode. It was tried again 3 times, and fewer clips now encode at once on the CPU. Retry failed runs it again; if it keeps happening, lower Clips at once or give the server more memory.',
+    'encoder-killed': 'Something outside the app stopped the encode (it was killed). It was tried again 3 times. Retry failed runs it again.',
+};
+
 /**
  * The plain words for a failed clip, or null when its failure carries no
- * detail. `detail` is the check's own words (empty for a reason not known).
+ * detail (but for out-of-memory and encoder-killed, which need none). `detail` is the check's own words (empty for a reason not known).
  * @returns {{ plain: string, detail: string } | null}
  */
 export function clipFailureWhy(failure) {
     const detail = typeof failure?.detail === 'string' ? failure.detail.trim() : '';
-    if (!detail) return null;
+    if (!detail) return Object.hasOwn(NO_DETAIL, failure?.code) ? { plain: NO_DETAIL[failure.code], detail: '' } : null;
     const table = TABLES[failure?.code] || UNSAFE_OWNED_PATH;
     const [pattern, plain] = table.find(([p]) => p.test(detail));
     return { plain, detail: pattern === NOT_KNOWN[0] ? '' : detail };

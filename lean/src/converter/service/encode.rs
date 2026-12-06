@@ -156,6 +156,8 @@ pub struct EncodeRequest<'a> {
     pub quality: Option<&'a str>,
     pub duration_us: Option<i64>,
     pub hold_frames: i64,
+    /// pictures the encode leaves out (lead_in::filtered_frames); only encoded here
+    pub drop_frames: &'a [usize],
     /// Smallest (CPU only), and whether its clip keeps the original's frame order
     pub smallest: Option<super::super::planner::Smallest>,
     pub keep_order: bool,
@@ -163,6 +165,8 @@ pub struct EncodeRequest<'a> {
     pub decode: Option<&'a [String]>,
     /// the lane (chosen GPU) this clip runs on
     pub lane_id: Option<&'a str>,
+    /// a CPU encode's place at the CPU gate: its memory is sampled into it while it runs
+    pub ticket: Option<&'a super::cpu_gate::Ticket>,
 }
 
 
@@ -177,7 +181,16 @@ impl Service {
         (waiting, now)
     }
 
-    fn note_waiting(&self, rt: &Arc<Runtime>) {
+    /// waitingForMemory: clips waiting for memory before their encode (only while there are)
+    fn memory_waits_into(s: &RtState, p: &mut Map<String, Value>) {
+        if s.memory_waits > 0 {
+            p.insert("waitingForMemory".into(), json!(s.memory_waits));
+        } else {
+            p.remove("waitingForMemory");
+        }
+    }
+
+    pub(super) fn note_waiting(&self, rt: &Arc<Runtime>) {
         let progress = {
             let s = rt.lock();
             let mut p = Map::new();
@@ -190,13 +203,15 @@ impl Service {
             let (w, e) = Self::live_counts(&s);
             p.insert("waitingOnNode".into(), json!(w));
             p.insert("encodingNow".into(), json!(e));
+            Self::memory_waits_into(&s, &mut p);
             Value::Object(p)
         };
         self.emit(rt, "progress", vec![("progress", progress)]);
     }
 
     /// runChild: Ok(()) or the failure code ('encoder-start-failed',
-    /// 'encoder-failed', 'encoder-stalled', 'cancelled').
+    /// 'encoder-failed', 'encoder-stalled', 'cancelled', and for a SIGKILL nobody here sent
+    /// 'out-of-memory' (the kernel's OOM-kill counters rose) or 'encoder-killed').
     pub fn run_child(&self, rt: &Arc<Runtime>, item_id: &str, r: &EncodeRequest) -> Result<(), &'static str> {
         if r.encoder.remote {
             return self.run_remote(rt, item_id, r);
@@ -210,6 +225,7 @@ impl Service {
             hw_frames: r.decode.is_some_and(|d| d.iter().any(|a| a == "-hwaccel_output_format")),
             device,
             hold_frames: r.hold_frames,
+            drop_frames: r.drop_frames,
             smallest: r.smallest,
             keep_order: r.smallest.is_some() && r.keep_order,
             ..Default::default()
@@ -217,6 +233,12 @@ impl Service {
         .map_err(|_| "encoder-start-failed")?;
         let mut args: Vec<String> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-n"].iter().map(|s| s.to_string()).collect();
         args.extend(r.decode.unwrap_or(&[]).iter().cloned());
+        // The original's decoder threads when the CPU decodes it for a CPU encoder
+        // (planner::cpu_decode_args: an input option, the same frames, so the same encode;
+        // a GPU encoder, many times quicker, keeps ffmpeg's own)
+        if !r.encoder.hardware && r.decode.map_or(true, |d| d.is_empty()) {
+            args.extend(super::super::planner::cpu_decode_args());
+        }
         args.push("-i".into());
         args.push(r.source.into());
         args.extend(encode_args.iter().cloned());
@@ -238,12 +260,16 @@ impl Service {
         if super::super::process::cuda_by_index(&args) {
             cmd.env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
         }
+        // (the OOM killer counts its kill before it sends the SIGKILL: read again at the end)
+        let oom_before = (self.0.o.oom_kills)();
         let mut child = cmd.spawn().map_err(|_| "encoder-start-failed")?;
         let pid = child.id() as i32;
+        let mut peak = 0u64;
+        let mut sampled = Instant::now() - Duration::from_secs(1);
         let live = {
             let mut s = rt.lock();
             s.children.insert(item_id.to_string(), ChildEntry { pid, termination_requested: false, remote: None, withdrawn: false });
-            let rel = s.manifest.item(item_id).and_then(|i| i.str("relativePath").map(str::to_string));
+            let rel = s.manifest.item(item_id).and_then(|i| i.str("relativePath"));
             let live = json!({
                 "jobId": s.manifest.id(), "itemId": item_id, "relativePath": rel, "encoder": r.encoder.codec,
                 "hardware": r.encoder.hardware, "decode": if r.decode.is_some_and(|d| !d.is_empty()) { "gpu" } else { "cpu" },
@@ -347,6 +373,7 @@ impl Service {
                                     let (w, e) = Self::live_counts(s);
                                     lp.insert("waitingOnNode".into(), json!(w));
                                     lp.insert("encodingNow".into(), json!(e));
+                                    Self::memory_waits_into(s, &mut lp);
                                     emit_progress = Some(Value::Object(lp));
                                 }
                             }
@@ -370,15 +397,23 @@ impl Service {
                 Ok(Some(status)) => {
                     let _ = reader.join();
                     use std::os::unix::process::ExitStatusExt;
+                    let oom_after = (self.0.o.oom_kills)();
                     let s = rt.lock();
-                    let stopped = s.cancel_requested || s.stop_requested || s.recovery_required || status.signal().is_some();
-                    break if stopped {
-                        Err("cancelled")
-                    } else if status.code() == Some(0) {
-                        Ok(())
-                    } else {
-                        Err("encoder-failed")
-                    };
+                    let controlled = s.cancel_requested || s.stop_requested || s.recovery_required;
+                    let ended_here = s.children.get(item_id).is_some_and(|c| c.termination_requested);
+                    let result = super::cpu_gate::classify_exit(controlled, ended_here, status.code(), status.signal(), oom_before, oom_after);
+                    drop(s);
+                    if let Err(why @ ("out-of-memory" | "encoder-killed")) = result {
+                        let rel = rt.lock().manifest.item(item_id).and_then(|i| i.str("relativePath")).unwrap_or_default();
+                        let words = if why == "out-of-memory" { "Linux ended it: the server ran out of memory" } else { "it was killed (SIGKILL) by something other than this app" };
+                        eprintln!("[CONVERTER] The {} encode of {rel} stopped: {words}{}", r.encoder.codec, if peak > 0 { format!(" (it used {} MB at its peak)", peak >> 20) } else { String::new() });
+                    }
+                    // what the next such encode is planned with: a finished encode's peak, or
+                    // the least one killed for lack of memory needed
+                    if let (Ok(()) | Err("out-of-memory"), Some(t)) = (&result, r.ticket) {
+                        t.learn(peak);
+                    }
+                    break result;
                 }
                 Ok(None) => {}
                 Err(_) => break Err("encoder-start-failed"),
@@ -407,6 +442,16 @@ impl Service {
                 });
                 break Err("encoder-stalled");
             }
+            // (about once a second; a reaped process has no memory to read)
+            if let Some(t) = r.ticket {
+                if sampled.elapsed() >= Duration::from_secs(1) {
+                    sampled = Instant::now();
+                    if let Some(p) = super::cpu_gate::peak_of(pid) {
+                        peak = peak.max(p);
+                        t.note_memory(peak);
+                    }
+                }
+            }
             if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) = reader_ended.recv_timeout(Duration::from_millis(50)) {
                 std::thread::sleep(after_close);
                 after_close = (after_close * 2).min(Duration::from_millis(50));
@@ -430,6 +475,10 @@ impl Service {
     /// saving stay here.
     fn run_remote(&self, rt: &Arc<Runtime>, item_id: &str, r: &EncodeRequest) -> Result<(), &'static str> {
         let Some(nodes) = self.0.o.remote_nodes.clone() else { return Err("encoder-start-failed") };
+        // (a node is not told which pictures to leave out: convert keeps such a clip here)
+        if !r.drop_frames.is_empty() {
+            return Err("encoder-start-failed");
+        }
         let device = r.encoder.device.as_ref().map(|d| d.id.clone()).unwrap_or_default();
         let child = nodes
             .encode(crate::nodes::main_side::EncodeRequest {
@@ -449,7 +498,7 @@ impl Service {
         {
             let mut s = rt.lock();
             s.children.insert(item_id.to_string(), ChildEntry { pid: 0, termination_requested: false, remote: Some(kill.clone()), withdrawn: false });
-            let rel = s.manifest.item(item_id).and_then(|i| i.str("relativePath").map(str::to_string));
+            let rel = s.manifest.item(item_id).and_then(|i| i.str("relativePath"));
             let live = json!({
                 "jobId": s.manifest.id(), "itemId": item_id, "relativePath": rel, "encoder": r.encoder.codec,
                 "hardware": r.encoder.hardware, "decode": "cpu", "device": null, "node": name,
@@ -484,10 +533,15 @@ impl Service {
                     let s = rt.lock();
                     let controlled = s.cancel_requested || s.stop_requested || s.recovery_required;
                     let withdrawn = s.children.get(item_id).is_some_and(|c| c.withdrawn);
+                    let ended_here = s.children.get(item_id).is_some_and(|c| c.termination_requested);
+                    // (a node's encode ended by a signal nobody here sent, its OOM killer's
+                    // among them, failed there: this server's own encoder takes the clip)
                     break if withdrawn && !controlled {
                         Err("withdrawn")
-                    } else if controlled || signal.is_some() {
+                    } else if controlled || ended_here {
                         Err("cancelled")
+                    } else if signal.is_some() {
+                        Err("encoder-failed")
                     } else if code == Some(0) {
                         Ok(())
                     } else {
@@ -564,6 +618,7 @@ impl Service {
                         let (w, e) = Self::live_counts(s);
                         lp.insert("waitingOnNode".into(), json!(w));
                         lp.insert("encodingNow".into(), json!(e));
+                        Self::memory_waits_into(s, &mut lp);
                         emit_progress = Some(Value::Object(lp));
                     }
                 }

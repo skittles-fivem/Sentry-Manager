@@ -1,4 +1,4 @@
-# Sentry Six Manager: step-by-step install guide
+# Sentry Manager: step-by-step install guide
 
 **What this is:** a web app for your **Tesla dashcam footage** (TeslaCam:
 RecentClips, SentryClips, SavedClips). It runs in Docker on a NAS or home
@@ -62,14 +62,14 @@ Do **one** of these sections, the one for your system.
 ### Linux or most NAS
 
 ```bash
-mkdir sentry-six-manager
-cd sentry-six-manager
+mkdir sentry-manager
+cd sentry-manager
 curl -fsSLO https://raw.githubusercontent.com/skittles-fivem/Sentry-Manager/main/docker-compose.yml
 docker compose up -d
 ```
 
 **You should see** lines ending in `Started` (or `Running`) for
-`sentry-six-manager`. The first time it also downloads the image, which takes
+`sentry-manager`. The first time it also downloads the image, which takes
 a few minutes.
 
 **If not:**
@@ -78,7 +78,7 @@ a few minutes.
   group and log in again.
 - `curl: command not found`: install curl, or download
   [`docker-compose.yml`](../docker-compose.yml) in a browser and put it in
-  the `sentry-six-manager` folder.
+  the `sentry-manager` folder.
 - An error about `env_file` or `path`: your Compose is older than 2.24, see
   [Old Compose](#old-compose-below-224).
 - `port is already allocated`: see [Port 9000 is taken](#port-9000-is-taken).
@@ -86,10 +86,10 @@ a few minutes.
 Check that it runs:
 
 ```bash
-docker ps --filter name=sentry-six-manager
+docker ps --filter name=sentry-manager
 ```
 
-**You should see** one line with `sentry-six-manager` and a `STATUS` of `Up`.
+**You should see** one line with `sentry-manager` and a `STATUS` of `Up`.
 Go to [3. First sign-in](#3-first-sign-in).
 
 ### Synology
@@ -103,8 +103,8 @@ Use SSH, which gives you exactly the commands above:
 4. Make a folder for the app on a volume (`/volume1/docker` is common):
 
    ```bash
-   mkdir -p /volume1/docker/sentry-six-manager
-   cd /volume1/docker/sentry-six-manager
+   mkdir -p /volume1/docker/sentry-manager
+   cd /volume1/docker/sentry-manager
    sudo docker compose version
    ```
 
@@ -117,7 +117,7 @@ Synology notes:
   If `sudo docker compose version` shows that, use the
   [Old Compose](#old-compose-below-224) fix before `docker compose up -d`.
 - On Synology every `docker` command needs `sudo`, including
-  `sudo docker logs sentry-six-manager` in the next section.
+  `sudo docker logs sentry-manager` in the next section.
 - Synology users usually have a user ID of 1026 or higher, not 1000. If your
   footage is in a folder on the Synology itself, read
   [Permissions](#permissions-read-only-vehicle).
@@ -135,8 +135,8 @@ another way, then:
    cache), **not** `/mnt/user`:
 
    ```bash
-   mkdir -p /mnt/cache/appdata/sentry-six-manager
-   cd /mnt/cache/appdata/sentry-six-manager
+   mkdir -p /mnt/cache/appdata/sentry-manager
+   cd /mnt/cache/appdata/sentry-manager
    docker compose version
    ```
 
@@ -151,19 +151,19 @@ Unraid notes:
 ### TrueNAS SCALE
 
 TrueNAS SCALE **24.10 or newer** (its apps run on Docker). The repo has a
-ready-made file: [`truenas/sentry-six-manager.yaml`](../truenas/sentry-six-manager.yaml).
+ready-made file: [`truenas/sentry-manager.yaml`](../truenas/sentry-manager.yaml).
 
 1. **Datasets.** In *Datasets*, create one for the app's own data, for
-   example `tank/apps/sentry-six-manager`, with the *Apps* preset. Your footage
+   example `tank/apps/sentry-manager`, with the *Apps* preset. Your footage
    can stay where it is.
 2. **Footage permissions** (only if the footage is on this TrueNAS): the app
    runs as TrueNAS's `apps` user (568). In the footage dataset's permissions,
    give `apps` **Modify**. Without it the vehicle is read-only.
 3. **Install.** *Apps → Discover Apps →* the three dots at the top right
-   *→ Install via YAML*. Name it `sentry-six-manager` and paste the file.
+   *→ Install via YAML*. Name it `sentry-manager` and paste the file.
    Then edit two lines:
    - the `/data` line: put your new dataset's path on the left
-     (`/mnt/tank/apps/sentry-six-manager:/data`);
+     (`/mnt/tank/apps/sentry-manager:/data`);
    - for footage on this TrueNAS: delete the `#` in front of the `/footage`
      line and put your footage dataset's path on the left
      (`- /mnt/tank/TeslaCam:/footage/my-car`). Delete only the `#`, nothing
@@ -172,13 +172,13 @@ ready-made file: [`truenas/sentry-six-manager.yaml`](../truenas/sentry-six-manag
    Save.
 4. **You should see** the app become *Running* under *Apps → Installed*.
 
-**If not:** open *Apps → Installed → sentry-six-manager → Workloads →* the
+**If not:** open *Apps → Installed → sentry-manager → Workloads →* the
 log icon and look at the last lines (see [7. When something goes wrong](#7-when-something-goes-wrong)).
 If it says the port is in use, change the left `9000` in the `ports:` line
 (for example `9010:9000`) and use that number everywhere this guide says 9000.
 
 On TrueNAS you see the log in that same **log icon** wherever this guide says
-`docker logs sentry-six-manager`.
+`docker logs sentry-manager`.
 
 ### Windows (Docker Desktop)
 
@@ -191,8 +191,8 @@ instead. If you try it:
 2. Open **PowerShell** and run (note `curl.exe`, not `curl`):
 
    ```powershell
-   mkdir $HOME\sentry-six-manager
-   cd $HOME\sentry-six-manager
+   mkdir $HOME\sentry-manager
+   cd $HOME\sentry-manager
    docker compose version
    curl.exe -fsSLO https://raw.githubusercontent.com/skittles-fivem/Sentry-Manager/main/docker-compose.yml
    docker compose up -d
@@ -212,7 +212,7 @@ On Windows, open the app at `https://localhost:9000` on the PC itself.
 1. Get the **setup code** from the log:
 
    ```bash
-   docker logs sentry-six-manager
+   docker logs sentry-manager
    ```
 
    **You should see** a line like:
@@ -286,7 +286,7 @@ On Windows, open the app at `https://localhost:9000` on the PC itself.
   `http://`. Type `https://`.
 - *The passwords do not match*: type the same password in both fields.
 - *That setup code is not right*: you used an old code. Run
-  `docker logs sentry-six-manager` again and use the **last** code.
+  `docker logs sentry-manager` again and use the **last** code.
 
 ---
 
@@ -451,7 +451,7 @@ it asks for your TrueNAS password)
 sudo docker pull ghcr.io/skittles-fivem/sentry-manager:latest
 ```
 
-then *Apps → Installed → sentry-six-manager → Stop*, then *Start*. If
+then *Apps → Installed → sentry-manager → Stop*, then *Start*. If
 **Overview → Server** still shows the old version, *Edit* the app and *Save*
 without changes.
 
@@ -499,10 +499,10 @@ Everything is optional; the web page does all the setup. If you do use a
 Always start with the log: the last 50 lines usually say what's wrong.
 
 ```bash
-docker logs --tail 50 sentry-six-manager
+docker logs --tail 50 sentry-manager
 ```
 
-(TrueNAS: the log icon under *Apps → Installed → sentry-six-manager →
+(TrueNAS: the log icon under *Apps → Installed → sentry-manager →
 Workloads*.)
 
 ### Old Compose (below 2.24)
@@ -528,7 +528,7 @@ and create an empty `.env` file next to it (`touch .env`). Then
 ### "no configuration file provided" or "no such service"
 
 You ran `docker compose` in the wrong folder. `cd` into the folder that holds
-`docker-compose.yml` (for example `cd ~/sentry-six-manager`) and try again.
+`docker-compose.yml` (for example `cd ~/sentry-manager`) and try again.
 
 ### "yaml: line …" after editing docker-compose.yml
 
@@ -540,7 +540,7 @@ download the file again and redo the edit.
 
 An old container with the same name is left over (from an earlier try, or a
 TrueNAS or Portainer install). Remove only the container (your `data` folder
-stays): `docker rm -f sentry-six-manager`, then `docker compose up -d`.
+stays): `docker rm -f sentry-manager`, then `docker compose up -d`.
 
 ### "no matching manifest" / "exec format error"
 
@@ -557,7 +557,7 @@ In `docker-compose.yml`, change `"9000:9000"` to, for example,
 
 Each device asks once. If one that already continued warns again and you
 changed nothing on the server, **don't continue**: compare the fingerprint
-with `docker logs sentry-six-manager`. To get rid of the warning for good on
+with `docker logs sentry-manager`. To get rid of the warning for good on
 a device, install the app's certificate authority from **Settings →
 Security**; that page has the steps for each device.
 
@@ -601,7 +601,7 @@ router's, or one like WireGuard or Tailscale) and open the same
 
 ### The container keeps restarting
 
-`docker logs --tail 50 sentry-six-manager` shows the reason, often a
+`docker logs --tail 50 sentry-manager` shows the reason, often a
 `.env` value (see [6](#6-optional-settings-env-and-their-traps)). Fix it,
 then `docker compose up -d`.
 

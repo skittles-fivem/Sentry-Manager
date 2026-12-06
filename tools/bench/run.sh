@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sentry Six Manager measurement runs (tools/bench/README.md has the steps).
+# Sentry Manager measurement runs (tools/bench/README.md has the steps).
 #
 #   tools/bench/run.sh run --name baseline|constrained-2g|constrained-1g|diagnostic \
 #       --image ghcr.io/skittles-fivem/sentry-manager@sha256:<digest> \
@@ -18,7 +18,7 @@
 #   --puid N --pgid N    the app's user (default 1000:1000; must be able to read the archive)
 #   --tz ZONE            the car's time zone (default UTC)
 #   --force-latest       allow an image that follows :latest (not pinned)
-#   --allow-other        start although another Sentry Six Manager container runs
+#   --allow-other        start although another Sentry Manager container runs
 #   --keep               leave the container running at the end
 #   --dry-run            the checks that need no Docker, and the commands it would run
 #
@@ -163,7 +163,7 @@ docker container inspect "$CONTAINER" >/dev/null 2>&1 && die "a container named 
 docker ps --format '{{.Ports}}' | grep -Eq "(:|^)($PORT|$DPORT)->" && die "a container publishes port $PORT or $DPORT already"
 OTHERS="$(docker ps --format '{{.Names}} {{.Image}}' | grep -i 'sentry-manager' || true)"
 if [ -n "$OTHERS" ] && [ "$ALLOW_OTHER" != 1 ]; then
-  die "another Sentry Six Manager container runs (it shares CPU, disk and page cache with the run):
+  die "another Sentry Manager container runs (it shares CPU, disk and page cache with the run):
 $OTHERS
 stop it (docker stop <name>) or pass --allow-other, which is recorded"
 fi

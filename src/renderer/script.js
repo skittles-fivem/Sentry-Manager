@@ -1079,7 +1079,7 @@ let useMetric = sharedUnits ? sharedUnits.metric() : false; // Will be loaded fr
     if (exportBtn) {
         exportBtn.onclick = (e) => {
             e.preventDefault();
-            // Sentry Six Manager: the server renders the export (web/exportPanel.js)
+            // Sentry Manager: the server renders the export (web/exportPanel.js)
             if (window.__SENTRY_WEB__) {
                 openWebExport();
                 exportBtn.blur();
@@ -3842,7 +3842,7 @@ function previewAtSliderValue() {
         const pct = +progressBar.value || 0;
         const totalSec = nativeVideo.cumulativeStarts[nativeVideo.cumulativeStarts.length - 1] || 1;
         const targetSec = (pct / 100) * totalSec;
-        // Sentry Six Manager: while the slider is dragged, previews of the
+        // Sentry Manager: while the slider is dragged, previews of the
         // second under it (any segment) and one seek at a time in the loaded
         // segment; another segment loads when it is let go (web/scrub.js)
         if (scrubber && state.ui.isScrubbing && dayDrag) {
@@ -3917,7 +3917,7 @@ progressBar.addEventListener('input', () => {
     if (holder != null && !live) scrubValue = progressBar.value;
 });
 
-// Sentry Six Manager: jump to a second of one clip of the day shown (Find
+// Sentry Manager: jump to a second of one clip of the day shown (Find
 // moments, a link from search by place); the speed unit for the shell
 window.sentryViewer = {
     seekTo(clipKey, sec) {
@@ -3947,7 +3947,7 @@ window.sentryViewer = {
     }
 };
 
-// Sentry Six Manager: fast timeline dragging (web/scrub.js)
+// Sentry Manager: fast timeline dragging (web/scrub.js)
 let scrubber = null;
 let scrubGen = 0; // each drag of the day's timeline, its release, or leaving the day
 // The drag of a day's (or event's) timeline in progress: the pointer that
@@ -4703,7 +4703,7 @@ initSkipSeconds({
 });
 
 // Native Video Playback System
-// Sentry Six Manager's Export panel (web/exportPanel.js): mark a start and an
+// Sentry Manager's Export panel (web/exportPanel.js): mark a start and an
 // end at the playhead, see the clips, and the server renders one video. It
 // reads the clips of the day or event on screen and where the playhead is.
 let webExport = null;
@@ -4812,7 +4812,7 @@ for (const type of ['pointerup', 'touchend', 'click', 'keydown']) {
     document.addEventListener(type, primeStandbyVideos, { capture: true, passive: true });
 }
 
-// Set while the shell (Sentry Six Manager) has the Viewer tab put away
+// Set while the shell (Sentry Manager) has the Viewer tab put away
 let viewerAway = false;
 
 // A shown video the browser holds in picture-in-picture or fullscreen (the
@@ -4944,7 +4944,7 @@ function showPreloadedVideos(plan, preloaded) {
     }
 }
 
-// Leaving the page, or (Sentry Six Manager) putting the Viewer tab away: the
+// Leaving the page, or (Sentry Manager) putting the Viewer tab away: the
 // shell pauses playback then, so the preloaded minute is let go, and none
 // starts until the shell shows the tab again.
 window.addEventListener('pagehide', () => segmentPreloader.dispose());
@@ -5331,7 +5331,7 @@ async function loadNativeSegment(segIdx) {
     // and so is one that would replace a video the browser holds
     // (picture-in-picture, fullscreen): that one loads in place
     const plan = getSegmentPlan(segIdx);
-    // Sentry Six Manager: scrub previews of this segment and its neighbours
+    // Sentry Manager: scrub previews of this segment and its neighbours
     scrubber?.warm([segIdx, segIdx + 1, segIdx - 1].flatMap(i => getSegmentPlan(i)?.targets.map(t => t.entry?.file?.path) || []));
     let preloaded = null;
     if (shownVideoHeldByBrowser()) segmentPreloader.cancel();
@@ -5726,7 +5726,7 @@ function playNative() {
 }
 
 // Keep the other cameras with the master while playing. Over a network
-// (Sentry Six Manager's web viewer) a camera can wait for data while the
+// (Sentry Manager's web viewer) a camera can wait for data while the
 // rest play on, or be paused by the browser, and timeupdate-based syncing
 // never brings it back: here they wait while the master waits, a camera more
 // than half a second off is moved to the master's time, and one that stopped
@@ -5947,7 +5947,7 @@ if (!window.electronAPI?.isMas) {
     initAutoUpdate();
 }
 
-// Sentry Six Manager: the HW3 / HW4 layout follows the footage itself (only
+// Sentry Manager: the HW3 / HW4 layout follows the footage itself (only
 // HW4 cars record the pillar cameras), so nobody has to pick it, least of all
 // on a phone. The buttons still switch it for the footage on screen.
 function autoTeslaHardware(groups) {

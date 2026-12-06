@@ -4,6 +4,7 @@ import { icon } from './icons.js';
 import { showStudio, hideStudio } from './studio.js';
 import { notifications } from './pages/notifications.js';
 import { bellTone } from './status.js';
+import { whatsNewAfterSignIn } from './whatsnew.js';
 export const state = {
   vehicles: [],
   vehicleId: localStorage.getItem('s6:vehicle'),
@@ -120,7 +121,7 @@ export async function render(vehicleChanged = false, { quiet = false } = {}) {
     q = new URLSearchParams((sub || name).split('?')[1] || ''),
     key = name.split('?')[0];
   document.getElementById('title').textContent =
-    (key === 'drives' ? 'Trips & map' : nav.find((n) => n[0] === key)?.[1]) || 'Sentry Six';
+    (key === 'drives' ? 'Trips & map' : nav.find((n) => n[0] === key)?.[1]) || 'Sentry Manager';
   document.querySelectorAll('[data-route]').forEach((a) => {
     const active = a.dataset.route === key;
     a.classList.toggle('active', active);
@@ -241,6 +242,8 @@ Promise.all([api('/api/updates'), import('/web/buildLabel.js'), api('/api/auth/m
   .catch(() => {});
 await refresh().catch((e) => toast(e.message, true));
 await render();
+// What's new after an update, once the first page is up
+whatsNewAfterSignIn();
 // Live updates. The browser retries a dropped stream by itself, but an answer
 // that is not the stream (signed out, too many connections, a proxy's 502
 // while the app restarts) closes it for good: it is opened again here, with

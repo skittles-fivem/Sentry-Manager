@@ -238,7 +238,7 @@ fn slim(s: &Value) -> Value {
 }
 
 /// slim(snap.to_value()), the clips not copied
-fn slim_snap(snap: &crate::converter::service::Snap) -> Value {
+pub fn slim_snap(snap: &crate::converter::service::Snap) -> Value {
     let mut out = snap.head().clone();
     out.insert("items".into(), json!([]));
     if !snap.is_empty() {
@@ -818,7 +818,7 @@ mod slim_tests {
             assert_eq!(serde_json::to_string(&slim(&full)).unwrap(), text, "{n} clips");
             let snap = Snap::of(&m);
             // (each clip's tally, found when it was made, counts as its fields do)
-            assert_eq!(snap.clip_tally(), clip_counts((0..snap.len()).map(|k| snap.stored(k))), "{n} clips");
+            assert_eq!(snap.clip_tally(), clip_counts((0..snap.len()).map(|k| snap.clip(k).value()).collect::<Vec<_>>().iter()), "{n} clips");
             let from_snap = slim_snap(&snap);
             assert_eq!(serde_json::to_string(&from_snap).unwrap(), text, "{n} clips");
             // what on_snapshot reads of a live snapshot is the same slimmed

@@ -160,7 +160,7 @@ impl Service {
         let persist = self.persistence(rt, item_id, item_scope);
         let m = rt.manifest();
         let mut op = self.op(rt, item_id, &cancel, &persist);
-        op.source = m.item(item_id).and_then(|i| i.str("sourcePath").map(str::to_string));
+        op.source = m.item(item_id).and_then(|i| i.str("sourcePath"));
         op.source_root = m.config()["sourceRoot"].as_str().map(str::to_string);
         op.owned_paths = own.paths_typed();
         op.owned_artifacts = own.arts_typed();
@@ -174,7 +174,7 @@ impl Service {
                     Self::set_ownership(rt, item_id, Some(compose(&base, &json!({}), &keys)));
                 } else {
                     // (a kept file is never silent: say which clip and which of its files)
-                    let rel = m.item(item_id).and_then(|i| i.str("relativePath").map(str::to_string)).unwrap_or_default();
+                    let rel = m.item(item_id).and_then(|i| i.str("relativePath")).unwrap_or_default();
                     super::log_line(format!("[CONVERTER] Cleanup kept the files of clip {rel:?} ({} {item_id}): {}", m.id(), r.cleanup_pending.join(", ")));
                     let base = Self::ownership_for(rt, item_id).unwrap_or_default();
                     let mut incoming = result_own.to_value();
@@ -187,7 +187,7 @@ impl Service {
             }
             Err(e) => {
                 // (the files stay owned and a Retry failed waits for them: say why)
-                let rel = m.item(item_id).and_then(|i| i.str("relativePath").map(str::to_string)).unwrap_or_default();
+                let rel = m.item(item_id).and_then(|i| i.str("relativePath")).unwrap_or_default();
                 super::log_line(format!("[CONVERTER] Cleanup kept the files of clip {rel:?} ({} {item_id}): {}{}", m.id(), e.code, e.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default()));
                 Cleanup { cleaned: false, recovery_required: false, pending: e.cleanup_pending.unwrap_or(keys), own: own.clone() }
             }
@@ -253,7 +253,7 @@ impl Service {
             }
             dir = d.parent().map(Path::to_path_buf);
         }
-        let others: Vec<String> = m.items.iter().filter_map(|i| i.str("sourcePath").map(str::to_string)).filter(|p| super::super::owned::resolve(Path::new(p)) != target_path).collect();
+        let others: Vec<String> = m.items.iter().filter_map(|i| i.str("sourcePath")).filter(|p| super::super::owned::resolve(Path::new(p)) != target_path).collect();
         if others.is_empty() {
             return false;
         }
@@ -458,8 +458,10 @@ impl Service {
     /// produce(runtime)
     fn produce(&self, rt: &Arc<Runtime>) -> SResult<()> {
         let m = rt.manifest();
-        let identity = |v: &Value| format!("{}\u{0}{}", v["relativePath"].as_str().unwrap_or(""), v["sourcePath"].as_str().unwrap_or(""));
-        let mut known: std::collections::HashSet<String> = m.items.iter().map(|i| identity(i.value())).collect();
+        // each clip known by its relativePath and sourcePath, as a 128-bit hash of the two (not a
+        // copy of both: 43,000 clips held about 8 MB of them while the folder was read)
+        let identity = |v: &Value| clip_identity(v["relativePath"].as_str().unwrap_or(""), v["sourcePath"].as_str().unwrap_or(""));
+        let mut known: std::collections::HashSet<u128> = m.items.iter().map(|i| identity(&i.value())).collect();
         let resume_after = m.config().get("resumeAfter").and_then(Value::as_str).map(str::to_string);
         let order = super::super::scanner::group_order(m.config().get("groupOrder")).unwrap_or_else(|_| super::super::scanner::DEFAULT_GROUP_ORDER.to_vec());
         let config = m.config().clone();
@@ -474,19 +476,20 @@ impl Service {
             }
             let batch = std::mem::take(pending);
             *pending_work = 0;
-            let b2 = batch.clone();
+            // (the ids to queue are taken first, so the clips themselves go to the store without
+            // a copy: a quarter of a big job's clips at a time)
+            let queued: Vec<String> = batch.iter().filter(|it| item_state(it) == ItemState::Queued).map(|it| it["id"].as_str().unwrap().to_string()).collect();
             self.update(rt, move |s| {
-                let mut items: Vec<ItemIn> = s.manifest.items.iter().cloned().map(ItemIn::Trusted).collect();
-                items.extend(b2.into_iter().map(ItemIn::Raw));
+                let mut items: Vec<ItemIn> = Vec::with_capacity(s.manifest.items.len() + batch.len());
+                items.extend(s.manifest.items.iter().cloned().map(ItemIn::Trusted));
+                items.extend(batch.into_iter().map(ItemIn::Raw));
                 Some(Patch::new().items(items))
             })?;
             if self.0.o.discovery_batch_size > 1 {
                 *last_flush = (self.0.o.now)();
             }
-            for it in batch {
-                if item_state(&it) == ItemState::Queued {
-                    Self::push_queue(rt, it["id"].as_str().unwrap().to_string());
-                }
+            for id in queued {
+                Self::push_queue(rt, id);
             }
             Ok(())
         };
@@ -581,7 +584,7 @@ impl Service {
         let outcome = outcome.and_then(|_| {
             if !stopped(rt) {
                 flush(&mut pending, &mut pending_work, &mut last_flush)?;
-                let last = if full { rt.manifest().items.last().and_then(|i| i.str("relativePath").map(str::to_string)) } else { None };
+                let last = if full { rt.manifest().items.last().and_then(|i| i.str("relativePath")) } else { None };
                 self.update(rt, |_| {
                     let p = Patch::new().set("discoveryComplete", json!(true));
                     Some(match &last {
@@ -1040,7 +1043,9 @@ impl Service {
                 s.run_kind = None;
             }
             rt3.cv.notify_all();
-            me.forget_finished(&rt3);
+            // (with the commands: a Retry failed that took this runtime and relaunches it must
+            // not find it dropped from the map meanwhile, running where no command reaches it)
+            me.mutate(|| me.forget_finished(&rt3));
         });
     }
 
@@ -1247,6 +1252,8 @@ impl Service {
         let timeline = self.0.o.tools.read_timeline(source, &signal).map_err(Fail::from)?;
         timing.mark("timeline");
         let hold_frames = super::super::lead_in::hold_frames(Some(&timeline.lead_in)) as i64;
+        // the original's zero-length frames, left out by the encode
+        let drop_frames = super::super::lead_in::filtered_frames(Some(&timeline.lead_in), Some(&timeline.undecodable));
         let codec = config["codec"].as_str().unwrap_or("h265").to_string();
         let profile_id = config["profileId"].as_str().unwrap_or("").to_string();
         let custom = profile_id == "custom";
@@ -1272,6 +1279,10 @@ impl Service {
             None => self.0.o.tools.select(&codec),
         }
         .map_err(Fail::from)?;
+        // a node is not told which pictures to leave out: such a clip is encoded here
+        if !drop_frames.is_empty() && selected.remote {
+            selected = self.local_encoder(&codec, cpu_only)?;
+        }
         let mut used_cpu_fallback = !selected.hardware;
         // set once a node gave the clip back (or its lane landed here because
         // the node has no encoder for the codec): its encodes here wait their turn
@@ -1280,7 +1291,7 @@ impl Service {
             return Err(service_error("NODE_NO_ENCODER"));
         }
         let mut check: Option<CheckSlot> = None;
-        let zero_copy = hold_frames == 0;
+        let zero_copy = hold_frames == 0 && drop_frames.is_empty();
         let mut tiers = self.encode_decode_tiers(&selected, zero_copy);
         let mut failed_tiers: Vec<String> = vec![];
         let mut tier_retry = false;
@@ -1291,6 +1302,10 @@ impl Service {
         let mut under_source = 0usize;
         let mut attempts = rt.lock().item(&id).and_then(|i| i["attempts"].as_i64()).unwrap_or(0);
         let mut latest: Option<Own> = staged_own.cloned();
+        // (a front camera's encode takes the most memory; the others' are planned smaller)
+        let front = item.s("camera") == "front";
+        // encodes again after an out-of-memory kill (or another SIGKILL): kept here, not an attempt
+        let mut killed_retries = 0u32;
         while !rt.lock().stopped() {
             // a slower decode tier with the same encoder is not a new attempt
             if !tier_retry {
@@ -1316,7 +1331,16 @@ impl Service {
             };
             let used_tier = tiers.first().cloned();
             let fallback = if from_node { Some(self.take_fallback_slot(rt)?) } else { None };
-            let encoded = self.run_child(rt, &id, &EncodeRequest { source, target: &reserved.path, codec: &codec, encoder: &selected, bitrate, quality: quality.as_deref(), duration_us, hold_frames, smallest, keep_order, decode: used_tier.as_ref().map(|t| t.1.as_slice()), lane_id: lane.map(|l| l.id.as_str()) });
+            // a CPU encoder whose memory grows with the CPUs: at most as many at once as fit
+            // (keyed by the encoder chosen now: a GPU lane's clip can fall back to the CPU)
+            let cpu_class = if selected.hardware || selected.remote { None } else { cpu_gate::CpuClass::of(&selected.codec) };
+            let ticket = match cpu_class {
+                Some(c) => Some(self.take_cpu_slot(rt, c, front)?),
+                None => None,
+            };
+            let encoded = self.run_child(rt, &id, &EncodeRequest { source, target: &reserved.path, codec: &codec, encoder: &selected, bitrate, quality: quality.as_deref(), duration_us, hold_frames, drop_frames: &drop_frames, smallest, keep_order, decode: used_tier.as_ref().map(|t| t.1.as_slice()), lane_id: lane.map(|l| l.id.as_str()), ticket: ticket.as_ref() });
+            let running_at_end = ticket.as_ref().map_or(0.0, |t| t.running_now());
+            drop(ticket);
             drop(fallback);
             timing.mark("encode");
             if let Err(code) = encoded {
@@ -1341,6 +1365,17 @@ impl Service {
                 // taken back from a node's queue: queued here again (see failItem)
                 if code == "withdrawn" {
                     return Err(service_error("NODE_WITHDRAWN"));
+                }
+                // killed for lack of memory (or by another SIGKILL): not this encoder's fault, so
+                // the same encoder and decode run it again once there is memory for it
+                if code == "out-of-memory" || code == "encoder-killed" {
+                    let oom = code == "out-of-memory";
+                    if oom {
+                        self.0.cpu_gate.note_oom(cpu_class, running_at_end);
+                    }
+                    self.after_kill(rt, item, oom, &mut killed_retries, cpu_class)?;
+                    tier_retry = true;
+                    continue;
                 }
                 // the same GPU encoder with a slower decode before giving up on it
                 if let Some(t) = used_tier {
@@ -1437,6 +1472,7 @@ impl Service {
             let verify_accel = if verify_mode == "full" { self.verify_decode_accel(&selected) } else { None };
             let verified_key = Self::decode_key(&selected);
             let me = self.clone();
+            let oom_before_verify = (self.0.o.oom_kills)();
             let verdict = self.0.o.tools.verify(&tools::VerifyRequest {
                 source,
                 candidate: &adopted.path,
@@ -1472,12 +1508,21 @@ impl Service {
                 eprintln!("[CONVERTER] Kept off its size target (option on): {} {}% smaller, target {}%", item.s("relativePath"), details["offTargetSavedPercent"], details["offTargetTargetPercent"]);
             }
             if !verdict.ok {
+                // a check's ffmpeg or ffprobe ended by a signal (no exit status) while the
+                // OOM-kill counters rose: killed for lack of memory, not a bad encode
+                let verify_oom = details.to_string().contains("invalid-runner-result") && matches!((oom_before_verify, (self.0.o.oom_kills)()), (Some(b), Some(a)) if a > b);
                 let retry = planner::decide_size_retry(size_retry, verdict.reason, &codec, &selected.codec, bitrate.unwrap_or(0.0), verdict.output_bytes.unwrap_or(0) as f64, target_bytes.unwrap_or(0.0)).unwrap_or((false, None));
                 let cleanup = self.cleanup_ownership(rt, &id, Some(&adopted_own), None, false);
                 if !cleanup.cleaned {
                     Self::compose_into(rt, &id, &adopted_own);
                     let detail = (verdict.reason == Some(super::super::verifier::reasons::SOURCE_CHANGED)).then(|| verify_source_detail(&details));
                     return Err(Fail { code: Some(verdict.reason.unwrap_or("VERIFICATION_FAILED").into()), retryable: verdict.retryable, detail, ..Default::default() });
+                }
+                if verify_oom && !rt.aborted() && !rt.lock().stopped() {
+                    self.0.cpu_gate.note_oom(None, 0.0);
+                    self.after_kill(rt, item, true, &mut killed_retries, None)?;
+                    tier_retry = true;
+                    continue;
                 }
                 if retry.0 {
                     size_retry += 1;
@@ -1702,7 +1747,7 @@ impl Service {
         // with the clip's name, shown as failure.detail in the snapshot (never stored)
         if super::detailed_failure(&code).is_some() {
             let m = rt.manifest();
-            let rel = m.item(item_id).and_then(|i| i.str("relativePath").map(str::to_string)).unwrap_or_default();
+            let rel = m.item(item_id).and_then(|i| i.str("relativePath")).unwrap_or_default();
             super::note_clip_refusal(m.id(), item_id, &rel, e);
         } else {
             super::set_failure_detail(rt.manifest().id(), item_id, None);
@@ -1792,21 +1837,20 @@ impl Service {
         if recovery_required || m.get("recovery").and_then(|r| r.get("action")) == Some(&json!("manual-intervention")) {
             return Ok(());
         }
-        let owns = |i: &Value| obj(i.get("ownedPaths")).len() > 0;
         if cancel {
             if m.state() != JobState::Cancelled || m.items.iter().any(|i| i.state().is_in_flight()) {
                 self.update(rt, |s| {
-                    let items = s.manifest.items.iter().map(|i| if i.state().is_in_flight() { ItemIn::Raw(merge(i.value(), &vec![("state", Some(ItemState::Cancelled.into())), ("failure", None)])) } else { ItemIn::Trusted(i.clone()) }).collect();
+                    let items = s.manifest.items.iter().map(|i| if i.state().is_in_flight() { ItemIn::Raw(merge(&i.value(), &vec![("state", Some(ItemState::Cancelled.into())), ("failure", None)])) } else { ItemIn::Trusted(i.clone()) }).collect();
                     Some(Patch::new().state(JobState::Cancelled).set("activeItemId", Value::Null).set("summary", Value::Null).set("summaryDismissed", json!(false)).set("failure", Value::Null).items(items))
                 })?;
             }
             self.emit(rt, "cancelled", vec![]);
             return Ok(());
         }
-        let owns_in_flight = |i: &Arc<Item>| i.state().is_in_flight() && owns(i.value());
+        let owns_in_flight = |i: &Arc<Item>| i.state().is_in_flight() && i.owns_paths();
         if stop && stop_while_paused && !m.items.iter().any(owns_in_flight) {
             self.update(rt, |s| {
-                let items = s.manifest.items.iter().map(|i| if i.state() == ItemState::Processing { ItemIn::Raw(merge(i.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None)])) } else { ItemIn::Trusted(i.clone()) }).collect();
+                let items = s.manifest.items.iter().map(|i| if i.state() == ItemState::Processing { ItemIn::Raw(merge(&i.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None)])) } else { ItemIn::Trusted(i.clone()) }).collect();
                 Some(Patch::new().state(JobState::Paused).set("activeItemId", Value::Null).set("recovery", Value::Null).items(items))
             })?;
             self.emit(rt, "paused", vec![]);
@@ -1815,8 +1859,8 @@ impl Service {
         if stop {
             self.update(rt, |s| {
                 let cur = &s.manifest;
-                let unresolved = cur.items.iter().find(|i| owns(i.value())).map(|i| i.value().clone());
-                let interrupted = cur.items.iter().find(|i| Some(i.id()) == stop_item.as_deref() && i.state() == ItemState::Processing && owns(i.value())).map(|i| i.id().to_string());
+                let unresolved = cur.items.iter().find(|i| i.owns_paths()).map(|i| i.value());
+                let interrupted = cur.items.iter().find(|i| Some(i.id()) == stop_item.as_deref() && i.state() == ItemState::Processing && i.owns_paths()).map(|i| i.id().to_string());
                 let mapped = match &stop_phase {
                     Some(JobState::Copying) => JobState::Copying,
                     Some(JobState::Replacing) => JobState::Replacing,
@@ -1837,9 +1881,9 @@ impl Service {
                 let un = unresolved.unwrap_or(json!({}));
                 let items = cur.items.iter().map(|i| {
                     if Some(i.id()) == interrupted.as_deref() {
-                        ItemIn::Raw(merge(i.value(), &vec![("state", Some(ItemState::Processing.into())), ("failure", None)]))
+                        ItemIn::Raw(merge(&i.value(), &vec![("state", Some(ItemState::Processing.into())), ("failure", None)]))
                     } else if i.state() == ItemState::Processing {
-                        ItemIn::Raw(merge(i.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None)]))
+                        ItemIn::Raw(merge(&i.value(), &vec![("state", Some(ItemState::Queued.into())), ("failure", None)]))
                     } else {
                         ItemIn::Trusted(i.clone())
                     }
@@ -1870,7 +1914,7 @@ impl Service {
         let summary = contracts::serialize_summary(m.get("counters").unwrap_or(&Value::Null));
         let s2 = summary.clone();
         self.update(rt, |s| {
-            let un = s.manifest.items.iter().find(|i| owns(i.value())).map(|i| i.value().clone()).unwrap_or(json!({}));
+            let un = s.manifest.items.iter().find(|i| i.owns_paths()).map(|i| i.value()).unwrap_or(json!({}));
             Some(Patch::new().state(JobState::Completed).set("activeItemId", Value::Null).set("summary", s2.clone()).set("summaryDismissed", json!(false))
                 .set("ownedPaths", un.get("ownedPaths").cloned().unwrap_or(json!({})))
                 .set("ownedArtifacts", un.get("ownedArtifacts").cloned().unwrap_or(json!({})))
@@ -2014,6 +2058,11 @@ impl Drop for FallbackSlot {
     }
 }
 
+/// the memory a GPU encode (or a check) killed for lack of memory waits for before it runs again
+const MEMORY_FOR_ANOTHER_ENCODE: u64 = 1 << 30;
+/// at most this long, then it runs again anyway (OOM_RETRIES bounds the tries)
+const MEMORY_WAIT: Duration = Duration::from_secs(10 * 60);
+
 /// NODE_FALLBACK_AT_ONCE: clips a node gave back, encoded here at once
 pub const NODE_FALLBACK_AT_ONCE: usize = 2;
 /// NODE_CHECK_EXTRA: a node's clips checked here beyond its own number at once
@@ -2048,6 +2097,77 @@ impl Service {
         *n += 1;
         drop(n);
         Ok(FallbackSlot(slots.clone()))
+    }
+
+    /// A place at the CPU gate (cpu_gate.rs) for a CPU encode of `class`: waits while as many
+    /// run as fit the memory and CPUs, or there is no room for one more yet. A Cancel or
+    /// Stop ends the wait.
+    fn take_cpu_slot(&self, rt: &Arc<Runtime>, class: cpu_gate::CpuClass, front: bool) -> SResult<cpu_gate::Ticket> {
+        let gate = self.0.cpu_gate.clone();
+        let mut waiting = false;
+        let result = loop {
+            if rt.aborted() || rt.lock().stopped() {
+                break Err(service_error("CANCELLED"));
+            }
+            let host = (self.0.o.read_host)();
+            match gate.try_take(class, front, &host) {
+                Ok(t) => break Ok(t),
+                Err(why) => {
+                    let memory = why == cpu_gate::Wait::Memory;
+                    if memory != waiting {
+                        waiting = memory;
+                        self.note_memory_wait(rt, memory);
+                    }
+                    gate.wait(Duration::from_millis(250));
+                }
+            }
+        };
+        if waiting {
+            self.note_memory_wait(rt, false);
+        }
+        result
+    }
+
+    /// waitingForMemory in the job's live progress: one more clip waits (or one fewer)
+    fn note_memory_wait(&self, rt: &Arc<Runtime>, on: bool) {
+        {
+            let mut s = rt.lock();
+            s.memory_waits = if on { s.memory_waits + 1 } else { s.memory_waits.saturating_sub(1) };
+        }
+        self.note_waiting(rt);
+    }
+
+    /// After an encode (or a check) was killed for lack of memory or by another SIGKILL: up to
+    /// OOM_RETRIES more times, after a pause that doubles each time and, for an encode outside
+    /// the CPU gate, until the memory it needs is free (at most MEMORY_WAIT); then the clip fails
+    /// with out-of-memory (or encoder-killed), which Retry failed runs again.
+    fn after_kill(&self, rt: &Arc<Runtime>, item: &Item_, oom: bool, retries: &mut u32, class: Option<cpu_gate::CpuClass>) -> SResult<()> {
+        let code = if oom { "OUT_OF_MEMORY" } else { "ENCODER_KILLED" };
+        *retries += 1;
+        if *retries > cpu_gate::OOM_RETRIES {
+            eprintln!("[CONVERTER] Not converted: {} was {} {} times; Retry failed runs it again", item.s("relativePath"), if oom { "stopped for lack of memory" } else { "killed" }, *retries);
+            return Err(Fail { code: Some(code.into()), retryable: true, ..Default::default() });
+        }
+        eprintln!("[CONVERTER] Encoding {} again once there is memory for it (retry {} of {})", item.s("relativePath"), *retries, cpu_gate::OOM_RETRIES);
+        let pause = Duration::from_millis(self.0.o.backoff_initial_ms.saturating_mul(1 << (*retries - 1)).min(self.0.o.backoff_max_ms.max(self.0.o.backoff_initial_ms)));
+        self.note_memory_wait(rt, true);
+        let started = std::time::Instant::now();
+        let result = loop {
+            if rt.aborted() || rt.lock().stopped() {
+                break Err(service_error("CANCELLED"));
+            }
+            if started.elapsed() >= pause {
+                // (a CPU encode's room is checked at the gate itself)
+                let host = (self.0.o.read_host)();
+                let need = if class.is_some() { 0 } else { MEMORY_FOR_ANOTHER_ENCODE };
+                if host.available == 0 || host.available >= need || started.elapsed() >= pause + MEMORY_WAIT {
+                    break Ok(());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        self.note_memory_wait(rt, false);
+        result
     }
 
     /// takeCheckSlot(runtime, lane, signal): per node, its own number plus NODE_CHECK_EXTRA
@@ -2142,4 +2262,15 @@ fn verify_source_detail(details: &Value) -> String {
 #[cfg(test)]
 pub(super) fn verify_source_detail_for_test(read: u64, stat: u64) -> String {
     verify_source_detail(&json!({ "statBytes": stat, "readBytes": read }))
+}
+
+/// A clip's relativePath and sourcePath as one 128-bit key (SHA-256 of both, cut to 128 bits):
+/// clips with a different pair share a key by chance only (about once in 2^128).
+fn clip_identity(relative: &str, source: &str) -> u128 {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update((relative.len() as u64).to_le_bytes());
+    h.update(relative.as_bytes());
+    h.update(source.as_bytes());
+    u128::from_le_bytes(h.finalize()[..16].try_into().unwrap())
 }

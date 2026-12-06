@@ -1,6 +1,6 @@
 # Daylight
 
-A complete interface pack for Sentry Six Manager, written from scratch
+A complete interface pack for Sentry Manager, written from scratch
 (new HTML, CSS and JavaScript; nothing from the built-in pages or Studio).
 It is built for the everyday Tesla owner: calm, friendly, plain language
 first, the technical details tucked into "More details".

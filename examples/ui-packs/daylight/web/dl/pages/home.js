@@ -28,7 +28,7 @@ function card({ tone = '', iconName, q, a, detail = '', body = '', action = '', 
 function safeCard() {
   const list = state.vehicles;
   if (!list.length) {
-    return card({ tone: 'warn', iconName: 'car', q: 'Is my car’s footage safe?', a: 'Let’s add your car first', detail: 'Tell Sentry Six where your Tesla’s footage is kept and it will start looking after it.', action: '<a class="btn btn-primary" href="#/settings/add-vehicle">Add my vehicle</a>' });
+    return card({ tone: 'warn', iconName: 'car', q: 'Is my car’s footage safe?', a: 'Let’s add your car first', detail: 'Tell Sentry Manager where your Tesla’s footage is kept and it will start looking after it.', action: '<a class="btn btn-primary" href="#/settings/add-vehicle">Add my vehicle</a>' });
   }
   const bad = list.filter((v) => !shareHealth(v).ok);
   if (bad.length) {
@@ -38,7 +38,7 @@ function safeCard() {
   const scanned = list.map((v) => v.inventory?.scannedAt).filter(Boolean);
   const last = scanned.length ? Math.max(...scanned) : null;
   const total = list.reduce((n, v) => n + (v.inventory?.recordings || 0), 0);
-  const protectedHint = 'Sentry Six only ever moves footage to the Recycle Bin. Nothing is deleted unless you say so.';
+  const protectedHint = 'Sentry Manager only ever moves footage to the Recycle Bin. Nothing is deleted unless you say so.';
   return card({ tone: 'good', iconName: 'shieldCheck', q: 'Is my car’s footage safe?', a: 'Yes, everything looks good', detail: `${plural(total, 'recording')} kept${last ? ` · checked ${ago(last)}` : ''}. ${protectedHint}`, action: '<a class="btn btn-soft" href="#/footage">Look at my footage</a>' });
 }
 

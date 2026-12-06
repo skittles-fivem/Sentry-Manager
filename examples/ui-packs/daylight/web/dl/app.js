@@ -79,7 +79,7 @@ export function updateBadges() {
   set('encoder', converting ? '•' : '', 'busy');
   set('more', unread ? String(unread) : '', 'bad');
   $('#bell-top').setAttribute('aria-label', unread ? `Alerts, ${unread} new` : 'Alerts');
-  document.title = `${unread ? `(${unread}) ` : ''}${ROUTES[current.route]?.label || 'Today'} · Sentry Six`;
+  document.title = `${unread ? `(${unread}) ` : ''}${ROUTES[current.route]?.label || 'Today'} · Sentry Manager`;
 }
 
 // ---------- the server's bars at the top of the page ----------
@@ -302,6 +302,8 @@ document.addEventListener('error', (e) => {
   state.loaded = true;
   render();
   connect();
+  // once after an update: what changed (whatsnew.js)
+  import('./whatsnew.js').then((m) => m.whatsNewAfterUpdate()).catch(() => {});
 })();
 
 // Footage thumbnails flip through their recording under the mouse (web/scrub.js)

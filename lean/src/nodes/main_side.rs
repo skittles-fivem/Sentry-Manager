@@ -1,4 +1,4 @@
-//! nodes.js, the main side: other Sentry Six Managers paired here encode
+//! nodes.js, the main side: other Sentry Managers paired here encode
 //! clips for this one. Each GPU of a node, and its CPU, is a lane in the
 //! Encoder (device "node:<id>@<its device>"; "node:<id>" for a node of an
 //! older version, which lists no devices): this server reads the clip from

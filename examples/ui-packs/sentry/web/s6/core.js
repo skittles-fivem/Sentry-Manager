@@ -4,7 +4,7 @@ export const esc = (s) =>
     (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
   );
 /** A request that never reached the server (connection dropped, server busy or restarting). */
-export const OFFLINE_TEXT = "Can't reach Sentry Six Manager right now. Check the connection and try again.";
+export const OFFLINE_TEXT = "Can't reach Sentry Manager right now. Check the connection and try again.";
 export const offline = (e) =>
   !!e?.offline || (e instanceof TypeError && /fetch|import|network|load failed/i.test(e.message || ''));
 const wait = (ms, signal) =>

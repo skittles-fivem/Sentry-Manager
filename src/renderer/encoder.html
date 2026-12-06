@@ -6,7 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Encoder · Sentry Studio</title>
     <!-- Sentry Studio's converter on a page of its own (the Encoder tab of
-         Sentry Six Manager): the converter markup from index.html with the
+         Sentry Manager): the converter markup from index.html with the
          same element IDs, driven by scripts/features/footageConverter.js
          through encoder.js. None of the viewer is here.
 
@@ -253,6 +253,7 @@
                             <p id="converterLanesTotal" class="converter-disclosure"></p>
                         </div>
                         <p id="converterConcurrencyHint" class="converter-disclosure" data-i18n="ui.converter.parallelConversionsHint">How many clips are converted at the same time. Hardware encoders may limit simultaneous sessions; software encoding uses more CPU and memory.</p>
+                        <p id="converterCpuLimitNote" class="converter-disclosure converter-cpu-limit" role="status" hidden></p>
                     </fieldset>
 
                     <fieldset class="converter-fieldset">

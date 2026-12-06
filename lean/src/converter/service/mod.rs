@@ -10,6 +10,7 @@
 //! number at once, as Node does when none of a job's GPUs is found; helper
 //! servers are not ported yet).
 
+pub mod cpu_gate;
 mod encode;
 pub mod lanes;
 mod recover;
@@ -377,7 +378,7 @@ pub fn merge(item: &Value, changes: &Changes) -> Value {
 /// the item list with one clip replaced
 pub fn with_item(current: &Manifest, id: &str, f: impl FnOnce(&Value) -> Value) -> Vec<ItemIn> {
     let mut f = Some(f);
-    current.items.iter().map(|it| if it.id() == id { ItemIn::Raw((f.take().unwrap())(it.value())) } else { ItemIn::Trusted(it.clone()) }).collect()
+    current.items.iter().map(|it| if it.id() == id { ItemIn::Raw((f.take().unwrap())(&it.value())) } else { ItemIn::Trusted(it.clone()) }).collect()
 }
 
 /// The state a paused job's recovery record was taken in (recovery.fromState).
@@ -465,6 +466,13 @@ pub struct Options {
     pub decode_accel: Option<Arc<dyn Fn(&str, bool, Option<&super::planner::Device>) -> Option<Vec<String>> + Send + Sync>>,
     /// the Recycle Bin for an original left beside its converted copy (leftovers.rs)
     pub originals_bin: Option<Arc<dyn super::leftovers::OriginalsBin>>,
+    /// the kernel's OOM-kill counters (cpu_gate::oom_kills; tests: a fake)
+    pub oom_kills: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
+    /// the memory and CPUs CPU encodes are planned with (cpu_gate::read_host; tests: a fake)
+    pub read_host: Arc<dyn Fn() -> cpu_gate::Host + Send + Sync>,
+    /// tests: called when a finished job's runtime is about to leave the map (forget_finished)
+    #[cfg(test)]
+    pub before_forget: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Options {
@@ -493,6 +501,10 @@ impl Options {
             remote_nodes: None,
             compare_picture: None,
             originals_bin: None,
+            oom_kills: Arc::new(cpu_gate::oom_kills),
+            read_host: Arc::new(cpu_gate::read_host),
+            #[cfg(test)]
+            before_forget: None,
         }
     }
 }
@@ -566,7 +578,11 @@ impl Snap {
         self.detailed.get_or_init(|| {
             let mut detailed = HashMap::new();
             for (n, it) in self.items.iter().enumerate() {
-                if let Some(d) = with_detail_from(it.value(), |item| self.details.get(item).cloned()) {
+                // (only a clip whose refusal shows a detail is read back)
+                if it.failure_code().and_then(detailed_failure).is_none() {
+                    continue;
+                }
+                if let Some(d) = with_detail_from(&it.value(), |item| self.details.get(item).cloned()) {
                     detailed.insert(n, d);
                 }
             }
@@ -587,10 +603,9 @@ impl Snap {
         self.items.is_empty()
     }
 
-    /// clip `n` as the job keeps it: for its fields the snapshot shows unchanged (all but
-    /// the private ones and failure)
-    pub fn stored(&self, n: usize) -> &Value {
-        self.items[n].value()
+    /// clip `n` as the job keeps it (what it holds of every clip: its id, state and facts)
+    pub fn clip(&self, n: usize) -> &super::jobstore::Item {
+        &self.items[n]
     }
 
     /// the job's videos converted, skipped and failed (`Tally` of each clip as kept)
@@ -609,11 +624,14 @@ impl Snap {
 
     /// clip `n` as public_snapshot shows it
     pub fn item(&self, n: usize) -> Value {
-        let v = self.detailed().get(&n).unwrap_or_else(|| self.items[n].value());
-        if !PRIVATE_SNAPSHOT_KEYS.iter().any(|k| carries_private(v, k)) {
-            return v.clone();
+        let v = match self.detailed().get(&n) {
+            Some(d) => d.clone(),
+            None => self.items[n].value(),
+        };
+        if !PRIVATE_SNAPSHOT_KEYS.iter().any(|k| carries_private(&v, k)) {
+            return v;
         }
-        let mut c = obj(Some(v));
+        let mut c = obj(Some(&v));
         for k in PRIVATE_SNAPSHOT_KEYS {
             c.shift_remove(k);
         }
@@ -686,6 +704,8 @@ pub struct RtState {
     pub consuming: bool,
     /// a node's clips being checked here, per node (takeCheckSlot)
     pub node_checks: HashMap<String, usize>,
+    /// clips waiting for memory before their encode (live progress waitingForMemory)
+    pub memory_waits: usize,
 }
 
 pub struct Runtime {
@@ -739,6 +759,7 @@ impl Runtime {
                 default_lane: None,
                 consuming: false,
                 node_checks: HashMap::new(),
+                memory_waits: 0,
             }),
             cv: Condvar::new(),
             persist: Mutex::new(()),
@@ -781,7 +802,7 @@ impl RtState {
         self.commit_holder.clone().or_else(|| self.lead_item_id.clone())
     }
     pub fn item(&self, id: &str) -> Option<Value> {
-        self.manifest.item(id).map(|i| i.value().clone())
+        self.manifest.item(id).map(|i| i.value())
     }
     pub fn concurrency(&self) -> usize {
         let c = self.manifest.config().get("concurrency").cloned().unwrap_or(Value::Null);
@@ -811,6 +832,8 @@ pub struct Inner {
     pub decode_broken: Mutex<std::collections::HashSet<String>>,
     /// verify decodes that fell back to the CPU, per GPU and encoder
     pub verify_fallbacks: Mutex<HashMap<String, u32>>,
+    /// CPU encodes at once on this server, by their memory (every job and automatic conversion)
+    pub cpu_gate: Arc<cpu_gate::CpuGate>,
 }
 
 /// createConverterJobService
@@ -835,11 +858,17 @@ impl Service {
             fallbacks: Arc::new((Mutex::new(0), Condvar::new())),
             decode_broken: Mutex::new(Default::default()),
             verify_fallbacks: Mutex::new(HashMap::new()),
+            cpu_gate: cpu_gate::CpuGate::new(),
         }))
     }
 
     pub fn store(&self) -> &Arc<JobStore> {
         &self.0.o.store
+    }
+
+    /// devices' cpuLimits (cpu_gate::CpuGate::limits_json)
+    pub fn cpu_limits(&self) -> Value {
+        self.0.cpu_gate.limits_json(&(self.0.o.read_host)())
     }
 
     // ---- events
@@ -1011,7 +1040,7 @@ impl Service {
             let combined: Arc<Mutex<Option<Own>>> = Arc::new(Mutex::new(None));
             let c2 = combined.clone();
             me.update(&rt, |s| {
-                let item = s.manifest.item(&item_id).map(|i| i.value().clone());
+                let item = s.manifest.item(&item_id).map(|i| i.value());
                 let base = match &item {
                     Some(i) => ownership_of(i),
                     None => ownership_of(&Value::Object(s.manifest.top.clone())),
@@ -1108,13 +1137,20 @@ impl Service {
     }
 
     fn forget_finished(&self, rt: &Arc<Runtime>) {
+        // (called with the commands' lock held; the map's lock first, then the runtime's, as
+        // list_summaries takes them: a relaunch between the check and the removal would leave
+        // the runtime running out of the map, and the next command make a second, idle one)
+        let mut jobs = self.0.jobs.lock().unwrap();
         let s = rt.lock();
         let id = s.manifest.id().to_string();
         if s.running || self.0.shutting_down.load(Ordering::SeqCst) || !s.manifest.state().is_terminal() || s.recovery_required {
             return;
         }
         drop(s);
-        let mut jobs = self.0.jobs.lock().unwrap();
+        #[cfg(test)]
+        if let Some(hook) = &self.0.o.before_forget {
+            hook();
+        }
         if jobs.get(&id).is_some_and(|r| Arc::ptr_eq(r, rt)) {
             jobs.remove(&id);
         }
@@ -1280,14 +1316,19 @@ impl Service {
 
     /// pause(id)
     pub fn pause(&self, id: &str) -> SResult<Value> {
+        self.pause_snap(id).map(|s| s.to_value())
+    }
+
+    /// pause, its answer a [`Snap`] (no copy of every clip)
+    pub fn pause_snap(&self, id: &str) -> SResult<Snap> {
         self.mutate(|| {
             let rt = self.ensure_runtime(id)?;
             if rt.manifest().state().is_terminal() {
-                return Ok(public_snapshot(&rt.manifest()));
+                return Ok(Snap::of(&rt.manifest()));
             }
             rt.lock().pause_requested = true;
             self.emit(&rt, "pause_requested", vec![]);
-            Ok(public_snapshot(&rt.manifest()))
+            Ok(Snap::of(&rt.manifest()))
         })
     }
 
@@ -1300,6 +1341,11 @@ impl Service {
 
     /// resume(id)
     pub fn resume(&self, id: &str) -> SResult<Value> {
+        self.resume_snap(id).map(|s| s.to_value())
+    }
+
+    /// resume, its answer a [`Snap`] (no copy of every clip)
+    pub fn resume_snap(&self, id: &str) -> SResult<Snap> {
         self.mutate(|| {
             let rt = self.live_runtime(id)?;
             let (state, pause_requested, running, from) = {
@@ -1312,7 +1358,7 @@ impl Service {
             if from == Some(JobState::Replacing) && !running {
                 self.resolve_replacement_before_cancel(&rt, id, true)?;
                 self.emit(&rt, "resumed", vec![]);
-                return Ok(public_snapshot(&rt.manifest()));
+                return Ok(Snap::of(&rt.manifest()));
             }
             if state != JobState::Paused && running {
                 {
@@ -1322,7 +1368,7 @@ impl Service {
                 }
                 Self::wake_paused(&rt);
                 self.emit(&rt, "resumed", vec![]);
-                return Ok(public_snapshot(&rt.manifest()));
+                return Ok(Snap::of(&rt.manifest()));
             }
             self.release_interrupted_save(&rt, false)?;
             let m = rt.manifest();
@@ -1340,7 +1386,7 @@ impl Service {
                 self.relaunch_async(&rt);
             }
             self.emit(&rt, "resumed", vec![]);
-            Ok(public_snapshot(&rt.manifest()))
+            Ok(Snap::of(&rt.manifest()))
         })
     }
 
@@ -1362,6 +1408,11 @@ impl Service {
 
     /// cancel(id)
     pub fn cancel(&self, id: &str) -> SResult<Value> {
+        self.cancel_snap(id).map(|s| s.to_value())
+    }
+
+    /// cancel, its answer a [`Snap`] (no copy of every clip)
+    pub fn cancel_snap(&self, id: &str) -> SResult<Snap> {
         self.mutate(|| {
             let rt = self.live_runtime(id)?;
             if recorded_from(&rt.manifest()) == Some(JobState::Replacing) {
@@ -1373,7 +1424,7 @@ impl Service {
                 return Err(service_error("RECOVERY_REQUIRED"));
             }
             if m.state() == JobState::Cancelled {
-                return Ok(public_snapshot(&m));
+                return Ok(Snap::of(&m));
             }
             {
                 let mut s = rt.lock();
@@ -1390,7 +1441,7 @@ impl Service {
             } else {
                 self.finalize(&rt)?;
             }
-            Ok(public_snapshot(&rt.manifest()))
+            Ok(Snap::of(&rt.manifest()))
         })
     }
 
@@ -1422,6 +1473,11 @@ impl Service {
 
     /// retryFailed(id)
     pub fn retry_failed(&self, id: &str) -> SResult<Value> {
+        self.retry_failed_snap(id).map(|s| s.to_value())
+    }
+
+    /// retry_failed, its answer a [`Snap`] (no copy of every clip)
+    pub fn retry_failed_snap(&self, id: &str) -> SResult<Snap> {
         self.mutate(|| {
             let rt = self.live_runtime(id)?;
             let m = rt.manifest();
@@ -1438,14 +1494,14 @@ impl Service {
                 return Err(service_error("NO_FAILED_ITEMS"));
             }
             for item in m.items.iter().filter(|i| i.state() == ItemState::Failed) {
-                if !self.reconcile_item_ownership(&rt, item.id(), Some(ownership_of(item.value())), false)? {
-                    log_line(format!("[CONVERTER] Retry failed refused: the files clip {:?} ({id} {}) kept from its failed run could not be cleaned up, so no clip ran again", item.str("relativePath").unwrap_or(""), item.id()));
+                if !self.reconcile_item_ownership(&rt, item.id(), Some(ownership_of(&item.value())), false)? {
+                    log_line(format!("[CONVERTER] Retry failed refused: the files clip {:?} ({id} {}) kept from its failed run could not be cleaned up, so no clip ran again", item.str("relativePath").unwrap_or_default(), item.id()));
                     return Err(service_error("RECOVERY_REQUIRED"));
                 }
             }
             self.update(&rt, |s| {
                 let items = s.manifest.items.iter().map(|i| if i.state() == ItemState::Failed {
-                    ItemIn::Raw(merge(i.value(), &vec![("state", Some(ItemState::Queued.into())), ("attempts", Some(json!(0))), ("failure", None), ("resultCode", None)]))
+                    ItemIn::Raw(merge(&i.value(), &vec![("state", Some(ItemState::Queued.into())), ("attempts", Some(json!(0))), ("failure", None), ("resultCode", None)]))
                 } else {
                     ItemIn::Trusted(i.clone())
                 }).collect();
@@ -1459,12 +1515,17 @@ impl Service {
             }
             let ids = Self::queued_ids(&rt.manifest());
             self.launch(&rt, false, ids);
-            Ok(public_snapshot(&rt.manifest()))
+            Ok(Snap::of(&rt.manifest()))
         })
     }
 
     /// dismissSummary(id)
     pub fn dismiss_summary(&self, id: &str) -> SResult<Value> {
+        self.dismiss_summary_snap(id).map(|s| s.to_value())
+    }
+
+    /// dismiss_summary, its answer a [`Snap`] (no copy of every clip)
+    pub fn dismiss_summary_snap(&self, id: &str) -> SResult<Snap> {
         // (with the other commands, so it cannot interleave with a Retry failed, Cancel or Discard)
         self.mutate(|| {
             let rt = self.ensure_runtime(id)?;
@@ -1473,7 +1534,7 @@ impl Service {
             }
             self.update(&rt, |_| Some(Patch::new().set("summary", Value::Null).set("summaryDismissed", json!(true))))?;
             self.emit(&rt, "summary_dismissed", vec![]);
-            let snap = public_snapshot(&rt.manifest());
+            let snap = Snap::of(&rt.manifest());
             // (a finished job's runtime is not kept for the life of the app)
             self.forget_finished(&rt);
             Ok(snap)
@@ -1483,6 +1544,11 @@ impl Service {
     /// setConcurrency(id, value): a job with lanes gives the number to its
     /// one GPU still here, else carries on without lanes
     pub fn set_concurrency(&self, id: &str, value: &Value) -> SResult<Value> {
+        self.set_concurrency_snap(id, value).map(|s| s.to_value())
+    }
+
+    /// set_concurrency, its answer a [`Snap`] (no copy of every clip)
+    pub fn set_concurrency_snap(&self, id: &str, value: &Value) -> SResult<Snap> {
         self.mutate(|| {
             if !contracts::is_valid_concurrency(value) {
                 return Err(service_error("INVALID_CONCURRENCY"));
@@ -1499,12 +1565,12 @@ impl Service {
                     None => lanes.as_array().unwrap().iter().filter_map(|l| l["device"].as_str().map(str::to_string)).collect(),
                 };
                 if kept.len() == 1 {
-                    return self.set_lanes_now(&rt, &json!([{ "device": kept[0], "concurrency": n }]));
+                    return self.set_lanes_now_snap(&rt, &json!([{ "device": kept[0], "concurrency": n }]));
                 }
-                return self.drop_lanes(&rt, n);
+                return self.drop_lanes_snap(&rt, n);
             }
             if rt.lock().concurrency() as i64 == n {
-                return Ok(public_snapshot(&rt.manifest()));
+                return Ok(Snap::of(&rt.manifest()));
             }
             self.update(&rt, |s| {
                 let mut c = s.manifest.config().clone();
@@ -1512,12 +1578,17 @@ impl Service {
                 Some(Patch::new().set("config", c))
             })?;
             self.start_missing_workers(&rt);
-            Ok(public_snapshot(&rt.manifest()))
+            Ok(Snap::of(&rt.manifest()))
         })
     }
 
     /// setLanes(id, lanes): conversions at once per GPU changed while the job runs
     pub fn set_lanes(&self, id: &str, value: &Value) -> SResult<Value> {
+        self.set_lanes_snap(id, value).map(|s| s.to_value())
+    }
+
+    /// set_lanes, its answer a [`Snap`] (no copy of every clip)
+    pub fn set_lanes_snap(&self, id: &str, value: &Value) -> SResult<Snap> {
         self.mutate(|| {
             let lanes = match contracts::normalize_lanes(value) {
                 Ok(Some(l)) => l,
@@ -1531,7 +1602,7 @@ impl Service {
             if rt.manifest().config()["profileId"] == contracts::SMALLEST_PROFILE_ID {
                 return Err(service_error("INVALID_LANES"));
             }
-            self.set_lanes_now(&rt, &lanes)
+            self.set_lanes_now_snap(&rt, &lanes)
         })
     }
 
@@ -1954,8 +2025,9 @@ pub(crate) mod snap_tests {
             .items
             .iter()
             .map(|it| {
-                let detailed = with_failure_detail(m.id(), it.value());
-                let v = detailed.as_ref().unwrap_or_else(|| it.value());
+                let value = it.value();
+                let detailed = with_failure_detail(m.id(), &value);
+                let v = detailed.as_ref().unwrap_or(&value);
                 if !PRIVATE_SNAPSHOT_KEYS.iter().any(|k| carries_private(v, k)) {
                     return v.clone();
                 }
@@ -2043,7 +2115,7 @@ pub(crate) mod snap_tests {
             assert_eq!(serde_json::to_string(&a).unwrap(), serde_json::to_string(&b).unwrap(), "{n} clips");
             if n > 256 {
                 // (what the clips hold that the snapshot changes: private fields, refusal details)
-                assert!(m.items.iter().any(|i| carries_private(i.value(), "ownedPaths")));
+                assert!(m.items.iter().any(|i| carries_private(&i.value(), "ownedPaths")));
                 assert!(want["items"].as_array().unwrap().iter().all(|i| i.get("ownedPaths").is_none_or(|o| o.as_object().is_some_and(|o| o.is_empty()))));
                 assert!(want["items"].as_array().unwrap().iter().any(|i| i["failure"]["detail"].is_string()));
                 assert_eq!(a["itemsTruncated"], true);
@@ -2052,6 +2124,9 @@ pub(crate) mod snap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod bigjob_cost;
 
 #[cfg(test)]
 mod transition_cost {
@@ -2110,7 +2185,7 @@ mod transition_cost {
         for _ in 0..reps {
             let mut c = 0u64;
             for k in 0..s.len() {
-                let it = s.stored(k);
+                let it = s.clip(k).value();
                 if it["kind"] == "video" && matches!(it["state"].as_str(), Some("completed" | "skipped" | "failed")) { c += 1; }
             }
             std::hint::black_box(c);

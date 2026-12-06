@@ -126,7 +126,7 @@ impl Accounts {
     }
 
     pub fn with_clock(db: Arc<Db>, now: Box<dyn Fn() -> i64 + Send + Sync>) -> Accounts {
-        Accounts { db, issuer: "Sentry Six Manager".into(), pending: Mutex::new(HashMap::new()), records: Mutex::new(()), now }
+        Accounts { db, issuer: "Sentry Manager".into(), pending: Mutex::new(HashMap::new()), records: Mutex::new(()), now }
     }
 
     /// `{ role: 'admin', ...stored }`; an error when the account's record cannot be read
@@ -207,6 +207,25 @@ impl Accounts {
             return Err(refuse(400, "The role is admin or viewer."));
         }
         Ok((meta_key(username), json!({ "role": role })))
+    }
+
+    // ---- what's new
+    /// The newest build whose changes this account has seen (What's new), None before the first.
+    pub fn changelog_seen(&self, username: &str) -> Result<Option<u64>, DbError> {
+        Ok(self.meta(username)?.get("changelogSeen").and_then(Value::as_u64).filter(|n| *n > 0))
+    }
+
+    /// Records that this account has seen the changes up to `build` (never goes back); the newest seen.
+    pub fn set_changelog_seen(&self, username: &str, build: u64) -> Result<u64, DbError> {
+        let _one = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = self.meta(username)?;
+        let was = m.get("changelogSeen").and_then(Value::as_u64).unwrap_or(0);
+        if build <= was {
+            return Ok(was);
+        }
+        m.insert("changelogSeen".into(), json!(build));
+        self.set_meta(username, &m)?;
+        Ok(build)
     }
 
     // ---- two-step sign-in
@@ -378,6 +397,7 @@ static VIEWER_POSTS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"^/api/dashboards$",
         r"^/api/notifications/[^/]+/(read|dismiss)$",
         r"^/api/notifications/read$",
+        r"^/api/changelog/seen$",
         r"^/api/studio/(readDir|readFile|exists|stat|thumbnail)$",
     ]
     .iter()
@@ -488,7 +508,7 @@ mod tests {
         db.put_user("u", "s", "h").unwrap();
         let s = a.start_totp("u").unwrap();
         let secret = s["secret"].as_str().unwrap().to_string();
-        assert!(s["uri"].as_str().unwrap().starts_with("otpauth://totp/Sentry%20Six%20Manager%3Au?secret="));
+        assert!(s["uri"].as_str().unwrap().starts_with("otpauth://totp/Sentry%20Manager%3Au?secret="));
         let now = clock.load(Ordering::SeqCst);
         let code = totp(&secret, now / 1000 / 30);
         let recovery = a.enable_totp("u", &code).unwrap();

@@ -42,7 +42,7 @@ that, and the policy's last result says how much it freed.
 
 ## Jobs
 
-**Jobs** lists what Sentry Six Manager did and is doing for the selected
+**Jobs** lists what Sentry Manager did and is doing for the selected
 vehicle: inventory scans, conversions (with the energy they used), moves to
 and from the Recycle Bin and policy runs, newest first, with how long each
 took. A job that a restart stopped (a scan, a move) shows as *interrupted*;

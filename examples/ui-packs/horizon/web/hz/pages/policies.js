@@ -74,7 +74,7 @@ export default {
     const [asked, ...rest] = String(opts.sub || '').split('/');
     const tab = pickSubTab('sentry-policies-tab', POLICY_TABS.map(([k]) => k), asked);
     const [, , mod] = POLICY_TABS.find(([k]) => k === tab);
-    if (tab !== 'retention') document.title = 'Per car · Policies · Horizon · Sentry Six Manager';
+    if (tab !== 'retention') document.title = 'Per car · Policies · Horizon · Sentry Manager';
     // (the sub-page's box is display: contents, as .page, so its panels sit in the view's grid)
     el.innerHTML = `${subTabsHtml(POLICY_TABS, tab, { href: (k) => `#/policies/${k}`, label: 'Policies sections', cls: 'segs' })}<div class="page" data-subview></div>`;
     const m = await mod.mount(el.querySelector('[data-subview]'), { ...opts, sub: rest.join('/') });

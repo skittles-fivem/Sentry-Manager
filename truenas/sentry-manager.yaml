@@ -1,11 +1,11 @@
-# Sentry Six Manager on TrueNAS SCALE 24.10 or newer (Apps run on Docker).
+# Sentry Manager on TrueNAS SCALE 24.10 or newer (Apps run on Docker).
 #
 #   Apps > Discover Apps > (three dots, top right) > Install via YAML
-#   Name: sentry-six-manager, paste this file, change the lines marked
+#   Name: sentry-manager, paste this file, change the lines marked
 #   CHANGE, then Save. Full steps: docs/truenas.md (or docs/USER-GUIDE.md).
 #
 # The web UI is then on https://<truenas>:9000. The setup code and the HTTPS
-# fingerprint are in the app's logs (Apps > Installed > sentry-six-manager >
+# fingerprint are in the app's logs (Apps > Installed > sentry-manager >
 # Workloads > the log icon).
 #
 # Update (System > Shell, it asks for your password), then Stop and Start the app:
@@ -15,9 +15,9 @@
 # that # (nothing else): the rest of the line is already lined up.
 
 services:
-  sentry-six-manager:
+  sentry-manager:
     image: ghcr.io/skittles-fivem/sentry-manager:latest
-    container_name: sentry-six-manager
+    container_name: sentry-manager
     restart: unless-stopped
     # time to stop cleanly mid-conversion
     stop_grace_period: 1m
@@ -53,7 +53,7 @@ services:
     volumes:
       # CHANGE: a dataset of its own for accounts, settings, journals,
       # thumbnails and converter staging (not inside the footage dataset)
-      - /mnt/tank/apps/sentry-six-manager:/data
+      - /mnt/tank/apps/sentry-manager:/data
 
       # OPTIONAL, CHANGE: the dataset with the Tesla footage; then Settings >
       # Add vehicle > Folder in the container: /footage/my-car. More

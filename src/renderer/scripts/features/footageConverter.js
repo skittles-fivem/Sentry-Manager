@@ -280,13 +280,57 @@ const SOURCE_CHANGED_REASONS = [
     [/ctime_ns/, 'changedCtime', `The file changed after it was checked: its metadata time (ctime) changed while it was read. ${KEPT} Run it again.`],
 ];
 
+// failures without a detail that still need plain words: an encode stopped
+// from outside (out of memory, or killed), tried again 3 times by the server
+// (web/clipFailure.js has the same words for the other interfaces)
+const NO_DETAIL_REASONS = {
+    'out-of-memory': ['failedOutOfMemory', 'The server ran out of memory while encoding this clip, so Linux stopped the encode. It was tried again 3 times, and fewer clips now encode at once on the CPU. Retry failed runs it again; if it keeps happening, lower Clips at once or give the server more memory.'],
+    'encoder-killed': ['failedEncoderKilled', 'Something outside the app stopped the encode (it was killed). It was tried again 3 times. Retry failed runs it again.'],
+};
+
 function refusalWhy(failure, message = (_key, fallback) => fallback) {
     const detail = typeof failure?.detail === 'string' ? failure.detail.trim() : '';
-    if (!detail) return null;
+    if (!detail) {
+        const words = Object.hasOwn(NO_DETAIL_REASONS, failure?.code) ? NO_DETAIL_REASONS[failure.code] : null;
+        return words ? { plain: message(words[0], words[1]), detail: '' } : null;
+    }
     const changed = failure?.code === 'source-changed';
     const hit = (changed ? SOURCE_CHANGED_REASONS : REFUSAL_REASONS).find(([pattern]) => pattern.test(detail));
     const plain = hit ? message(hit[1], hit[2]) : changed ? message('changedOther', `The file changed after it was checked. ${KEPT}`) : message('refusalOther', 'A safety check on the file did not pass, so it was not touched.');
     return { plain, detail: hit?.[1] === 'refusalNotKnown' ? '' : detail };
+}
+
+// "Clips at once" on the CPU: the server runs fewer CPU encodes at once than
+// the setting when more would not fit its memory, would leave each fewer than
+// two CPUs, or after an encode ran out of memory (the devices answer's
+// cpuLimits). web/cpuLimits.js has the same words for the other interfaces;
+// tools/cpuLimits.test.js keeps them the same.
+const CPU_LIMIT_NAMES = { av1: 'AV1', h265: 'H.265' };
+function cpuLimitLine(answer, run = {}, message = (_key, fallback, params) => String(fallback).replace(/\{(\w+)\}/g, (match, name) => params?.[name] ?? match)) {
+    const key = run.profileId === 'smallest' || run.codec !== 'av1' ? 'h265' : 'av1';
+    const limit = answer?.cpuLimits?.[key];
+    if (!limit || !Number.isSafeInteger(limit.atOnce) || limit.atOnce < 1 || limit.reason === 'none') return '';
+    let setting;
+    const lanes = Array.isArray(run.lanes) ? run.lanes.filter((l) => l && Number(l.concurrency) > 0) : [];
+    if (run.profileId === 'smallest') setting = Number(run.concurrency) || lanes.reduce((n, l) => n + Number(l.concurrency), 0);
+    else if (lanes.length) setting = Number(lanes.find((l) => l.device === 'cpu')?.concurrency) || 0;
+    else {
+        const devices = Array.isArray(answer?.devices) ? answer.devices : [];
+        const chosen = answer?.defaultDevices?.[key];
+        const cpu = chosen ? chosen === 'cpu' : !devices.some((d) => d && d.id !== 'cpu' && d.kind !== 'cpu' && d.kind !== 'node');
+        setting = cpu ? Number(run.concurrency) || 1 : 0;
+    }
+    if (!(setting > limit.atOnce)) return '';
+    const gb = (bytes) => {
+        const n = Math.round((Number(bytes) / 1024 ** 3) * 10) / 10;
+        return `${Number.isInteger(n) ? n : n.toFixed(1)} GB`;
+    };
+    // (the server counts front-camera clips: another camera's clip counts less)
+    const params = { codec: CPU_LIMIT_NAMES[key], count: limit.atOnce, clips: limit.atOnce === 1 ? 'clip' : 'clips', each: gb(limit.perEncodeBytes), memory: gb(limit.memoryBytes), cpus: limit.cpus, usable: limit.usableCpus || limit.cpus };
+    if (limit.reason === 'memory') return message('cpuLimitMemory', '{codec} on the CPU: at most {count} front-camera {clips} at once on this server (each uses about {each} of its {memory} memory with {cpus} CPUs; other cameras\' clips use less, so more of them run).', params);
+    if (limit.reason === 'after-out-of-memory') return message('cpuLimitAfterOom', '{codec} on the CPU: at most {count} front-camera {clips} at once on this server: an encode ran out of memory, so fewer run until the server restarts.', params);
+    if (limit.reason === 'cpus') return message('cpuLimitCpus', '{codec} on the CPU: at most {count} front-camera {clips} at once on this server, so each gets at least 2 of its {usable} CPUs.', params);
+    return message('cpuLimitOther', '{codec} on the CPU: at most {count} front-camera {clips} at once on this server.', params);
 }
 
 // What a replace job did with leftover files of an earlier replace
@@ -454,6 +498,7 @@ function collectElements(root) {
         concurrencyCustomRow: byId('converterConcurrencyCustomRow'),
         lanes: byId('converterLanes'),
         lanesTotal: byId('converterLanesTotal'),
+        cpuLimitNote: byId('converterCpuLimitNote'),
         outputOptions: all('[data-converter-output]'),
         replaceOption: byId('converterReplaceOption'),
         replaceInput: byId('converterOutputReplace'),
@@ -761,7 +806,23 @@ function createFootageConverterController(options = {}) {
         return (jobActive() ? snapshot?.config?.profileId : selectedProfile()) !== 'smallest';
     }
 
+    // the devices answer (its cpuLimits: how many CPU encodes run at once here)
+    let devicesAnswer = null;
+
+    // under "Parallel conversions": fewer CPU encodes run at once than set, and why
+    function updateCpuLimitNote() {
+        if (!elements.cpuLimitNote) return;
+        const config = jobActive() ? snapshot?.config : null;
+        const run = config
+            ? { codec: config.codec, profileId: config.profileId, concurrency: config.concurrency, lanes: config.lanes }
+            : { codec: selectedCodec(), profileId: selectedProfile(), concurrency: rowsShown() ? undefined : selectedConcurrency(), lanes: rowsShown() ? activeLanes() : null };
+        const line = cpuLimitLine(devicesAnswer, run, message);
+        setText(elements.cpuLimitNote, line);
+        setHidden(elements.cpuLimitNote, !line);
+    }
+
     function updateRowsShown() {
+        updateCpuLimitNote();
         if (!lanesMode()) return;
         setHidden(elements.lanes, !rowsShown());
         setHidden(elements.concurrency, rowsShown());
@@ -921,6 +982,7 @@ function createFootageConverterController(options = {}) {
     }
 
     function renderLanes() {
+        updateCpuLimitNote();
         if (!lanesMode()) return;
         const codec = laneCodec();
         const total = lanesSum(activeLanes());
@@ -1162,6 +1224,8 @@ function createFootageConverterController(options = {}) {
         try {
             answer = unwrap(await api.getConverterDevices());
         } catch (_) { return undefined; }
+        devicesAnswer = answer && typeof answer === 'object' ? answer : null;
+        updateCpuLimitNote();
         const listed = (Array.isArray(answer?.devices) ? answer.devices : [])
             .filter((device) => device && typeof device.id === 'string' && device.id)
             .map((device) => ({ ...device, name: typeof device.name === 'string' && device.name.trim() ? device.name.trim() : device.id }));
@@ -1383,6 +1447,7 @@ function createFootageConverterController(options = {}) {
     }
 
     function render() {
+        updateCpuLimitNote();
         const items = Array.isArray(snapshot?.items) ? snapshot.items : [];
         const counters = snapshot?.counters || {};
         const activeItem = items.find((item) => item.id === snapshot?.activeItemId)
@@ -2378,10 +2443,12 @@ function createFootageConverterController(options = {}) {
             option.addEventListener?.('change', () => {
                 if (lanesMode() && lanesUntouched && !jobActive()) firstTimeLanes();
                 renderLanes();
+                updateCpuLimitNote();
             });
         }
         elements.concurrency?.addEventListener?.('change', () => {
             updateConcurrencyCustomVisibility();
+            updateCpuLimitNote();
             if (customConcurrencySelected()) elements.concurrencyCustom?.focus?.();
             // Custom… only opens the box; the number typed there is what counts
             if (customConcurrencySelected()) return;
@@ -2392,6 +2459,7 @@ function createFootageConverterController(options = {}) {
             }
         });
         elements.concurrencyCustom?.addEventListener?.('change', () => {
+            updateCpuLimitNote();
             const value = normalizeConcurrency(elements.concurrencyCustom.value);
             if (value === null) {
                 const clamped = Math.min(MAX_CONCURRENCY, Math.max(MIN_CONCURRENCY, Math.round(Number(elements.concurrencyCustom.value)) || DEFAULT_CONCURRENCY));
@@ -2568,5 +2636,6 @@ export {
     createSidebarPanelSwitcher,
     formatBytes,
     initFootageConverter,
+    cpuLimitLine,
     refusalWhy
 };

@@ -146,6 +146,41 @@ fn a_node_lane_encodes_there_its_pictures_are_checked_here_and_the_clip_is_saved
     assert!(r.compared.lock().unwrap().is_empty());
 }
 
+/// A clip whose original has a zero-length frame is encoded here, its
+/// zero-length frame left out by this server's encode: a node is not told
+/// which pictures to leave out.
+#[test]
+fn a_clip_with_a_zero_length_frame_is_encoded_here_not_on_a_node() {
+    if !ffmpeg_on() {
+        return;
+    }
+    let clip = crate::converter::testutil::with_zero_length(&std::fs::read(crate::reference::dir().join("job-clip.mp4")).unwrap(), &[10]);
+    let timeline = crate::converter::timeline::extract(&clip).unwrap();
+    assert_eq!(timeline.undecodable.zero_length, vec![10]);
+    for own_lane in [true, false] {
+        let node = Arc::new(FakeNode::default());
+        let nodes: Arc<dyn NodeLanes> = Arc::new(node.clone());
+        let h = Harness::new(HarnessOptions { clips: 2, devices: vec![node_device(8), uhd(), cpu(), super::lanes_tests::arc()], hold: false, verify_ok: true, nodes: Some(nodes), timeline: Some(timeline.clone()), ..Default::default() });
+        let lanes = if own_lane { json!([{ "device": NODE, "concurrency": 1 }, { "device": super::lanes_tests::arc()["id"], "concurrency": 1 }]) } else { json!([{ "device": NODE, "concurrency": 1 }]) };
+        let id = h.service().start(&h.config(json!({ "lanes": lanes }))).unwrap();
+        let job = h.finish_job(&id);
+        assert!(node.sent.lock().unwrap().is_empty(), "nothing sent to the node");
+        if !own_lane {
+            // this server set to Off: the clip fails, nothing is encoded anywhere
+            assert!(states(&job).iter().all(|s| s == "failed:node-no-encoder"), "{:?}", states(&job));
+            assert!(h.spawned().is_empty());
+            continue;
+        }
+        assert!(states(&job).iter().all(|s| s == "completed:converted"), "{:?}", states(&job));
+        let spawned = h.spawned();
+        assert_eq!(spawned.len(), 2, "both encoded here");
+        for s in &spawned {
+            assert!(s.args.windows(2).any(|w| w[0] == "-vf" && w[1] == "select=not(eq(n\\,10))"), "{:?}", s.args);
+            assert!(!s.args.iter().any(|a| a == "-hwaccel_output_format"), "system-memory frames: {:?}", s.args);
+        }
+    }
+}
+
 #[test]
 fn a_node_that_fails_or_sends_other_pictures_hands_its_clip_to_this_servers_gpu() {
     if !ffmpeg_on() {
