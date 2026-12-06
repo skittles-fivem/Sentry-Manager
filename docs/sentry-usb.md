@@ -125,7 +125,9 @@ they did), whether the Pi deletes its own copies after checking them
 While Sentry USB is sending, the line refreshes every minute.
 
 **Checksums recorded** in the details says how many clips Sentry Manager
-wrote a checksum line for today, when the last one was, and how many are
+wrote a checksum line for today (counting the lines a conversion in place
+writes for the originals it replaces, so a car with auto-convert does not read
+0), when the last one was, and how many are
 waiting (for example `12 clips today · last at 3:05 PM · 4 waiting`; see
 "Every arrived clip gets a checksum line" below). While the older clips on the
 share are still being read the first time it says how far that is instead,
