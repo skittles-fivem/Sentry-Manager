@@ -117,6 +117,14 @@ a Sentry USB status file. Tap it to see the details.
 | failed | Sentry USB · last archive 3:07 PM failed · 20 clips not sent, retried next archive |
 | silent for a day | Sentry USB · not heard from since Nov 5, 3:30 PM (dimmed) |
 
+**Expected by** is worked out from the speed clips are reaching the share,
+measured over the last 10 minutes while a page shows the line (the API's
+`transfer.arrived.bytesPerSecond`). The Pi's own guess (`expectedFinishAt`) is
+made once, when the transfer starts, and counts clips already on the share as
+still to copy; it is shown until there is a minute of measurements, or when
+nothing new has arrived for 2 minutes, and beside the measured time in the
+details.
+
 Times are in the car's time zone, like the rest of the Footage page. The
 details list the checksum results (matched the Pi, re-encoded on the server,
 being re-sent, no Pi copy, still queued, and why the checks stopped early, if

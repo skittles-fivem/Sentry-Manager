@@ -118,7 +118,8 @@ export function sentryUsbView(s, { timeZone, now = Date.now(), locale, h24 = fal
     const last = clip(t.lastClip, firstDay);
     const range = first && last && t.firstClip !== t.lastClip ? ` (from ${first} to ${last})` : first ? ` (${first})` : '';
     const got = arrivedOf(t);
-    text = `sending ${plural(t.files, 'clip')}${range}${got ? ` · ${got.files.toLocaleString('en-US')} of ${num(t.files).toLocaleString('en-US')} here (${got.pct}%)` : ''}${fin(t.expectedFinishAt) ? ` · expected by ${when(t.expectedFinishAt)}` : ''}`;
+    const by = measuredFinish(t, got) ?? (fin(t.expectedFinishAt) ? t.expectedFinishAt : null);
+    text = `sending ${plural(t.files, 'clip')}${range}${got ? ` · ${got.files.toLocaleString('en-US')} of ${num(t.files).toLocaleString('en-US')} here (${got.pct}%)` : ''}${by != null ? ` · expected by ${when(by)}` : ''}`;
   } else if (s.state === 'waiting') {
     tone = 'wait';
     const started = when(t?.startedAt || s.writtenAt);
@@ -149,7 +150,12 @@ export function sentryUsbView(s, { timeZone, now = Date.now(), locale, h24 = fal
     const firstDay = clipTime(t.firstClip)?.day || today;
     if (t.firstClip) add('Clips', t.firstClip === t.lastClip || !t.lastClip ? clip(t.firstClip) : `${clip(t.firstClip)} to ${clip(t.lastClip, firstDay)}`);
     add('Transfer started', when(t.startedAt));
-    if (s.state === 'transferring') add('Expected by', when(t.expectedFinishAt));
+    if (s.state === 'transferring') {
+      // the Pi's own guess is made once, when the transfer starts; the speed measured here wins
+      const measured = measuredFinish(t, arrivedOf(t));
+      const pi = when(t.expectedFinishAt);
+      add('Expected by', measured != null ? `${when(measured)}${pi ? ` (the Pi guessed ${pi})` : ''}` : pi);
+    }
     add(s.state === 'waiting' ? 'Counted as waiting since' : 'Counted as waiting after', when(t.giveUpAt));
   }
   add('Last archive', a.result ? `${RESULT[a.result] || a.result}${fin(a.startedAt) ? `, started ${when(a.startedAt)}` : ''}${fin(a.finishedAt) && a.result !== 'in_progress' ? `, finished ${when(a.finishedAt)}` : ''}` : 'none yet');
@@ -192,6 +198,15 @@ export function sentryUsbView(s, { timeZone, now = Date.now(), locale, h24 = fal
 }
 
 // what of a transfer is on the share already (the server counts it): { files, bytes, fraction, pct }, or null
+// when the rest of the transfer should be in, at the speed clips are reaching the share now
+// (the server measures it over the last 10 min); null until it has, or when it stalled
+function measuredFinish(t, got) {
+  const speed = Number(t?.arrived?.bytesPerSecond);
+  const at = Number(t?.arrived?.countedAt);
+  if (!got || !(speed > 0) || !Number.isFinite(at) || !(Number(t.bytes) > 0)) return null;
+  return at + Math.max(0, Number(t.bytes) - got.bytes) / speed * 1000;
+}
+
 function arrivedOf(t) {
   const a = t?.arrived;
   const total = Number(t?.files);

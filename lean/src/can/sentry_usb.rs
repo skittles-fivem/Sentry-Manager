@@ -18,6 +18,25 @@ pub const DIR: &str = ".sentryusb";
 pub const FILE: &str = "archive-status.json";
 pub const MAX_BYTES: u64 = 256 * 1024;
 const ARRIVED_MS: f64 = 1000.0;
+/// How far back the measured speed of a transfer looks, how long it must span, and how long
+/// without a new byte before it is no longer trusted.
+const RATE_WINDOW_MS: f64 = 10.0 * 60_000.0;
+const RATE_MIN_SPAN_MS: f64 = 60_000.0;
+const RATE_STALL_MS: f64 = 2.0 * 60_000.0;
+
+/// The bytes a second clips reached the share at, over the counts kept (oldest first): None
+/// before a minute of counts, or when nothing new arrived in the last two minutes.
+pub fn speed_of(samples: &[(f64, u64)]) -> Option<f64> {
+    let (&(t0, b0), &(t1, b1)) = (samples.first()?, samples.last()?);
+    if t1 - t0 < RATE_MIN_SPAN_MS || b1 <= b0 {
+        return None;
+    }
+    // (stalled: the bytes now were already there two minutes ago)
+    if samples.iter().any(|&(t, b)| t1 - t >= RATE_STALL_MS && b >= b1) {
+        return None;
+    }
+    Some((b1 - b0) as f64 / ((t1 - t0) / 1000.0))
+}
 const IDLE_LOOK_MS: f64 = 5000.0;
 pub const DEFAULT_INTERVAL_S: i64 = 3480;
 const SNAP_MARGIN_S: i64 = 7 * 60;
@@ -725,12 +744,14 @@ pub struct SentryUsb {
     devices: Mutex<HashMap<String, Option<Device>>>,
     car_files: Mutex<HashMap<String, Option<CarFilesRead>>>,
     arrived: Mutex<HashMap<String, (String, f64, Option<Value>, HashMap<PathBuf, u64>)>>,
+    /// per car: (transfer key, (when, bytes on the share) counts of the last RATE_WINDOW_MS)
+    speeds: Mutex<HashMap<String, (String, std::collections::VecDeque<(f64, u64)>)>>,
     pub on_change: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 impl SentryUsb {
     pub fn new(ctx: Arc<dyn CanCtx>) -> SentryUsb {
-        SentryUsb { ctx, now: Box::new(util::now_ms), cache: Mutex::new(HashMap::new()), devices: Mutex::new(HashMap::new()), car_files: Mutex::new(HashMap::new()), arrived: Mutex::new(HashMap::new()), on_change: Box::new(|_| {}) }
+        SentryUsb { ctx, now: Box::new(util::now_ms), cache: Mutex::new(HashMap::new()), devices: Mutex::new(HashMap::new()), car_files: Mutex::new(HashMap::new()), arrived: Mutex::new(HashMap::new()), speeds: Mutex::new(HashMap::new()), on_change: Box::new(|_| {}) }
     }
 
     fn files_of(v: &Car) -> Vec<PathBuf> {
@@ -973,7 +994,20 @@ impl SentryUsb {
             }
         }
         a.3.retain(|k, _| seen.contains(k));
-        let r = json!({ "files": files, "bytes": bytes, "countedAt": n((self.now)()) });
+        let now = (self.now)();
+        let speed = {
+            let mut sp = self.speeds.lock().unwrap();
+            let s = sp.entry(vid.to_string()).or_insert_with(|| (key.clone(), Default::default()));
+            if s.0 != key {
+                *s = (key.clone(), Default::default());
+            }
+            s.1.push_back((now, bytes));
+            while s.1.front().is_some_and(|(t, _)| now - t > RATE_WINDOW_MS) {
+                s.1.pop_front();
+            }
+            speed_of(s.1.make_contiguous())
+        };
+        let r = json!({ "files": files, "bytes": bytes, "countedAt": n(now), "bytesPerSecond": speed.map_or(Value::Null, n) });
         a.1 = (self.now)();
         a.2 = Some(r.clone());
         r
@@ -992,6 +1026,7 @@ impl SentryUsb {
     }
 
     pub fn forget(&self, vid: &str) {
+        self.speeds.lock().unwrap().remove(vid);
         self.cache.lock().unwrap().remove(vid);
         self.arrived.lock().unwrap().remove(vid);
         self.car_files.lock().unwrap().remove(vid);
@@ -1059,5 +1094,26 @@ mod poll_tests {
         usb.poll();
         assert_eq!(usb.get("car1").map(|s| s.state), Some("transferring"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod speed_tests {
+    use super::speed_of;
+
+    #[test]
+    fn the_speed_is_measured_over_the_counts_kept_and_dropped_when_it_stalls() {
+        let mb = 1_000_000u64;
+        // under a minute of counts: no speed yet (the Pi's guess stands)
+        assert_eq!(speed_of(&[(0.0, 0), (30_000.0, 10 * mb)]), None);
+        // 120 MB in two minutes: 1 MB a second
+        let s = speed_of(&[(0.0, 0), (60_000.0, 60 * mb), (120_000.0, 120 * mb)]).unwrap();
+        assert!((s - 1_000_000.0).abs() < 1.0, "{s}");
+        // clips already there before the transfer do not count: only what arrived since
+        let s = speed_of(&[(0.0, 900 * mb), (60_000.0, 930 * mb)]).unwrap();
+        assert!((s - 500_000.0).abs() < 1.0, "{s}");
+        // nothing new for two minutes: stalled, no speed
+        assert_eq!(speed_of(&[(0.0, 0), (60_000.0, 60 * mb), (180_000.0, 60 * mb)]), None);
+        assert_eq!(speed_of(&[(0.0, 5 * mb), (90_000.0, 5 * mb)]), None);
     }
 }
