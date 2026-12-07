@@ -208,7 +208,9 @@ async fn saving_again_never_leaves_home_assistant_thinking_it_is_offline() {
     m.apply(settings(port));
     until("connected", || m.status()["state"] == "connected").await;
     m.apply(Settings { car_data: false, ..settings(port) });
-    assert_eq!(m.status()["state"], "connecting", "a save answers with the new run's state");
+    // The new run may already have connected on the other worker thread.
+    let now = m.status()["state"].as_str().unwrap_or_default().to_string();
+    assert!(now == "connecting" || now == "connected", "a save answers with the new run's state, not {now}");
     until("the second online", || sent(&got, "sentry-manager/status").len() >= 3).await;
     until("connected again", || m.status()["state"] == "connected").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
