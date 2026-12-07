@@ -62,8 +62,16 @@ pub fn put(srv: &Server, m: &Mqtt, c: &mut Ctx) -> Result<Reply, HttpError> {
     Ok(Reply::json(json!({ "settings": new.public(), "status": m.status() })))
 }
 
+/// A size in GB (memory in MB): Home Assistant's MQTT sensors take no suggested
+/// unit, so bytes would be shown as bytes. The owner can still pick another
+/// unit in Home Assistant, as it is a data_size.
 fn size(id: &str, name: &str, v: Option<f64>) -> Entity {
-    Entity::new(id, "sensor", name).number(v).with("device_class", json!("data_size")).with("unit_of_measurement", json!("B")).with("state_class", json!("measurement")).with("suggested_unit_of_measurement", json!("GB"))
+    let (unit, per) = if id == "memory" { ("MB", 1e6) } else { ("GB", 1e9) };
+    let e = Entity::new(id, "sensor", name).with("device_class", json!("data_size")).with("unit_of_measurement", json!(unit)).with("state_class", json!("measurement")).with("suggested_display_precision", json!(if id == "memory" { 0 } else { 2 }));
+    match v.filter(|x| x.is_finite()) {
+        Some(b) => e.state(format!("{:.3}", b / per)),
+        None => e.number(None),
+    }
 }
 
 fn count(id: &str, name: &str, v: Option<f64>, icon: &str) -> Entity {

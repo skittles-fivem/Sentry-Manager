@@ -72,8 +72,10 @@ it:
 | Maintenance | *Run health check*, *Check for updates*, *Clear finished jobs* |
 
 Nothing that deletes footage, empties the Recycle Bin or changes the cleanup
-policies is ever a control. Each command is in the audit log as *by Home
-Assistant (MQTT)*; a command for a control that is off is refused and logged.
+policies is ever a control. Every command is in the server log; the ones that
+change something (pausing, automatic conversion, clips at once, clearing jobs,
+reconnecting a share) are also in the audit log as *by Home Assistant (MQTT)*.
+A command for a control that is off is refused and logged.
 
 ## Topics
 
