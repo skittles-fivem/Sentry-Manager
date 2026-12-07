@@ -60,6 +60,8 @@ const ACCEPTED = [
 const ADDED = [
   ['GET /api/changelog', "What's new (2026-11): the changelog the image carries, read-only, for any signed-in account, and the builds this account has not been shown"],
   ['POST /api/changelog/seen', "What's new (2026-11): records, in the account's record, the newest build whose changes the account has seen"],
+  ['GET /api/mqtt', 'Home Assistant (2026-12): the MQTT settings (the password only as passwordSet) and the connection state, admins only'],
+  ['PUT /api/mqtt', 'Home Assistant (2026-12): saves the MQTT settings and connects or disconnects; a password left out is kept, admins only'],
 ];
 
 /** The added routes' checks: { route: [problem...] }, empty lists when they answer as they must. */
@@ -95,6 +97,19 @@ async function checkAdded(server, password) {
     if (json(r3)?.seen !== newest) fail('POST /api/changelog/seen', 'an older build moved it back');
     const v4 = json(await c.request('GET', '/api/changelog'));
     if (v4?.seen !== newest || (v4.unseen || []).length) fail('GET /api/changelog', `after seen ${newest}: seen ${v4?.seen}, unseen ${JSON.stringify(v4?.unseen)}`);
+    // Home Assistant: off until set up, the password never sent back
+    const m0 = await anon.request('GET', '/api/mqtt');
+    if (m0.status !== 401) fail('GET /api/mqtt', `signed out: ${m0.status}, not 401`);
+    const m1 = json(await c.request('GET', '/api/mqtt'));
+    if (m1?.settings?.enabled !== false || m1?.status?.state !== 'off' || m1?.settings?.passwordSet !== false) fail('GET /api/mqtt', `not off at first: ${JSON.stringify(m1)}`);
+    const m2r = await c.request('PUT', '/api/mqtt', { body: { host: 'broker.invalid', password: 'secret', controls: { vehicles: true } } });
+    const m2 = json(m2r);
+    if (m2r.status !== 200 || m2?.settings?.passwordSet !== true || 'password' in (m2?.settings || {}) || m2?.settings?.controls?.vehicles !== true || m2?.settings?.enabled !== false) fail('PUT /api/mqtt', `saved: ${m2r.status} ${m2r.body}`);
+    if (m2r.body.toString('utf8').includes('secret')) fail('PUT /api/mqtt', 'the password came back');
+    const m3 = await c.request('PUT', '/api/mqtt', { body: { port: 0 } });
+    if (m3.status !== 400) fail('PUT /api/mqtt', `port 0: ${m3.status}, not 400`);
+    const m4 = json(await c.request('PUT', '/api/mqtt', { body: { password: '', host: '', controls: { vehicles: false } } }));
+    if (m4?.settings?.passwordSet !== false) fail('PUT /api/mqtt', 'an empty password did not clear it');
   } catch (e) {
     for (const [k] of ADDED) if (!out[k].length) fail(k, `could not be asked: ${e.message}`);
   } finally {

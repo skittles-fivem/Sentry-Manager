@@ -12,14 +12,14 @@ import { buildText, buildTip, behindText, latestText, latestTip, comingHtml } fr
 
 const SECTIONS = [
   ['vehicles', 'Vehicles', 'car'], ['places', 'Places', 'map'], ['account', 'Account', 'key'], ['look', 'Look', 'palette'], ['interface', 'Interface', 'grid'],
-  ['security', 'Security', 'lock'], ['updates', 'Updates', 'download'], ['system', 'System & power', 'server'], ['nodes', 'Helper servers', 'nodes'], ['help', 'Help & feedback', 'chat']
+  ['security', 'Security', 'lock'], ['updates', 'Updates', 'download'], ['system', 'System & power', 'server'], ['nodes', 'Helper servers', 'nodes'], ['homeassistant', 'Home Assistant', 'nodes'], ['help', 'Help & feedback', 'chat']
 ];
 // Help & feedback is for admins only (a watch-only account does not see it, and /api/reports refuses it)
 const isAdmin = () => api('/api/auth/me', { timeoutMs: 8000 }).then((m) => m?.role === 'admin').catch(() => false);
 
 export async function render(ctx) {
   const { view, params } = ctx;
-  const shown = (await isAdmin()) ? SECTIONS : SECTIONS.filter(([k]) => k !== 'help');
+  const shown = (await isAdmin()) ? SECTIONS : SECTIONS.filter(([k]) => k !== 'help' && k !== 'homeassistant');
   // left while asking: the shared view is the next page's now
   if (!ctx.alive()) return undefined;
   let section = params[0] || 'vehicles';
@@ -44,6 +44,7 @@ export async function render(ctx) {
     if (section === 'interface') return iface(sub);
     if (section === 'security') return security(sub);
     if (section === 'help') return help(sub);
+    if (section === 'homeassistant') return homeassistant(sub);
     if (section === 'updates') return updates(sub);
     if (section === 'nodes') return nodesPage.render({ ...ctx, view: el });
     return system(sub);
@@ -390,6 +391,13 @@ async function iface({ el, ctx }) {
     };
   };
   draw();
+}
+
+// ---------- Home Assistant (web/mqttSettings.js, the same in every interface; admins only) ----------
+async function homeassistant({ el }) {
+  el.innerHTML = `<div class="card stack"><h2>Home Assistant</h2><div id="mqtt-box"></div></div>`;
+  const { createMqttSettings } = await import('/web/mqttSettings.js');
+  if (el.querySelector('#mqtt-box')) createMqttSettings(el.querySelector('#mqtt-box'), { cls: { btn: 'btn btn-sm', primary: 'btn btn-primary', input: 'input' } });
 }
 
 // ---------- Help & feedback (web/reportsSettings.js, the same in every interface; admins only) ----------

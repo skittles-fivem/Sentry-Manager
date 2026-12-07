@@ -8,14 +8,14 @@ import { openChangelog } from '../whatsnew.js';
 // Nodes is a section here (#/settings/nodes; #/nodes opens it): its page module as it was, taken down with Settings.
 import nodesPage from './nodes.js';
 
-const TABS = [['vehicles', 'Vehicles'], ['places', 'Places'], ['account', 'Account'], ['interface', 'Interface'], ['updates', 'Updates'], ['security', 'Security'], ['system', 'System'], ['power', 'Electricity'], ['appearance', 'Appearance'], ['nodes', 'Nodes'], ['help', 'Help & feedback']];
+const TABS = [['vehicles', 'Vehicles'], ['places', 'Places'], ['account', 'Account'], ['interface', 'Interface'], ['updates', 'Updates'], ['security', 'Security'], ['system', 'System'], ['power', 'Electricity'], ['appearance', 'Appearance'], ['nodes', 'Nodes'], ['homeassistant', 'Home Assistant'], ['help', 'Help & feedback']];
 // Help & feedback is for admins only (a watch-only account does not see it, and /api/reports refuses it)
 const isAdmin = () => api('/api/auth/me', { timeoutMs: 8000 }).then((m) => m?.role === 'admin').catch(() => false);
 const WEEK = [[1, 'Mon'], [2, 'Tue'], [3, 'Wed'], [4, 'Thu'], [5, 'Fri'], [6, 'Sat'], [0, 'Sun']];
 
 export default {
   async mount(el, { sub, params, go, seq }) {
-    const shown = (await isAdmin()) ? TABS : TABS.filter(([k]) => k !== 'help');
+    const shown = (await isAdmin()) ? TABS : TABS.filter(([k]) => k !== 'help' && k !== 'homeassistant');
     // left while asking: the shared page is the next page's now
     if (!seq()) return {};
     const tab = shown.some(([k]) => k === sub.split('/')[0]) ? sub.split('/')[0] : 'vehicles';
@@ -27,7 +27,7 @@ export default {
         <div class="spanel" id="sp"><div class="loading"><i></i><i></i><i></i></div></div>
       </div>`;
     const box = el.querySelector('#sp');
-    const sections = { vehicles, places, account, interface: iface, updates, security, system, power, appearance, help, nodes: async (b) => { inner = await nodesPage.mount(b, { sub: '', params, go, seq }); } };
+    const sections = { vehicles, places, account, interface: iface, updates, security, system, power, appearance, help, homeassistant, nodes: async (b) => { inner = await nodesPage.mount(b, { sub: '', params, go, seq }); } };
     // a section that can't load (a watch-only account's Security, say) says so in its own panel:
     // the section list stays, so the other sections are a click away
     const draw = () => sections[tab](box, { params, go }).catch((err) => {
@@ -262,6 +262,13 @@ async function updates(box) {
     toast(out.error || (out.updateAvailable ? 'An update is available.' : 'This is the newest version.'), out.error ? 'bad' : 'ok');
     updates(box);
   }));
+}
+
+// ---------- Home Assistant (web/mqttSettings.js, the same in every interface; admins only) ----------
+async function homeassistant(box) {
+  box.innerHTML = `<section class="card"><header class="card-h"><h2>Home Assistant</h2></header><div id="mqtt-box" style="margin-top:12px"></div></section>`;
+  const { createMqttSettings } = await import('/web/mqttSettings.js');
+  if (box.querySelector('#mqtt-box')) createMqttSettings(box.querySelector('#mqtt-box'), { cls: { btn: 'btn sm', primary: 'btn primary', input: 'input' } });
 }
 
 // ---------- Help & feedback (web/reportsSettings.js, the same in every interface; admins only) ----------

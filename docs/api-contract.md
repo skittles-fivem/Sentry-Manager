@@ -53,6 +53,8 @@ does not.
 | Route | Access | Why it was added |
 | --- | --- | --- |
 | `GET /api/changelog` | signed in (viewers too) | What's new: the changelog the image carries (`changelog.json`), read-only, as `{ current, seen, unseen, builds }`, newest first. `unseen` are the builds this account has not been shown: those newer than the last it saw, or this build's alone before the first. |
+| `GET /api/mqtt` | admins | Home Assistant: `{ settings, status }`. `settings` has `enabled`, `host`, `port`, `tls`, `username`, `passwordSet` (never the password), `prefix`, `base`, `controls: { conversions, vehicles, maintenance }` and `carData`. `status.state` is `off`, `connecting`, `connected` (with `entities` and `devices`) or `error` (with `error`). |
+| `PUT /api/mqtt` | admins | Saves the Home Assistant settings, any subset of the fields above plus `password` (a password left out is kept, `""` clears it), then connects or disconnects. Answers as `GET`; 400 with what is wrong. |
 | `POST /api/changelog/seen` | signed in (viewers too) | `{ build }`: records, in the account's record, the newest build whose changes the account has seen (it never goes back). 400 for a build that is not one. |
 
 ## Live updates

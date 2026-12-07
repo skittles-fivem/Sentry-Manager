@@ -30,6 +30,7 @@ const groups = [
       ['security', 'Security & HTTPS', 'shield'],
       ['system', 'System', 'memory'],
       ['power', 'Electricity price', 'bolt'],
+      ['homeassistant', 'Home Assistant', 'home'],
       ['advanced', 'Advanced', 'tune'],
     ],
   ],
@@ -213,6 +214,11 @@ async function renderPage(el, ctx) {
           confirm: (o) => confirmDialog({ ...o, danger: true }),
         },
       );
+    } else if (key === 'homeassistant') {
+      box.innerHTML = '<div class="card"><h2>Home Assistant</h2><div data-shared></div></div>';
+      shared = (await ctx.scope.wait(import('/web/mqttSettings.js'))).createMqttSettings(box.querySelector('[data-shared]'), {
+        cls: { btn: 'btn', primary: 'btn primary', input: 'input' },
+      });
     } else if (key === 'help') {
       box.innerHTML = '<div class="card"><h2>Help & feedback</h2><div data-shared></div></div>';
       shared = (await ctx.scope.wait(import('/web/reportsSettings.js'))).createReportsSettings(

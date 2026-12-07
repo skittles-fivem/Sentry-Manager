@@ -41,7 +41,7 @@ pub trait Transport: Send + Sync {
 
 /// The client side of HTTPS for outgoing requests: the Mozilla roots, and the
 /// post-quantum key exchange first (crate::core::tls::crypto_provider).
-fn client_tls() -> std::sync::Arc<rustls::ClientConfig> {
+pub fn client_tls() -> std::sync::Arc<rustls::ClientConfig> {
     static C: std::sync::OnceLock<std::sync::Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
     C.get_or_init(|| {
         let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };

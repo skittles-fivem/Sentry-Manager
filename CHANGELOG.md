@@ -14,6 +14,7 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 
 - After an update, a What's new window lists what changed since you last looked. Settings → Updates has a Changelog link that opens it any time.
 - While a newer build is out, Settings → Updates lists what it brings before you install it, read from that build's own changelog.
+- Home Assistant through MQTT (Settings → Home Assistant): the server and each vehicle show up by themselves, with footage, shares, conversions, alerts as events, the update, Sentry USB and the car's data and location. Controls you allow work from Home Assistant: pause or resume conversions, automatic conversion, clips at once, scan, reconnect, health check.
 
 ### Improved
 

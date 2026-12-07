@@ -508,6 +508,20 @@ impl Can {
         self.can_map().map_err(|e| failed(&*self.ctx, &e))
     }
     /// canKeysFor(vid): the keys the Viewer reads for a car (mapped to it, or unmapped with one car).
+    /// A car's latest values from the CAN Bridge (metric), and where it was then (latitude,
+    /// longitude, accuracy in m) when the GPS was heard: Home Assistant's car data (wire/mqtt.rs).
+    pub fn car_now(&self, vid: &str) -> Option<(super::now::Latest, Option<(f64, f64, Option<f64>)>)> {
+        let now = util::now_ms();
+        let best = self.keys_for(vid).iter().filter_map(|k| super::now::latest_stats(&*self.index, k, true, now)).max_by(|a, b| a.at.total_cmp(&b.at))?;
+        let names: std::collections::HashSet<String> = ["GPSLatitude04F", "GPSLongitude04F", "GPSAccuracy04F"].iter().map(|s| s.to_string()).collect();
+        let got = super::now::NowSource::clip_data(&*self.index, &best.key, best.at - 120_000.0, best.at + 60_000.0, &names);
+        let last = |n: &str| got.get(n).and_then(|p| p.last()).map(|p| p.1).filter(|x| x.is_finite());
+        let place = match (last("GPSLatitude04F"), last("GPSLongitude04F")) {
+            (Some(la), Some(lo)) if la.abs() <= 90.0 && lo.abs() <= 180.0 && (la, lo) != (0.0, 0.0) => Some((la, lo, last("GPSAccuracy04F"))),
+            _ => None,
+        };
+        Some((best, place))
+    }
     pub fn keys_for(&self, vid: &str) -> Vec<String> {
         self.keys_in(&self.shown_map(), vid)
     }

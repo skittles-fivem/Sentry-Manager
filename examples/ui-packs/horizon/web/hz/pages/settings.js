@@ -9,7 +9,9 @@ import { buildText, buildTip, behindText, latestText, latestTip, comingHtml } fr
 // the one mph/km/h choice of every page: temperatures and tire pressures follow it
 import '/web/units.js';
 
-const TABS = [['vehicles', 'Vehicles', 'car'], ['places', 'Places', 'map'], ['account', 'Account', 'lock'], ['interface', 'Interface', 'horizon'], ['display', 'Background', 'hud'], ['updates', 'Updates', 'download'], ['security', 'Security', 'shield'], ['system', 'System', 'info'], ['power', 'Electricity', 'bolt'], ['nodes', 'Nodes', 'nodes'], ['help', 'Help & feedback', 'chat']];
+const TABS = [['vehicles', 'Vehicles', 'car'], ['places', 'Places', 'map'], ['account', 'Account', 'lock'], ['interface', 'Interface', 'horizon'], ['display', 'Background', 'hud'], ['updates', 'Updates', 'download'], ['security', 'Security', 'shield'], ['system', 'System', 'info'], ['power', 'Electricity', 'bolt'], ['nodes', 'Nodes', 'nodes'], ['homeassistant', 'Home Assistant', 'nodes'], ['help', 'Help & feedback', 'chat']];
+// Help & feedback and Home Assistant are for admins only (their routes refuse anyone else)
+const ADMIN_ONLY = ['help', 'homeassistant'];
 // Help & feedback is for admins only (a watch-only account does not see it, and /api/reports refuses it)
 const isAdmin = () => api('/api/auth/me', { timeout: 8000 }).then((m) => m?.role === 'admin').catch(() => false);
 const WEEK = [[1, 'Mon'], [2, 'Tue'], [3, 'Wed'], [4, 'Thu'], [5, 'Fri'], [6, 'Sat'], [0, 'Sun']];
@@ -17,7 +19,7 @@ let system = null;
 
 export default {
   async mount(el, { sub, params, go, status, alive }) {
-    const shown = (await isAdmin()) ? TABS : TABS.filter(([k]) => k !== 'help');
+    const shown = (await isAdmin()) ? TABS : TABS.filter(([k]) => !ADMIN_ONLY.includes(k));
     const tab = shown.some(([k]) => k === sub.split('/')[0]) ? sub.split('/')[0] : 'vehicles';
     let inner = null; // the Nodes page, when that section shows
     if (tab === 'nodes') document.title = 'Nodes · Settings · Horizon · Sentry Manager';
@@ -29,7 +31,7 @@ export default {
     status(shown.find(([k]) => k === tab)[1]);
     el.querySelector('.stab.on')?.scrollIntoView?.({ block: 'nearest', inline: 'center' });
     const box = el.querySelector('#sp');
-    const parts = { vehicles, places, account, interface: iface, display, updates, security, system: sys, power, help, nodes: async (b) => { inner = await nodesPage.mount(b, { sub: '', params, go, alive, status: () => {} }); } };
+    const parts = { vehicles, places, account, interface: iface, display, updates, security, system: sys, power, help, homeassistant, nodes: async (b) => { inner = await nodesPage.mount(b, { sub: '', params, go, alive, status: () => {} }); } };
     // a section that can't load (a watch-only account's Security, say) says so in its own panel:
     // the section list stays, so the other sections are a tap away
     const draw = () => parts[tab](box, { params, go }).catch((err) => {
@@ -309,6 +311,13 @@ async function updates(box) {
     toast(out.error || (out.updateAvailable ? 'An update is available.' : 'This is the newest version.'), out.error ? 'bad' : 'ok');
     updates(box);
   }));
+}
+
+// ---------- Home Assistant (web/mqttSettings.js, the same in every interface; admins only) ----------
+async function homeassistant(box) {
+  box.innerHTML = `<section class="panel hud">${panelHead(`${ico('nodes')}Home Assistant`, '')}<div id="mqtt-box" style="margin-top:12px"></div></section>`;
+  const { createMqttSettings } = await import('/web/mqttSettings.js');
+  if (box.querySelector('#mqtt-box')) createMqttSettings(box.querySelector('#mqtt-box'), { cls: { btn: 'btn sm', primary: 'btn go', input: 'in' } });
 }
 
 // ---------- Help & feedback (web/reportsSettings.js, the same in every interface; admins only) ----------

@@ -11,6 +11,7 @@ pub mod footage;
 pub mod jobs;
 pub mod media;
 pub mod mp4;
+pub mod mqtt;
 pub mod nodes;
 pub mod ops;
 pub mod sei;

@@ -12,7 +12,7 @@ import { buildText, buildTip, behindText, latestText, latestTip, comingHtml } fr
 
 const SECTIONS = [
   ['vehicles', 'Vehicles', 'car'], ['places', 'Places', 'pin'], ['account', 'Account', 'key'], ['interface', 'Interface', 'sparkle'], ['updates', 'Updates', 'download'],
-  ['security', 'Security', 'lock'], ['system', 'System', 'cpu'], ['power', 'Electricity', 'bolt'], ['nodes', 'Nodes', 'nodes'], ['help', 'Help & feedback', 'chat']
+  ['security', 'Security', 'lock'], ['system', 'System', 'cpu'], ['power', 'Electricity', 'bolt'], ['nodes', 'Nodes', 'nodes'], ['homeassistant', 'Home Assistant', 'nodes'], ['help', 'Help & feedback', 'chat']
 ];
 // Help & feedback is for admins only (a watch-only account does not see it, and /api/reports refuses it)
 const isAdmin = () => api('/api/auth/me', { timeoutMs: 8000 }).then((m) => m?.role === 'admin').catch(() => false);
@@ -29,7 +29,7 @@ export default {
   topics: ['vehicles'],
   async mount(ctx) {
     const { body, params } = ctx;
-    const shown = (await isAdmin()) ? SECTIONS : SECTIONS.filter(([k]) => k !== 'help');
+    const shown = (await isAdmin()) ? SECTIONS : SECTIONS.filter(([k]) => k !== 'help' && k !== 'homeassistant');
     const section = shown.some(([k]) => k === params[0]) ? params[0] : 'vehicles';
     const sub = params[1] || null;
     let dead = false;
@@ -498,6 +498,13 @@ async function power(box) {
   });
 }
 
+// ---------- Home Assistant (web/mqttSettings.js, the same in every interface; admins only) ----------
+async function homeassistant(box) {
+  box.innerHTML = `<section class="panel"><div class="panel-head"><h2>${icon('nodes')} Home Assistant</h2></div><div id="mqtt-box" style="margin-top:14px"></div></section>`;
+  const { createMqttSettings } = await import('/web/mqttSettings.js');
+  if ($('#mqtt-box', box)) createMqttSettings($('#mqtt-box', box), { cls: { btn: 'btn sm', primary: 'btn primary', input: 'input' } });
+}
+
 // ---------- Help & feedback (web/reportsSettings.js, the same in every interface; admins only) ----------
 async function help(box) {
   box.innerHTML = `<section class="panel"><div class="panel-head"><h2>${icon('chat')} Help &amp; feedback</h2></div><p class="lead">Tell the developers what you think, or send them a diagnostics report when something is wrong.</p><div id="rep-box" style="margin-top:14px"></div></section>`;
@@ -505,7 +512,7 @@ async function help(box) {
   if ($('#rep-box', box)) createReportsSettings($('#rep-box', box), { cls: { btn: 'btn sm', primary: 'btn primary', input: 'input' }, h24: () => clockPref.h24 });
 }
 
-const SECTION = { vehicles, places, account, interface: iface, updates, security, system, power, help };
+const SECTION = { vehicles, places, account, interface: iface, updates, security, system, power, homeassistant, help };
 
 // Test connection: the SMB details as typed, checked by the server with a
 // one-off mount; nothing is saved
