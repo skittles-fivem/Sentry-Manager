@@ -3,6 +3,9 @@
 //! which image the tag points to now and compares its build number with
 //! ours; an image from before build numbers is compared by revision and
 //! build time. Nothing is downloaded or installed and no token is stored.
+//! For a newer build it also reads, anonymously, that build's changelog.json
+//! at its own commit from the GitHub repository its source label names, so
+//! Settings → Updates can say what it brings before it is installed.
 //! UPDATE_CHECK=off turns it off; images built locally have no tag to check.
 
 use super::build::clean_build;
@@ -19,6 +22,7 @@ pub const STARTUP_CHECK_MS: i64 = 10 * 60 * 1000;
 const VERSION_LABEL: &str = "org.opencontainers.image.version";
 const CRITICAL_LABEL: &str = "io.sentry-six.critical";
 const CRITICAL_LEVEL_LABEL: &str = "io.sentry-six.critical-level";
+const SOURCE_LABEL: &str = "org.opencontainers.image.source";
 const MAX_LEVEL: u64 = 999_999;
 const CRITICAL_MAX: usize = 300;
 const MIN_CHECK_GAP_MS: i64 = 60 * 1000;
@@ -460,15 +464,60 @@ impl ImageUpdates {
         let created = [&labels["org.opencontainers.image.created"], &config["created"]].into_iter().find(|v| truthy(v)).cloned().unwrap_or(Value::Null);
         let reason = clean_critical(&labels[CRITICAL_LABEL]);
         let level = if reason.is_some() { clean_level(&labels[CRITICAL_LEVEL_LABEL]) } else { 0 };
+        // what it brings: only for a newer numbered build whose source is a GitHub repository
+        let notes = match (build, revision, github_repo(&labels[SOURCE_LABEL])) {
+            (Some(b), Some(rev), Some(gh)) if clean_build(&self.current["build"]).is_none_or(|m| b > m) => self.fetch_notes(&gh, rev, b, created.as_str()),
+            _ => Value::Null,
+        };
         Ok(json!({
             "digest": digest.filter(|d| digest_ok(d)).unwrap_or(config_digest),
             "revision": revision,
             "build": build,
             "created": created,
             "criticalLevel": level,
-            "critical": if level > 0 { json!(reason) } else { Value::Null }
+            "critical": if level > 0 { json!(reason) } else { Value::Null },
+            "notes": notes
         }))
     }
+
+    /// The newer build's changes (its changelog.json at its own commit, read anonymously from
+    /// GitHub): its entries newer than this build, newest first; null when they cannot be read,
+    /// which never fails the check.
+    fn fetch_notes(&self, gh: &str, revision: &str, latest: u64, created: Option<&str>) -> Value {
+        let url = format!("https://raw.githubusercontent.com/{gh}/{revision}/changelog.json");
+        let got = self.transport.request(&HttpReq {
+            method: "GET".into(),
+            url,
+            headers: vec![("User-Agent".to_string(), "sentry-manager".to_string())],
+            body: None,
+            timeout_ms: 20_000,
+            follow_redirects: true,
+            max_body: MAX_BODY,
+            too_much: "the changelog is too large".into(),
+        });
+        let text = match got {
+            Ok(r) if r.status == 200 => String::from_utf8_lossy(&r.body).into_owned(),
+            Ok(r) => return self.no_notes(&format!("GitHub answered {}", r.status)),
+            Err(e) => return self.no_notes(&e),
+        };
+        let mine = clean_build(&self.current["build"]);
+        Value::Array(crate::core::changelog::coming(&text, mine, latest, created))
+    }
+
+    fn no_notes(&self, why: &str) -> Value {
+        self.ctx.log("updates", Level::Info, &format!("The newer build's changes could not be read: {why}"));
+        Value::Null
+    }
+}
+
+/// "owner/repo" from the image's source label when it is a GitHub repository; None otherwise.
+fn github_repo(v: &Value) -> Option<String> {
+    let s = v.as_str()?.trim().trim_end_matches('/');
+    let s = s.strip_suffix(".git").unwrap_or(s);
+    let rest = s.strip_prefix("https://github.com/")?;
+    let (owner, repo) = rest.split_once('/')?;
+    let part = |p: &str| !p.is_empty() && p.len() <= 100 && !p.starts_with('.') && p.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'));
+    (part(owner) && part(repo)).then(|| format!("{owner}/{repo}"))
 }
 
 /// The critical level this image was built with (APP_ROOT/CRITICAL_UPDATE.txt).
@@ -502,6 +551,8 @@ mod tests {
         level: Option<String>,
         token_status: Option<u16>,
         realm: Option<String>,
+        source: Option<String>,
+        changelog: Option<(u16, String)>,
     }
 
     struct Registry {
@@ -516,6 +567,14 @@ mod tests {
     impl Transport for Registry {
         fn request(&self, q: &HttpReq) -> Result<HttpRes, String> {
             self.calls.lock().unwrap().push(q.url.clone());
+            if let Some(p) = q.url.strip_prefix("https://raw.githubusercontent.com/") {
+                assert!(!q.headers.iter().any(|(k, _)| k == "Authorization"), "GitHub is asked anonymously");
+                let want = format!("owner/repo/{}/changelog.json", self.r.revision.clone().unwrap_or_else(|| "c".repeat(40)));
+                return Ok(match (&self.r.changelog, p == want) {
+                    (Some((s, body)), true) => HttpRes { status: *s, headers: Vec::new(), body: body.clone().into_bytes() },
+                    _ => res(404, json!({}), vec![]),
+                });
+            }
             let realm = self.r.realm.clone().unwrap_or_else(|| "https://ghcr.io/token".into());
             let authed = q.headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer t0k3n");
             let path_only = q.url.split('?').next().unwrap();
@@ -544,6 +603,7 @@ mod tests {
                 if let Some(v) = &self.r.version { labels[VERSION_LABEL] = json!(v); }
                 if let Some(v) = &self.r.critical { labels[CRITICAL_LABEL] = json!(v); }
                 if let Some(v) = &self.r.level { labels[CRITICAL_LEVEL_LABEL] = json!(v); }
+                if let Some(v) = &self.r.source { labels[SOURCE_LABEL] = json!(v); }
                 return Ok(res(200, json!({ "created": created, "config": { "Labels": labels } }), vec![]));
             }
             Ok(res(404, json!({}), vec![]))
@@ -663,6 +723,44 @@ mod tests {
         let st = old.check().unwrap();
         assert_eq!(st["buildsBehind"], Value::Null);
         assert_eq!(st["updateAvailable"], true);
+    }
+
+    #[test]
+    fn a_newer_build_brings_its_changes_from_its_own_changelog() {
+        const LOG: &str = r#"{ "builds": [
+            { "build": "next", "title": "Waiting", "changes": [{ "type": "new", "text": "A" }] },
+            { "build": 130, "date": "2026-10-19", "title": "Thirty", "changes": [{ "type": "fixed", "text": "B" }] },
+            { "build": 128, "date": "2026-10-13", "title": "Mine", "changes": [{ "type": "fixed", "text": "C" }] }
+        ] }"#;
+        let rel = |source: &str, log: Option<(u16, &str)>| Release {
+            version: Some("build-131".into()),
+            source: Some(source.into()),
+            changelog: log.map(|(s, t)| (s, t.to_string())),
+            ..Default::default()
+        };
+        let check = |r: Release, mine: Value| {
+            let reg = reg(r);
+            let st = ImageUpdates::new(FakeCtx::new(), None, reg.clone(), &build(json!({ "build": mine })), true, 0).check().unwrap();
+            let asked = reg.calls.lock().unwrap().iter().filter(|u| u.contains("githubusercontent")).count();
+            (st, asked)
+        };
+        let (st, asked) = check(rel("https://github.com/owner/repo", Some((200, LOG))), json!(128));
+        assert_eq!(asked, 1);
+        let notes = st["latest"]["notes"].as_array().unwrap();
+        assert_eq!(notes.iter().map(|b| b["build"].as_u64().unwrap()).collect::<Vec<_>>(), vec![131, 130], "newer than mine, newest first");
+        assert_eq!(notes[0], json!({ "build": 131, "date": "2026-10-20", "title": "Waiting", "changes": [{ "type": "new", "text": "A" }] }));
+        let (st, _) = check(rel("https://github.com/owner/repo.git", Some((200, LOG))), Value::Null);
+        assert_eq!(st["latest"]["notes"].as_array().unwrap().len(), 1, "build unknown: the newest build's own");
+        let (st, _) = check(rel("https://github.com/owner/repo", Some((500, ""))), json!(128));
+        assert_eq!(st["latest"]["notes"], Value::Null, "not read: no notes");
+        assert_eq!(st["error"], Value::Null, "and the check still succeeds");
+        assert_eq!(st["updateAvailable"], true);
+        for source in ["https://example.com/owner/repo", "https://github.com/owner/../x", "https://github.com/owner", "http://github.com/owner/repo"] {
+            let (st, asked) = check(rel(source, Some((200, LOG))), json!(128));
+            assert_eq!((asked, &st["latest"]["notes"]), (0, &Value::Null), "{source}");
+        }
+        let (_, asked) = check(rel("https://github.com/owner/repo", Some((200, LOG))), json!(131));
+        assert_eq!(asked, 0, "nothing newer: nothing read");
     }
 
     #[test]

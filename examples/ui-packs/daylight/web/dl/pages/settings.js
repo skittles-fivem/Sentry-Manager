@@ -8,7 +8,7 @@ import { go, setTheme, currentTheme, signOut } from '../app.js';
 import * as nodesPage from './nodes.js';
 // the vehicle's car model and year (shared with every interface)
 import { carModelFields, wireCarModel, readCarModel } from '/web/carModelField.js';
-import { buildText, buildTip, behindText, latestText, latestTip } from '/web/buildLabel.js';
+import { buildText, buildTip, behindText, latestText, latestTip, comingHtml } from '/web/buildLabel.js';
 
 const SECTIONS = [
   ['vehicles', 'Vehicles', 'car'], ['places', 'Places', 'map'], ['account', 'Account', 'key'], ['look', 'Look', 'palette'], ['interface', 'Interface', 'grid'],
@@ -459,6 +459,7 @@ async function updates({ el }) {
       ${u.updateAvailable ? `<div class="note note-good">${icon('sparkle')}<span><b>${behind ? `${esc(behind)}.` : 'An update is ready.'}</b> Run ${how} where you set up Sentry Manager. Settings, footage and the Recycle Bin stay as they are.</span></div>`
         : u.enabled ? `<div class="note note-good">${icon('checkCircle')}<span>You’re up to date${u.checkedAt ? ` (checked ${esc(ago(u.checkedAt))})` : ''}.</span></div>`
           : `<div class="note">${icon('info')}<span>${u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how}.` : 'This copy was built from source. To update it, build the image again from the new code.'}</span></div>`}
+      ${comingHtml(u)}
       ${kv([['Running', running], u.enabled ? ['Newest', u.latest ? `<span class="mono"${latestTip(u.latest) ? ` title="${esc(latestTip(u.latest))}"` : ''}>${esc(latestText(u.latest))}</span>` : esc(u.error || 'not checked yet')] : null])}
       <div class="row">${u.enabled ? '<button class="btn" type="button" id="check">Check now</button>' : ''}<button class="btn" type="button" id="changelog">${icon('sparkle')}Changelog</button></div></div>`;
     // every build's changes, any time (whatsnew.js)

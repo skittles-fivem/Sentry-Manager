@@ -48,7 +48,14 @@ plain-language changes, each marked **new**, **improved**, **fixed** or
   account, so a phone and a PC agree, and it never comes back for the same
   build. **Settings → Updates → Changelog** opens the whole list any time.
   Every interface has it, in its own look. The changelog ships inside the
-  image; nothing is fetched from the internet.
+  image; nothing is fetched from the internet for it.
+- **Before you update.** While a newer build is out, Settings → Updates has
+  a **What Build N brings** list under "update available": the changes of
+  every build newer than yours. The update check reads them, anonymously,
+  from that build's own `changelog.json` at its commit on GitHub (the
+  repository the image's source label names). If GitHub can't be reached,
+  the list is left out and the check works as before. `UPDATE_CHECK=off`
+  turns this off too.
 - **On GitHub.** Each build published from `main` gets a
   [GitHub Release](https://github.com/skittles-fivem/Sentry-Manager/releases)
   tagged `build-<number>`, whose notes hold only the changes since the build

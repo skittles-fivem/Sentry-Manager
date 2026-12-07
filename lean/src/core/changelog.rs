@@ -25,7 +25,12 @@ fn read(root: &Path) -> Vec<Value> {
         return Vec::new();
     }
     let Ok(text) = std::fs::read_to_string(&file) else { return Vec::new() };
-    match serde_json::from_str::<Value>(&text) {
+    parse(&text)
+}
+
+/// The entries of a changelog.json's text, as written; empty when it is not one.
+fn parse(text: &str) -> Vec<Value> {
+    match serde_json::from_str::<Value>(text) {
         Ok(mut v) => match v.get_mut("builds").map(Value::take) {
             Some(Value::Array(a)) => a,
             _ => Vec::new(),
@@ -56,7 +61,23 @@ fn entry(e: &Value, build: Value, date: Value) -> Option<Value> {
 
 /// The entries, newest first, with the waiting one given this build's number when it is this build's.
 pub fn builds(root: &Path, current: Option<u64>, built_at: Option<&str>) -> Vec<Value> {
-    let raw = read(root);
+    numbered(read(root), current, built_at)
+}
+
+/// What a newer build brings, from that build's changelog.json (the update check reads it at
+/// the build's commit): its entries newer than `mine` up to `latest`, newest first; only
+/// `latest`'s own when this build's number is not known.
+pub fn coming(text: &str, mine: Option<u64>, latest: u64, created: Option<&str>) -> Vec<Value> {
+    if text.len() as u64 > MAX_BYTES {
+        return Vec::new();
+    }
+    numbered(parse(text), Some(latest), created)
+        .into_iter()
+        .filter(|b| b["build"].as_u64().is_some_and(|n| n <= latest && mine.map_or(n == latest, |m| n > m)))
+        .collect()
+}
+
+fn numbered(raw: Vec<Value>, current: Option<u64>, built_at: Option<&str>) -> Vec<Value> {
     let newest = raw.iter().filter_map(|e| e.get("build").and_then(Value::as_u64)).max().unwrap_or(0);
     let mut out = Vec::new();
     for e in &raw {

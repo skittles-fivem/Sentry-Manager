@@ -8,7 +8,7 @@ import {
 import nodesPage from './nodes.js';
 // the vehicle's car model and year (shared with every interface)
 import { carModelFields, wireCarModel, readCarModel } from '/web/carModelField.js';
-import { buildText, buildTip, behindText, latestText, latestTip } from '/web/buildLabel.js';
+import { buildText, buildTip, behindText, latestText, latestTip, comingHtml } from '/web/buildLabel.js';
 
 const SECTIONS = [
   ['vehicles', 'Vehicles', 'car'], ['places', 'Places', 'pin'], ['account', 'Account', 'key'], ['interface', 'Interface', 'sparkle'], ['updates', 'Updates', 'download'],
@@ -327,6 +327,7 @@ async function updates(box) {
   box.innerHTML = `<section class="panel"><div class="panel-head"><h2>Updates</h2>${u.updateAvailable ? '<span class="chip green">Update available</span>' : ''}</div>
     <p class="lead">${!u.enabled ? (u.image ? `Checking for updates is turned off (UPDATE_CHECK=off). To update, run ${how} where you set up Sentry Manager.` : 'This copy was built from source. To update it, build the image again from the new code.') : `Updates come as a new image: run ${how} where you set up Sentry Manager. Settings, footage and the Recycle Bin stay as they are.`}</p>
     ${behind ? `<p><b>${esc(behind)}.</b></p>` : ''}
+    ${comingHtml(u)}
     <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd>
       ${u.enabled ? `<dt>Newest</dt><dd>${l ? `<span class="mono"${latestTip(l) ? ` title="${esc(latestTip(l))}"` : ''}>${esc(latestText(l))}</span>` : u.error ? esc(u.error) : 'not checked yet'}${u.checkedAt ? ` <span class="muted">(checked ${esc(whenFull(u.checkedAt))})</span>` : ''}</dd>` : ''}</dl>
     <div class="actions start">${u.enabled ? `<button class="btn" type="button" id="upd">${icon('refresh')} Check now</button>` : ''}<button class="btn" type="button" id="changelog">${icon('sparkle')} Changelog</button></div></section>`;

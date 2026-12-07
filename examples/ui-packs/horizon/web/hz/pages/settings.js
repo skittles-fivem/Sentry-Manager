@@ -5,7 +5,7 @@ import { h, ico, api, send, app, pickCar, loadCars, size, stampFull, toast, ask,
 import nodesPage from './nodes.js';
 // the vehicle's car model and year (shared with every interface)
 import { carModelFields, wireCarModel, readCarModel } from '/web/carModelField.js';
-import { buildText, buildTip, behindText, latestText, latestTip } from '/web/buildLabel.js';
+import { buildText, buildTip, behindText, latestText, latestTip, comingHtml } from '/web/buildLabel.js';
 // the one mph/km/h choice of every page: temperatures and tire pressures follow it
 import '/web/units.js';
 
@@ -298,6 +298,7 @@ async function updates(box) {
   box.innerHTML = `<section class="panel hud">${panelHead(`${ico('download')}Updates`, u.updateAvailable ? pill('update available', 'grn') : '')}
     <p class="small dim">${u.enabled ? 'Updates come as a new image. To install one, run <code>docker compose pull &amp;&amp; docker compose up -d</code> where you set up Sentry Manager. Settings, footage and the Recycle Bin stay.' : u.image ? 'Checking for updates is turned off (UPDATE_CHECK=off). To update, run <code>docker compose pull &amp;&amp; docker compose up -d</code>.' : 'This copy was built from source. To update it, build the image again from the new code.'}</p>
     ${behind ? `<p class="small">${h(behind)}.</p>` : ''}
+    ${comingHtml(u, { details: 'arch', list: 'small' })}
     <dl class="kv" style="margin-top:12px"><dt>Running</dt><dd class="mono" title="${h(buildTip(cur, u.tag))}">${h(running)}</dd>${u.image ? `<dt>Image</dt><dd class="mono">${h(u.image)}</dd>` : ''}
       ${u.enabled ? `<dt>Newest</dt><dd class="mono"${l && latestTip(l) ? ` title="${h(latestTip(l))}"` : ''}>${l ? h(latestText(l)) : h(u.error || 'not checked yet')}</dd><dt>Checked</dt><dd>${h(stampFull(u.checkedAt))}</dd>` : ''}</dl>
     <div class="row" style="margin-top:12px">${u.enabled ? `<button class="btn" type="button" id="upd">${ico('refresh')}Check now</button>` : ''}<button class="btn" type="button" id="changelog">${ico('info')}Changelog</button></div></section>`;
