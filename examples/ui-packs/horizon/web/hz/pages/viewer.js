@@ -95,7 +95,7 @@ export default {
         <div class="vw-bar hud cyan">
           <div class="tl" id="vw-tl" role="slider" tabindex="0" aria-label="Position in the playlist" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
             <canvas class="tl-spd" id="vw-spd" aria-hidden="true"></canvas><span class="tl-max num" id="vw-spdmax" hidden></span>
-            <div class="tl-clips" id="vw-tlc"></div><div class="tl-head" id="vw-tlh"></div>
+            <div class="tl-clips" id="vw-tlc"></div><div class="tl-xr" id="vw-xr" hidden title="The export's start to end"></div><div class="tl-head" id="vw-tlh"></div>
           </div>
           <div class="transport">
             <div class="tp-l">
@@ -143,13 +143,25 @@ export default {
       }
     });
     // Export: mark a start and an end, see the clips, render one video on the server
+    // the export's stretch on the timeline, and the clip the list last followed
+    let xrange = null;
+    let followed = -1;
     const ahead = clipAhead();
     const xp = createExportPanel({
       vehicleId: () => v.id,
       clips: () => st.clips.map((c) => ({ key: c.key, files: c.files, len: lenOf(c), cat: c.cat })),
       position: () => ({ index: st.i, t: master()?.currentTime || 0 }),
       units: () => (st.units === 'mph' ? 'mph' : 'kmh'),
-      toast
+      toast,
+      // "Go to" shows that moment, paused, so the frame can be checked
+      seek: ({ index, t }) => {
+        if (!st.clips[index]) return;
+        const at = Math.max(0, Math.min(lenOf(st.clips[index]) - 0.05, t));
+        pause(); // (really paused: open() alone keeps a playing clip running)
+        if (index === st.i) seek(at); else open(index, at, false);
+      },
+      // the export's stretch, drawn on the timeline
+      onRange: (r) => { xrange = r; drawRange(); }
     });
     $('#vw-export').onclick = () => xp.toggle();
     // Find moments: the day's hard braking, swerves and top speeds; picking
@@ -239,6 +251,7 @@ export default {
         return `<span class="tl-c c-${h(c.cat)}${i === st.i ? ' on' : ''}" style="width:${((lenOf(c) / T) * 100).toFixed(3)}%">${mark}</span>`;
       }).join('');
       drawSpeed();
+      drawRange();
       $('#vw-clips').innerHTML = st.clips.map((c, i) => `<li><button type="button" class="clipbtn${i === st.i ? ' on' : ''}" data-clip="${i}"${i === st.i ? ' aria-current="true"' : ''}><span class="num faint">${String(i + 1).padStart(2, '0')}</span><b class="num">${h(wall(c.key))}</b><span class="pill ${c.cat === 'Sentry' ? 'org' : c.cat === 'Saved' ? 'grn' : 'cyan'}">${h(c.cat)}</span><span class="num faint small">${ok(c.len) ? mmss(c.len) : ''} · ${Object.keys(c.files).length} cams</span></button></li>`).join('');
     }
     // ---------- speed over the whole timeline ----------
@@ -336,12 +349,34 @@ export default {
       $('#vw-tlh').style.transform = `translateX(${(Math.min(1, pos / T) * $('#vw-tl').clientWidth).toFixed(1)}px)`;
       $('#vw-tl').setAttribute('aria-valuenow', String(Math.round((pos / T) * 100)));
       $('#vw-tl').setAttribute('aria-valuetext', `${mmss(pos)} of ${mmss(T)}`);
-      $('#vw-time').textContent = `${mmss(t)} / ${mmss(lenOf(st.clips[i]))} · clip ${i + 1}/${st.clips.length}`;
       const c = st.clips[i];
-      if (c?.at) {
-        const d = new Date(c.at + t * 1000);
-        $('#h-clock').textContent = wall(d.toISOString().slice(11, 19));
-      }
+      // the time of day first (what the export panel speaks in), then the place in the clip
+      const clock = c?.at ? wall(new Date(c.at + t * 1000).toISOString().slice(11, 19)) : '';
+      $('#vw-time').textContent = `${clock ? `${clock} · ` : ''}${mmss(t)} / ${mmss(lenOf(c))} · clip ${i + 1}/${st.clips.length}`;
+      if (clock) $('#h-clock').textContent = clock;
+      followList();
+    }
+    // the clip list keeps the playing clip in view, once each time it changes,
+    // so it can still be scrolled freely
+    function followList() {
+      if (st.i === followed) return;
+      const list = $('#vw-clips');
+      const li = list.children[st.i];
+      if (!li) return;
+      followed = st.i;
+      const lr = list.getBoundingClientRect();
+      const r = li.getBoundingClientRect();
+      if (r.top < lr.top || r.bottom > lr.bottom) list.scrollTop += r.top - lr.top - (list.clientHeight - r.height) / 2;
+    }
+    function drawRange() {
+      const bar = $('#vw-xr');
+      const T = total() || 0;
+      if (!xrange || !T) { bar.hidden = true; return; }
+      const at = (p) => Math.min(1, Math.max(0, (offset(p.index) + p.t) / T)) * 100;
+      const a = at(xrange.start);
+      bar.style.left = `${a.toFixed(3)}%`;
+      bar.style.width = `${Math.max(0, at(xrange.end) - a).toFixed(3)}%`;
+      bar.hidden = false;
     }
     function seekAll(sec) {
       let acc = 0;

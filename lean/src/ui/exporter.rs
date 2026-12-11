@@ -34,6 +34,8 @@ const TILE_W: i64 = 640;
 const TILE_H: i64 = 480;
 const FPS: i64 = 30;
 pub const MAX_SECONDS: f64 = 3600.0;
+/// An "each" export renders the stretch once per camera: up to this much video in all
+pub const MAX_EACH_SECONDS: f64 = 3.0 * 3600.0;
 pub const MAX_CLIPS: usize = 120;
 const KEEP_MS: f64 = 24.0 * 3600.0 * 1000.0;
 const KEEP_FILES: usize = 10;
@@ -160,13 +162,21 @@ pub fn normalize(body: &Value) -> Result<Request, ExportError> {
     let camera = match body.get("camera") {
         None => "grid".to_string(),
         Some(Value::String(s)) if s == "grid" => "grid".into(),
+        Some(Value::String(s)) if s == "each" => "each".into(),
         Some(v) => js::string(v),
     };
-    if camera != "grid" && !CAMS.contains(&camera.as_str()) {
-        return e("Choose all cameras or one camera.".into());
+    if camera != "grid" && camera != "each" && !CAMS.contains(&camera.as_str()) {
+        return e("Choose all cameras, each camera on its own, or one camera.".into());
     }
-    if camera != "grid" && !out.iter().any(|c| c.file(&camera).is_some()) {
+    if camera != "grid" && camera != "each" && !out.iter().any(|c| c.file(&camera).is_some()) {
         return e(format!("None of these clips has the {} camera.", cam_name(&camera)));
+    }
+    if camera == "each" {
+        let n = cams_of(&out).len().max(1);
+        if seconds * n as f64 > MAX_EACH_SECONDS {
+            let mins = (MAX_EACH_SECONDS / n as f64 / 60.0).floor();
+            return e(format!("Each camera on its own makes {n} videos: up to {mins} minutes for {n} cameras. Choose a shorter stretch, or all cameras in one video."));
+        }
     }
     let units = if body.get("units").and_then(Value::as_str) == Some("kmh") { "kmh" } else { "mph" };
     // privacy: no speed in the picture and no hidden details in the file
@@ -296,7 +306,11 @@ pub fn part_args(clip: &Clip, layout: &Layout, ass_name: &str, out_name: &str, e
         match clip.file(cam) {
             Some(file) => args.extend([s("-ss"), js::to_fixed(clip.from, 3), s("-t"), js::to_fixed(dur, 3), s("-i"), s(file)]),
             // a camera this clip lacks: a black tile
-            None => args.extend([s("-f"), s("lavfi"), s("-t"), js::to_fixed(dur, 3), s("-i"), format!("color=c=black:s={TILE_W}x{TILE_H}:r={FPS}")]),
+            // (one camera alone: black at that video's own size, so its parts still join)
+            None => {
+                let (w, h) = if layout.cols == 1 && layout.rows == 1 { (layout.w.unwrap_or(TILE_W), layout.h.unwrap_or(TILE_H)) } else { (TILE_W, TILE_H) };
+                args.extend([s("-f"), s("lavfi"), s("-t"), js::to_fixed(dur, 3), s("-i"), format!("color=c=black:s={w}x{h}:r={FPS}")])
+            }
         }
         if layout.cols == 1 && layout.rows == 1 {
             filters.push(format!("[{i}:v]scale=w='min(iw,1920)':h=-2,setsar=1,fps={FPS}[v{i}]"));
@@ -357,16 +371,52 @@ struct Export {
     cancel: bool,
     pid: Option<u32>,
     encoder: Option<String>,
+    /// How many videos are rendered (the cameras, for "each"; else 1): progress counts them all
+    passes: f64,
+    /// "each": one file per camera, in CAMS order
+    files: Vec<CamFile>,
+}
+
+#[derive(Debug, Clone)]
+struct CamFile {
+    camera: String,
+    name: String,
+    path: PathBuf,
+    bytes: u64,
+}
+
+/// The cameras an "each" export renders: those any of its clips has, in CAMS order.
+pub fn cams_of(clips: &[Clip]) -> Vec<String> {
+    CAMS.iter().filter(|c| clips.iter().any(|k| k.file(c).is_some())).map(|c| c.to_string()).collect()
+}
+
+/// "Sentry Car 2026-12-10 15-16-48.mp4" -> "Sentry Car 2026-12-10 15-16-48 Front.mp4"
+fn cam_file_name(name: &str, cam: &str) -> String {
+    format!("{} {}.mp4", name.strip_suffix(".mp4").unwrap_or(name), cam_name(cam))
 }
 
 fn public(x: &Export) -> Value {
-    let done = x.req.seconds.min(x.done_seconds);
-    json!({
+    let passes = x.passes.max(1.0);
+    let done = x.req.seconds.min(x.done_seconds / passes);
+    let mut v = json!({
         "id": x.id, "vehicleId": x.vehicle_id, "state": x.state, "seconds": js::num(x.req.seconds), "done": js::num(done),
-        "progress": if x.req.seconds != 0.0 { js::num((x.done_seconds / x.req.seconds).min(1.0)) } else { json!(0) },
+        "progress": if x.req.seconds != 0.0 { js::num((x.done_seconds / (x.req.seconds * passes)).min(1.0)) } else { json!(0) },
         "bytes": x.bytes, "error": x.error, "name": x.name, "title": x.title, "notes": x.notes,
         "createdAt": js::num(x.created_at), "finishedAt": x.finished_at.map(js::num), "jobId": x.job_id
-    })
+    });
+    if x.req.camera == "each" {
+        v["camera"] = json!("each");
+        v["files"] = Value::Array(x.files.iter().map(|f| json!({ "camera": f.camera, "label": cam_name(&f.camera), "name": f.name, "bytes": f.bytes })).collect());
+    }
+    v
+}
+
+/// Every file an export left on disk.
+fn remove_files(x: &Export) {
+    let _ = std::fs::remove_file(&x.file);
+    for f in &x.files {
+        let _ = std::fs::remove_file(&f.path);
+    }
 }
 
 type Shared = Arc<Mutex<Export>>;
@@ -514,13 +564,23 @@ impl Exporter {
         let from = wall_at(&first.key, first.from, c24);
         let to: String = wall_at(&last.key, last.to, c24).chars().skip(11).collect();
         let name: String = format!("Sentry {} {}.mp4", if req.privacy { "export" } else { &vehicle.name }, from.replace(':', "-")).chars().filter(|c| !matches!(c, '\\' | '/' | '"' | '<' | '>' | '|' | '?' | '*')).collect();
-        let title = format!("Export {}: {from} to {to}{}", vehicle.name, if req.camera == "grid" { String::new() } else { format!(" ({})", cam_name(&req.camera)) });
+        let title = format!(
+            "Export {}: {from} to {to}{}",
+            vehicle.name,
+            match req.camera.as_str() {
+                "grid" => String::new(),
+                "each" => " (each camera on its own)".into(),
+                c => format!(" ({})", cam_name(c)),
+            }
+        );
+        let passes = if req.camera == "each" { cams_of(&req.clips).len().max(1) as f64 } else { 1.0 };
         let busy = self.running.lock().unwrap().is_some();
         // (no export without its Activity row: no made-up job id)
         let job_id = self.ctx.job_start(json!({ "type": "export", "vehicleId": vehicle.id, "title": title, "detail": if busy { "Waiting for the export before it…" } else { "Starting…" } })).map_err(|e| (500, e))?;
         let x = Arc::new(Mutex::new(Export {
             id: id.clone(), vehicle_id: vehicle.id.clone(), req, state: "waiting".into(), done_seconds: 0.0, name, title,
             file: self.cfg.dir.join(format!("{id}.mp4")), created_at: now_ms(), finished_at: None, job_id, error: None, notes: Vec::new(), bytes: 0, cancel: false, pid: None, encoder: None,
+            passes, files: Vec::new(),
         }));
         self.all.lock().unwrap().push(x.clone());
         let _ = std::fs::create_dir_all(&self.cfg.dir);
@@ -548,11 +608,22 @@ impl Exporter {
         self.all.lock().unwrap().iter().rev().map(|x| x.lock().unwrap()).filter(|x| vehicle.map_or(true, |v| x.vehicle_id == v)).map(|x| public(&x)).collect()
     }
 
-    /// The finished file and its download name.
-    pub fn file(&self, id: &str) -> Option<(PathBuf, String)> {
+    /// The finished file and its download name; for an "each" export, the
+    /// camera's (the first when none is asked for).
+    pub fn file(&self, id: &str, camera: Option<&str>) -> Option<(PathBuf, String)> {
         let x = self.find(id)?;
         let x = x.lock().unwrap();
-        (x.state == "done" && x.file.exists()).then(|| (x.file.clone(), x.name.clone()))
+        if x.state != "done" {
+            return None;
+        }
+        if x.req.camera == "each" {
+            let f = match camera {
+                Some(c) => x.files.iter().find(|f| f.camera == c)?,
+                None => x.files.first()?,
+            };
+            return f.path.exists().then(|| (f.path.clone(), f.name.clone()));
+        }
+        x.file.exists().then(|| (x.file.clone(), x.name.clone()))
     }
 
     pub fn cancel(&self, id: &str) -> bool {
@@ -593,7 +664,8 @@ impl Exporter {
                 let p = e.path();
                 let name = e.file_name().to_string_lossy().into_owned();
                 let st = std::fs::metadata(&p).ok();
-                let known_id = name.strip_suffix(".mp4").unwrap_or(&name).to_string();
+                // "<id>.mp4", "<id>-<camera>.mp4" or "<id>.work"
+                let known_id = name.split(|c: char| c == '.' || c == '-').next().unwrap_or(&name).to_string();
                 let known = self.find(&known_id);
                 if known.as_ref().is_some_and(|k| matches!(k.lock().unwrap().state.as_str(), "waiting" | "running")) {
                     continue;
@@ -613,13 +685,13 @@ impl Exporter {
         done.sort_by(|a, b| b.lock().unwrap().finished_at.unwrap_or(0.0).partial_cmp(&a.lock().unwrap().finished_at.unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal));
         for x in done.iter().skip(KEEP_FILES) {
             let mut g = x.lock().unwrap();
-            let _ = std::fs::remove_file(&g.file);
+            remove_files(&g);
             g.state = "expired".into();
         }
         for x in &all {
             let mut g = x.lock().unwrap();
             if g.state == "done" && now - g.finished_at.unwrap_or(0.0) > KEEP_MS {
-                let _ = std::fs::remove_file(&g.file);
+                remove_files(&g);
                 g.state = "expired".into();
             }
         }
@@ -684,7 +756,8 @@ impl Exporter {
         let (base, job_id, total) = {
             let mut g = x.lock().unwrap();
             g.pid = Some(pid);
-            (g.done_seconds, g.job_id.clone(), g.req.seconds)
+            // (every camera's video, for an "each" export)
+            (g.done_seconds, g.job_id.clone(), g.req.seconds * g.passes.max(1.0))
         };
         let mut stderr = child.stderr.take().unwrap();
         let err_reader = std::thread::spawn(move || {
@@ -731,11 +804,14 @@ impl Exporter {
             if x.lock().unwrap().cancel {
                 return Err("cancelled".into());
             }
-            let (mut clip, privacy, units) = {
+            let (mut clip, privacy, units, each) = {
                 let g = x.lock().unwrap();
-                (g.req.clips[i].clone(), g.req.privacy, g.req.units.clone())
+                (g.req.clips[i].clone(), g.req.privacy, g.req.units.clone(), g.req.camera == "each")
             };
+            // the speeds come from the front camera, whichever camera is drawn
+            let speed_file = clip.file("front").or_else(|| clip.files.first().map(|f| f.1.as_str())).map(str::to_string);
             // a damaged camera file shows as a black tile; a clip with none that opens is left out
+            // (in an "each" export it is black instead, so every camera's video keeps in step)
             let cams: Vec<String> = clip.files.iter().map(|(c, _)| c.clone()).collect();
             for cam in cams {
                 if !layout.cams.contains(&cam) {
@@ -755,13 +831,15 @@ impl Exporter {
                 }
             }
             x.lock().unwrap().req.clips[i] = clip.clone();
-            if !layout.cams.iter().any(|c| clip.file(c).is_some()) {
+            if !each && !layout.cams.iter().any(|c| clip.file(c).is_some()) {
                 notes.push(format!("the clip at {} could not be read (left out)", wall_at(&clip.key, 0.0, self.clock24()).chars().skip(11).collect::<String>()));
                 x.lock().unwrap().done_seconds += clip.to - clip.from;
                 continue;
             }
-            let front = clip.file("front").or_else(|| layout.cams.iter().find_map(|c| clip.file(c))).or_else(|| clip.files.first().map(|f| f.1.as_str())).unwrap().to_string();
-            let speeds = if privacy { None } else { self.ctx.speeds_for(Path::new(&front)) };
+            let speeds = match (privacy, &speed_file) {
+                (false, Some(f)) => self.ctx.speeds_for(Path::new(f)),
+                _ => None,
+            };
             let ass_name = format!("part-{i}.ass");
             let out_name = format!("part-{i}.mp4");
             std::fs::write(work.join(&ass_name), overlay_ass(&clip, speeds.as_deref(), &units, self.clock24(), layout.w, layout.h, layout)).map_err(|e| e.to_string())?;
@@ -788,6 +866,67 @@ impl Exporter {
         }
     }
 
+    /// One video (the grid, or one camera) of these clips, rendered in dir:
+    /// its path there, or None when no clip could be read. A failing GPU
+    /// encoder falls back to the CPU (enc is then "libx264" for what follows).
+    fn render_one(&self, x: &Shared, clips: &[Clip], camera: &str, dir: &Path, enc: &mut String, notes: &mut Vec<String>) -> Result<Option<PathBuf>, String> {
+        let id = x.lock().unwrap().id.clone();
+        let mut layout = layout_for(clips, camera);
+        if camera != "grid" {
+            let sample = clips.iter().find_map(|c| c.file(camera)).ok_or("no such camera")?.to_string();
+            let s = probe_size(&self.ffprobe, x, &sample, PROBE_LIMIT);
+            let w = s.map_or(1280, |s| if s.0 == 0 { 1280 } else { s.0 }).min(1920);
+            let lw = w - (w % 2);
+            layout.w = Some(lw);
+            let h = s.map_or(960, |(sw, sh)| js::round((sh * lw) as f64 / sw as f64) as i64);
+            layout.h = Some(h - (h % 2));
+        }
+        let base = x.lock().unwrap().done_seconds;
+        let noted = notes.len();
+        let parts = match self.render_parts(x, &layout, dir, enc, notes) {
+            Ok(p) => p,
+            Err(e) => {
+                if x.lock().unwrap().cancel || enc == "libx264" {
+                    return Err(e);
+                }
+                self.ctx.log(Level::Warn, "export", &format!("Export {id}: the GPU encoder ({enc}) failed ({e}); rendering on the CPU"));
+                *self.chosen.lock().unwrap() = Some("libx264".into());
+                *enc = "libx264".into();
+                {
+                    let mut g = x.lock().unwrap();
+                    g.done_seconds = base;
+                    // (the CPU try notes again what the GPU try noted)
+                    notes.truncate(noted);
+                    g.req.clips = clips.to_vec();
+                }
+                self.render_parts(x, &layout, dir, enc, notes)?
+            }
+        };
+        x.lock().unwrap().encoder = Some(enc.clone());
+        if x.lock().unwrap().cancel {
+            return Err("cancelled".into());
+        }
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        std::fs::write(dir.join("parts.txt"), parts.iter().map(|p| format!("file '{p}'")).collect::<Vec<_>>().join("\n")).map_err(|e| e.to_string())?;
+        let job_id = x.lock().unwrap().job_id.clone();
+        self.ctx.job_update(&job_id, json!({ "detail": "Joining the clips…" }));
+        let privacy = x.lock().unwrap().req.privacy;
+        let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", "parts.txt", "-c", "copy"].iter().map(|s| s.to_string()).collect();
+        if privacy {
+            // no tags, and no SEI units in the video (the encoder writes its name and settings in one)
+            args.extend(
+                ["-map_metadata", "-1", "-map_chapters", "-1", "-fflags", "+bitexact", "-metadata:s:v", "handler_name=", "-metadata:s:v", "encoder=", "-bsf:v", "filter_units=remove_types=6"]
+                    .iter()
+                    .map(|s| s.to_string()),
+            );
+        }
+        args.extend(["-movflags", "+faststart", "export.mp4"].iter().map(|s| s.to_string()));
+        self.ffmpeg(x, &args, dir, 0.0)?;
+        Ok(Some(dir.join("export.mp4")))
+    }
+
     fn run_one(&self, x: &Shared) {
         let (id, job_id) = {
             let mut g = x.lock().unwrap();
@@ -798,64 +937,59 @@ impl Exporter {
         let res = (|| -> Result<(), String> {
             self.ctx.job_update(&job_id, json!({ "status": "running", "detail": "Starting…" }));
             std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-            let (clips, camera) = {
+            let (clips, camera, name) = {
                 let g = x.lock().unwrap();
-                (g.req.clips.clone(), g.req.camera.clone())
+                (g.req.clips.clone(), g.req.camera.clone(), g.name.clone())
             };
-            let mut layout = layout_for(&clips, &camera);
-            if camera != "grid" {
-                let sample = clips.iter().find_map(|c| c.file(&camera)).unwrap().to_string();
-                let s = probe_size(&self.ffprobe, x, &sample, PROBE_LIMIT);
-                let w = s.map_or(1280, |s| if s.0 == 0 { 1280 } else { s.0 }).min(1920);
-                let lw = w - (w % 2);
-                layout.w = Some(lw);
-                let h = s.map_or(960, |(sw, sh)| js::round((sh * lw) as f64 / sw as f64) as i64);
-                layout.h = Some(h - (h % 2));
-            }
             let mut enc = self.encoder_for();
             let mut notes = Vec::new();
-            let parts = match self.render_parts(&x, &layout, &work, &enc, &mut notes) {
-                Ok(p) => p,
-                Err(e) => {
-                    if x.lock().unwrap().cancel || enc == "libx264" {
-                        return Err(e);
+            let bytes = if camera == "each" {
+                // each camera through the one-camera render, into a file of its own
+                let cams = cams_of(&clips);
+                // each file is recorded on the export as soon as it is made, so a
+                // cancel or a failure part-way removes the ones already made
+                x.lock().unwrap().files.clear();
+                for (k, cam) in cams.iter().enumerate() {
+                    if clips.iter().any(|c| c.file(cam).is_none()) {
+                        notes.push(format!("{} isn't in every clip (black there, so the videos stay in step)", cam_name(cam)));
                     }
-                    self.ctx.log(Level::Warn, "export", &format!("Export {id}: the GPU encoder ({enc}) failed ({e}); rendering on the CPU"));
-                    *self.chosen.lock().unwrap() = Some("libx264".into());
-                    enc = "libx264".into();
-                    x.lock().unwrap().done_seconds = 0.0;
-                    self.render_parts(&x, &layout, &work, &enc, &mut notes)?
+                    // (a pass drops the other cameras from its copy of the clips)
+                    x.lock().unwrap().req.clips = clips.clone();
+                    self.ctx.job_update(&job_id, json!({ "detail": format!("{} ({} of {})…", cam_name(cam), k + 1, cams.len()) }));
+                    let dir = work.join(cam);
+                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    let mut cam_notes = Vec::new();
+                    let made = self.render_one(x, &clips, cam, &dir, &mut enc, &mut cam_notes)?;
+                    let fresh: Vec<String> = cam_notes.into_iter().filter(|n| !notes.contains(n)).collect();
+                    notes.extend(fresh);
+                    let Some(made) = made else {
+                        notes.push(format!("no {} video could be read (left out)", cam_name(cam)));
+                        continue;
+                    };
+                    let path = self.cfg.dir.join(format!("{id}-{cam}.mp4"));
+                    std::fs::rename(&made, &path).map_err(|e| e.to_string())?;
+                    let bytes = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+                    x.lock().unwrap().files.push(CamFile { camera: cam.clone(), name: cam_file_name(&name, cam), path, bytes });
                 }
+                let mut g = x.lock().unwrap();
+                g.req.clips = clips.clone();
+                if g.files.is_empty() {
+                    return Err("none of these clips could be read".into());
+                }
+                g.files.iter().map(|f| f.bytes).sum()
+            } else {
+                let Some(made) = self.render_one(x, &clips, &camera, &work, &mut enc, &mut notes)? else {
+                    return Err("none of these clips could be read".into());
+                };
+                let file = x.lock().unwrap().file.clone();
+                std::fs::rename(&made, &file).map_err(|e| e.to_string())?;
+                std::fs::metadata(&file).map_err(|e| e.to_string())?.len()
             };
-            x.lock().unwrap().encoder = Some(enc.clone());
-            if x.lock().unwrap().cancel {
-                return Err("cancelled".into());
-            }
-            if parts.is_empty() {
-                return Err("none of these clips could be read".into());
-            }
-            std::fs::write(work.join("parts.txt"), parts.iter().map(|p| format!("file '{p}'")).collect::<Vec<_>>().join("\n")).map_err(|e| e.to_string())?;
-            self.ctx.job_update(&job_id, json!({ "detail": "Joining the clips…" }));
-            let privacy = x.lock().unwrap().req.privacy;
-            let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", "parts.txt", "-c", "copy"].iter().map(|s| s.to_string()).collect();
-            if privacy {
-                // no tags, and no SEI units in the video (the encoder writes its name and settings in one)
-                args.extend(
-                    ["-map_metadata", "-1", "-map_chapters", "-1", "-fflags", "+bitexact", "-metadata:s:v", "handler_name=", "-metadata:s:v", "encoder=", "-bsf:v", "filter_units=remove_types=6"]
-                        .iter()
-                        .map(|s| s.to_string()),
-                );
-            }
-            args.extend(["-movflags", "+faststart", "export.mp4"].iter().map(|s| s.to_string()));
-            self.ffmpeg(&x, &args, &work, 0.0)?;
-            let file = x.lock().unwrap().file.clone();
-            std::fs::rename(work.join("export.mp4"), &file).map_err(|e| e.to_string())?;
-            let bytes = std::fs::metadata(&file).map_err(|e| e.to_string())?.len();
             let mut g = x.lock().unwrap();
             g.bytes = bytes;
             g.state = "done".into();
             g.finished_at = Some(now_ms());
-            g.done_seconds = g.req.seconds;
+            g.done_seconds = g.req.seconds * g.passes.max(1.0);
             g.notes = notes.clone();
             let gpu = if enc != "libx264" { ", made on the GPU" } else { "" };
             let note = if notes.is_empty() {
@@ -863,12 +997,16 @@ impl Exporter {
             } else {
                 format!(" Note: {}{}.", notes.iter().take(5).cloned().collect::<Vec<_>>().join("; "), if notes.len() > 5 { format!(", and {} more", notes.len() - 5) } else { String::new() })
             };
-            self.ctx.job_finish(&job_id, json!({ "detail": format!("Ready to download: {}, {}{gpu}. Kept for a day.{note}", clock_len(g.req.seconds), mb(bytes)), "result": { "export": id } }));
+            let what = if g.files.is_empty() { String::new() } else { format!(" ({} videos, one per camera)", g.files.len()) };
+            self.ctx.job_finish(&job_id, json!({ "detail": format!("Ready to download: {}{what}, {}{gpu}. Kept for a day.{note}", clock_len(g.req.seconds), mb(bytes)), "result": { "export": id } }));
             Ok(())
         })();
         if let Err(e) = res {
             let mut g = x.lock().unwrap();
             g.finished_at = Some(now_ms());
+            // (the cameras an "each" export had made before it stopped)
+            remove_files(&g);
+            g.files.clear();
             if g.cancel {
                 g.state = "cancelled".into();
                 self.ctx.job_finish(&job_id, json!({ "status": "cancelled", "detail": "Cancelled." }));
@@ -937,7 +1075,7 @@ mod tests {
         let req = normalize(&json!({ "clips": [clip("2026-10-01_10-00-00", 0.0, 10.0, &["front"])] })).unwrap();
         Arc::new(Mutex::new(Export {
             id: random_id(), vehicle_id: "v".into(), req, state: state.into(), done_seconds: 0.0, name: String::new(), title: String::new(), file: PathBuf::from("/nonexistent/x.mp4"),
-            created_at: finished_at.unwrap_or(0.0), finished_at, job_id: Value::Null, error: None, notes: Vec::new(), bytes: 0, cancel: false, pid: None, encoder: None,
+            created_at: finished_at.unwrap_or(0.0), finished_at, job_id: Value::Null, error: None, notes: Vec::new(), bytes: 0, cancel: false, pid: None, encoder: None, passes: 1.0, files: Vec::new(),
         }))
     }
 
@@ -1007,12 +1145,25 @@ mod tests {
         assert!(refused(json!({ "clips": [clip("2026-11-03_10-00-00", 5.0, 5.2, &["front"])] })).contains("no time to export"));
         let long: Vec<Value> = (0..61).map(|i| clip(&format!("2026-11-03_10-{:02}-00", i % 60), 0.0, 60.0, &["front"])).collect();
         assert!(refused(json!({ "clips": long })).contains("60 minutes"));
-        assert!(refused(json!({ "clips": [clip("2026-11-03_10-00-00", 0.0, 5.0, &["front"])], "camera": "trunk" })).contains("all cameras or one"));
+        assert!(refused(json!({ "clips": [clip("2026-11-03_10-00-00", 0.0, 5.0, &["front"])], "camera": "trunk" })).contains("each camera on its own, or one camera"));
         assert!(refused(json!({ "clips": [clip("2026-11-03_10-00-00", 0.0, 5.0, &["front"])], "camera": "back" })).contains("None of these clips has the Rear camera"));
         let ok = normalize(&json!({ "clips": [clip("2026-11-03_10-00-00", 40.0, 60.0, &["front"]), clip("2026-11-03_10-01-00", 0.0, 15.0, &["front"])], "units": "kmh" })).unwrap();
         assert_eq!((ok.camera.as_str(), ok.units.as_str(), ok.seconds), ("grid", "kmh", 35.0));
         let only = normalize(&json!({ "clips": [{ "key": "2026-11-03_10-00-00", "from": 0, "to": 5, "files": { "front": "/a", "evil": "/b" } }] })).unwrap();
         assert_eq!(only.clips[0].files.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["front"]);
+    }
+
+    #[test]
+    fn each_camera_is_a_file_of_its_own() {
+        let req = normalize(&json!({ "clips": [clip("2026-11-03_10-00-00", 0.0, 5.0, &["back", "front"]), clip("2026-11-03_10-01-00", 0.0, 5.0, &["front", "right_repeater"])], "camera": "each" })).unwrap();
+        assert_eq!(req.camera, "each");
+        assert_eq!(cams_of(&req.clips), ["front", "back", "right_repeater"], "the cameras any clip has, in the usual order");
+        assert_eq!(cam_file_name("Sentry Car 2026-11-03 10-00-00.mp4", "back"), "Sentry Car 2026-11-03 10-00-00 Rear.mp4");
+        // up to three hours of video in all: 45 minutes of four cameras, not 46
+        let four = |mins: usize| -> Vec<Value> { (0..mins).map(|i| clip(&format!("2026-11-03_{:02}-{:02}-00", 10 + i / 60, i % 60), 0.0, 60.0, &["front", "back", "left_repeater", "right_repeater"])).collect() };
+        assert!(normalize(&json!({ "clips": four(45), "camera": "each" })).is_ok());
+        assert!(refused(json!({ "clips": four(46), "camera": "each" })).contains("up to 45 minutes for 4 cameras"));
+        assert!(normalize(&json!({ "clips": four(46), "camera": "grid" })).is_ok(), "the grid keeps its 60 minutes");
     }
 
     #[test]

@@ -650,6 +650,8 @@ text.tk-hot { fill: #ffb3c2; }
 .tl-clips.dense .tl-c { border-radius: 0; }
 .tl-clips.dense .tl-c.on { min-width: 3px; box-shadow: none; background: #fff; }
 .tl-ev { position: absolute; top: -6px; bottom: -6px; width: 3px; margin-left: -1px; background: var(--red); border-radius: 2px; box-shadow: 0 0 6px var(--red); }
+.tl-xr { position: absolute; top: 2px; bottom: 2px; min-width: 3px; background: rgba(255, 61, 220, 0.18); border-left: 2px solid var(--mag); border-right: 2px solid var(--mag); border-radius: 2px; pointer-events: none; box-shadow: 0 0 10px rgba(255, 61, 220, 0.35); }
+.tl-xr[hidden] { display: none; }
 .tl-head { position: absolute; left: 0; top: 4px; bottom: 4px; width: 3px; margin-left: -1px; background: #fff; box-shadow: 0 0 8px var(--mag), 0 0 2px #000; border-radius: 2px; pointer-events: none; }
 .transport { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .tp-l, .tp-r { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }

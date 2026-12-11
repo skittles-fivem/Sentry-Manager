@@ -641,7 +641,7 @@ impl Ui {
             },
             ("DELETE", ["exports", _]) => ok(json!({ "ok": self.exporter.cancel(&param(1).unwrap()) })),
             ("GET", ["exports", _, "file"]) => {
-                let Some((file, name)) = self.exporter.file(&param(1).unwrap()) else {
+                let Some((file, name)) = self.exporter.file(&param(1).unwrap(), req.query.get("camera").map(String::as_str).filter(|c| !c.is_empty())) else {
                     return Some(error(h, StatusCode::NOT_FOUND, "This export is not ready, or it was removed after a day."));
                 };
                 let Ok(f) = std::fs::File::open(&file) else { return Some(self.internal(req, "export file")) };

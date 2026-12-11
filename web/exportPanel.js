@@ -12,12 +12,16 @@
 //     clips: () => [{ key, files: { front: path, ... }, len, cat }],  // playing order
 //     position: () => ({ index, t }),   // the clip on screen and seconds into it
 //     units: () => 'mph' | 'kmh',
+//     seek: ({ index, t }) => ...,      // optional: show that moment (paused); adds "Go to"
+//     onRange: (r) => ...,              // optional: { start, end } in playing order, or null
 //   });
 //   button.onclick = () => xp.toggle();
 
 const CAMS = ['front', 'back', 'left_repeater', 'right_repeater', 'left_pillar', 'right_pillar'];
 const CAM_NAME = { front: 'Front', back: 'Rear', left_repeater: 'Left repeater', right_repeater: 'Right repeater', left_pillar: 'Left pillar', right_pillar: 'Right pillar' };
 const MAX_SECONDS = 60 * 60;
+// "Each camera, separate files" renders the stretch once per camera: up to this much video in all
+const MAX_EACH_SECONDS = 3 * 60 * 60;
 
 const CSS = `
 .xp{position:fixed;inset:auto 16px 16px auto;z-index:2147483000;width:min(400px,calc(100vw - 32px));max-height:min(80vh,680px);
@@ -28,7 +32,7 @@ const CSS = `
 .xp *{box-sizing:border-box}
 .xp-h{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px 14px;border-bottom:1px solid var(--xp-line,rgba(255,255,255,.14))}
 .xp-h b{font-size:15px}
-.xp-b{padding:12px 14px;overflow:auto;display:grid;gap:12px}
+.xp-b{padding:12px 14px;overflow:auto;display:grid;gap:12px;grid-auto-rows:max-content}
 .xp-row{display:grid;grid-template-columns:auto 1fr auto;gap:8px;align-items:center}
 .xp-k{color:var(--xp-muted,#9aa4b2);font-size:12.5px;min-width:42px}
 .xp-v{font-variant-numeric:tabular-nums;font-weight:600;min-width:0;overflow-wrap:anywhere}
@@ -58,6 +62,14 @@ const CSS = `
 .xp-f{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;padding:12px 14px;border-top:1px solid var(--xp-line,rgba(255,255,255,.14))}
 .xp [hidden]{display:none!important}
 @media (max-width:600px){.xp{inset:auto 8px 8px 8px;width:auto}}
+.xp-mark{display:grid;gap:6px}
+.xp-nudge{display:flex;gap:6px;flex-wrap:wrap;padding-left:50px}
+.xp .xp-nudge button{min-height:30px;padding:3px 9px;font-size:12.5px;font-variant-numeric:tabular-nums}
+.xp-now{font-size:12.5px;color:var(--xp-muted,#9aa4b2);font-variant-numeric:tabular-nums}
+.xp-now b{color:var(--xp-fg,#e8ecf2)}
+.xp-files{display:grid;gap:6px}
+.xp .xp-files a.xp-btn{justify-content:space-between}
+.xp-files a span{color:var(--xp-muted,#9aa4b2);font-variant-numeric:tabular-nums}
 .xp .xp-again{background:var(--xp-field,rgba(255,255,255,.06));color:inherit;border-color:var(--xp-line,rgba(255,255,255,.18));font-weight:400}
 `;
 
@@ -128,8 +140,45 @@ export function partsBetween(clips, start, end) {
   return out;
 }
 
-export function createExportPanel({ vehicleId, clips, position, units = () => 'mph', toast = null }) {
+/** A clip key's time as a number (ms; the camera's clock read as UTC), NaN when it has none. */
+function keyMs(key) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})$/.exec(keyOf(key) || '');
+  return m ? Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : NaN;
+}
+/**
+ * Whether clip i+1 carries straight on from clip i (starts within a few
+ * seconds of its end), not after a gap in the footage. Unknown times count
+ * as following.
+ */
+export function follows(clips, i) {
+  const a = clips[i];
+  const b = clips[i + 1];
+  if (!a || !b) return false;
+  const gap = keyMs(b.key) - keyMs(a.key) - lenOf(a) * 1000;
+  return !Number.isFinite(gap) || gap <= 5000;
+}
+
+/**
+ * p moved by d seconds along the playlist: across clips that follow one
+ * another, but never over a gap in the footage (a playlist of a whole day
+ * joins drives hours apart), and never out of it.
+ */
+export function moved(clips, p, d) {
+  if (!clips.length) return p;
+  let index = Math.min(Math.max(0, p.index), clips.length - 1);
+  let t = p.t + d;
+  while (t < 0 && index > 0 && follows(clips, index - 1)) { index -= 1; t += lenOf(clips[index]); }
+  while (t > lenOf(clips[index]) && index < clips.length - 1 && follows(clips, index)) { t -= lenOf(clips[index]); index += 1; }
+  return { index, t: Math.min(Math.max(0, t), lenOf(clips[index])) };
+}
+
+export function createExportPanel({ vehicleId, clips, position, units = () => 'mph', toast = null, seek = null, onRange = null }) {
   addCss();
+  function nudges(which) {
+    const name = which === 'start' ? 'the start' : 'the end';
+    const b = (d) => `<button type="button" data-x="nudge" data-which="${which}" data-d="${d}" aria-label="Move ${name} ${Math.abs(d)} second${Math.abs(d) === 1 ? '' : 's'} ${d < 0 ? 'earlier' : 'later'}">${d < 0 ? '−' : '+'}${Math.abs(d)} s</button>`;
+    return `${b(-5)}${b(-1)}${b(1)}${b(5)}${seek ? `<button type="button" data-x="goto" data-which="${which}" aria-label="Show ${name} in the player">Go to</button>` : ''}`;
+  }
   // a floating panel, not a <dialog>: the pages' keyboard shortcuts pause
   // while a dialog is open, and the player should stay usable beside this
   const el = document.createElement('section');
@@ -141,9 +190,16 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
   el.innerHTML = `
     <div class="xp-h"><b>Export video</b><button type="button" class="xp-x" data-x="close" aria-label="Close">✕</button></div>
     <div class="xp-b">
-      <p class="xp-sum" style="margin:0">Play or scrub to the moment, then set the start and the end here. The cameras are rendered into one video on the server, with the date, time and speed.</p>
-      <div class="xp-row"><span class="xp-k">Start</span><span class="xp-v" data-x="start">—</span><button type="button" data-x="set-start">Set start here</button></div>
-      <div class="xp-row"><span class="xp-k">End</span><span class="xp-v" data-x="end">—</span><button type="button" data-x="set-end">Set end here</button></div>
+      <p class="xp-sum" style="margin:0">Play or scrub to the moment, then set the start and the end here; the times are the time of day on the video's clock. Fine-tune them by a second or five. The cameras are rendered into one video on the server, with the date, time and speed.</p>
+      <p class="xp-now" data-x="now" aria-live="off" style="margin:0"></p>
+      <div class="xp-mark">
+        <div class="xp-row"><span class="xp-k">Start</span><span class="xp-v" data-x="start">—</span><button type="button" data-x="set-start">Set start here</button></div>
+        <div class="xp-nudge" data-x="nudge-start">${nudges('start')}</div>
+      </div>
+      <div class="xp-mark">
+        <div class="xp-row"><span class="xp-k">End</span><span class="xp-v" data-x="end">—</span><button type="button" data-x="set-end">Set end here</button></div>
+        <div class="xp-nudge" data-x="nudge-end">${nudges('end')}</div>
+      </div>
       <p class="xp-sum" data-x="sum" style="margin:0"></p>
       <ol class="xp-list" data-x="list" aria-label="Clips in this export"></ol>
       <div class="xp-sel">
@@ -155,6 +211,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
         <p class="xp-sum" data-x="state" style="margin:0 0 6px"></p>
         <div class="xp-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-label="Export progress"><i data-x="bar"></i></div>
       </div>
+      <div class="xp-files" data-x="files" hidden></div>
       <p class="xp-err" data-x="err" role="alert" hidden></p>
     </div>
     <div class="xp-f">
@@ -181,20 +238,47 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     const w = wall(c.key, p.t, h24);
     return `${w.clock} · ${w.date}`;
   }
+  // where the player is now: what "Set start here" would take
+  let nowTimer = 0;
+  function drawNow() {
+    const all = list();
+    const p = here();
+    $('now').innerHTML = all[p.index] ? `Player now at <b>${esc(label(p, all))}</b>` : '';
+  }
   function draw() {
     const all = list();
     $('start').textContent = start ? label(start, all) : '—';
     $('end').textContent = end ? label(end, all) : '—';
+    drawNow();
     const parts = start && end ? partsBetween(all, start, end) : [];
+    if (onRange) {
+      // (only while the panel is open: an export followed after closing it draws nothing)
+      if (!start || !end || el.hidden) onRange(null);
+      else {
+        const later = end.index > start.index || (end.index === start.index && end.t >= start.t);
+        onRange(later ? { start, end } : { start: end, end: start });
+      }
+    }
     const secs = parts.reduce((n, p) => n + (p.to - p.from), 0);
     // the cameras these clips have
     const have = CAMS.filter((cam) => parts.some((p) => p.clip.files?.[cam]));
     const sel = $('camera');
     const was = sel.value || 'grid';
-    sel.innerHTML = `<option value="grid">All cameras (grid)</option>${have.map((c) => `<option value="${c}">${CAM_NAME[c]} only</option>`).join('')}`;
+    sel.innerHTML = `<option value="grid">All cameras in one video (grid)</option>${have.length > 1 ? '<option value="each">Each camera, separate files</option>' : ''}${have.map((c) => `<option value="${c}">${CAM_NAME[c]} only</option>`).join('')}`;
     sel.value = [...sel.options].some((o) => o.value === was) ? was : 'grid';
+    const eachTooLong = sel.value === 'each' && secs * have.length > MAX_EACH_SECONDS;
+    // a stretch set over a gap in the footage says so: the video jumps there
+    const gaps = [];
+    for (let k = 0; k + 1 < parts.length; k++) {
+      const a = parts[k];
+      if (!follows(all, a.i)) {
+        const w1 = wall(a.clip.key, a.to, h24);
+        const w2 = wall(parts[k + 1].clip.key, parts[k + 1].from, h24);
+        gaps.push(`${w1.clock} → ${w2.date === w1.date ? '' : `${w2.date} `}${w2.clock}`);
+      }
+    }
     $('sum').innerHTML = parts.length
-      ? `<b>${len(secs)}</b> from <b>${parts.length}</b> clip${parts.length === 1 ? '' : 's'}${secs > MAX_SECONDS ? ' — too long: an export can be up to 60 minutes' : ''}`
+      ? `<b>${len(secs)}</b> from <b>${parts.length}</b> clip${parts.length === 1 ? '' : 's'}${gaps.length ? ` — it skips ${gaps.length === 1 ? 'a gap' : `${gaps.length} gaps`} in the footage (${esc(gaps.slice(0, 3).join(', '))}${gaps.length > 3 ? ', …' : ''})` : ''}${secs > MAX_SECONDS ? ' — too long: an export can be up to 60 minutes' : eachTooLong ? ` — too long for each camera on its own: up to ${Math.floor(MAX_EACH_SECONDS / have.length / 60)} minutes for ${have.length} cameras` : ''}`
       : 'Set a start and an end to see the clips it covers.';
     $('list').hidden = !parts.length;
     $('list').innerHTML = parts.map((p, k) => {
@@ -204,17 +288,18 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
       return `<li><span class="n">${k + 1}</span><span><span class="t">${esc(w.clock)}</span> ${p.clip.cat ? `· ${esc(p.clip.cat)} ` : ''}· ${cams} camera${cams === 1 ? '' : 's'}</span><span class="p">${whole ? 'whole clip' : `${mmss(p.from)}–${mmss(p.to)}`}</span></li>`;
     }).join('');
     const busy = job && ['waiting', 'running'].includes(job.state);
-    $('go').disabled = busy || !parts.length || secs > MAX_SECONDS;
+    $('go').disabled = busy || !parts.length || secs > MAX_SECONDS || eachTooLong;
     // once a video is ready, Download is the main button
     const ready = job?.state === 'done';
     $('go').classList.toggle('xp-again', ready);
     $('go').textContent = ready ? 'Export again' : 'Export video';
     $('set-start').disabled = busy;
     $('set-end').disabled = busy;
+    for (const b of el.querySelectorAll('[data-x="nudge"],[data-x="goto"]')) b.disabled = busy || !(b.dataset.which === 'start' ? start : end);
   }
   function showJob() {
     const run = $('run');
-    if (!job) { run.hidden = true; $('cancel').hidden = true; $('download').hidden = true; return; }
+    if (!job) { run.hidden = true; $('cancel').hidden = true; $('download').hidden = true; $('files').hidden = true; return; }
     run.hidden = false;
     const pct = Math.round((job.progress || 0) * 100);
     $('bar').style.width = `${pct}%`;
@@ -222,7 +307,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     const words = {
       waiting: 'Waiting for the export before it…',
       running: `Rendering… ${pct}% (${mmss(job.done || 0)} of ${mmss(job.seconds || 0)})`,
-      done: `Ready: ${len(job.seconds)}, ${(job.bytes / 1e6).toFixed(1)} MB. It is kept on the server for a day.${job.notes?.length ? ` Note: ${job.notes.join('; ')}.` : ''}`,
+      done: `Ready: ${len(job.seconds)}${job.files?.length ? `, ${job.files.length} videos, one per camera` : ''}, ${(job.bytes / 1e6).toFixed(1)} MB. It is kept on the server for a day.${job.notes?.length ? ` Note: ${job.notes.join('; ')}.` : ''}`,
       failed: `The export failed: ${job.error || 'unknown error'}`,
       cancelled: 'Cancelled.',
       expired: 'This export was removed after a day.'
@@ -230,11 +315,18 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     $('state').textContent = words[job.state] || job.state;
     $('cancel').hidden = !['waiting', 'running'].includes(job.state);
     const dl = $('download');
-    dl.hidden = job.state !== 'done';
-    if (job.state === 'done') {
+    const each = job.state === 'done' && Array.isArray(job.files) && job.files.length > 0;
+    dl.hidden = job.state !== 'done' || each;
+    if (job.state === 'done' && !each) {
       dl.href = `/api/exports/${encodeURIComponent(job.id)}/file`;
       dl.setAttribute('download', job.name || 'export.mp4');
     }
+    // one download per camera
+    const files = $('files');
+    files.hidden = !each;
+    files.innerHTML = each
+      ? job.files.map((f) => `<a class="xp-btn" href="/api/exports/${encodeURIComponent(job.id)}/file?camera=${encodeURIComponent(f.camera)}" download="${esc(f.name)}">Download ${esc(f.label || CAM_NAME[f.camera] || f.camera)}<span>${(f.bytes / 1e6).toFixed(1)} MB</span></a>`).join('')
+      : '';
     draw();
   }
   let dead = false;
@@ -263,18 +355,24 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     else if (k === 'set-start') {
       start = here();
       if (!end || partsBetween(list(), start, end).length === 0) {
-        // a first start: end 30 seconds on, so the list shows at once
-        const all = list();
-        let { index, t } = start;
-        t += 30;
-        while (all[index] && t > lenOf(all[index]) && index < all.length - 1) { t -= lenOf(all[index]); index += 1; }
-        end = { index, t: Math.min(t, lenOf(all[index])) };
+        // a first start: end 30 seconds on (not past a gap in the footage), so the list shows at once
+        end = moved(list(), start, 30);
       }
       err('');
       draw();
+    } else if (k === 'nudge') {
+      const b = e.target.closest('[data-x]');
+      const d = Number(b.dataset.d) || 0;
+      if (b.dataset.which === 'start' && start) start = moved(list(), start, d);
+      else if (b.dataset.which === 'end' && end) end = moved(list(), end, d);
+      err('');
+      draw();
+    } else if (k === 'goto' && seek) {
+      const p = e.target.closest('[data-x]').dataset.which === 'start' ? start : end;
+      if (p) { seek({ ...p }); setTimeout(drawNow, 300); }
     } else if (k === 'set-end') {
       end = here();
-      if (!start) start = { index: end.index, t: Math.max(0, end.t - 30) };
+      if (!start) start = moved(list(), end, -30);
       err('');
       draw();
     } else if (k === 'go') {
@@ -301,6 +399,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     }
   });
   el.addEventListener('change', (e) => {
+    if (e.target.matches('[data-x="camera"]')) draw();
     if (e.target.matches('[data-x="privacy"]')) { try { localStorage.setItem('sentry-export-privacy', e.target.checked ? '1' : '0'); } catch { /* this time only */ } }
   });
   el.addEventListener('keydown', (e) => {
@@ -314,16 +413,20 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     $('units').value = units() === 'kmh' ? 'kmh' : 'mph';
     // the privacy choice is remembered in this browser (off at first)
     try { $('privacy').checked = localStorage.getItem('sentry-export-privacy') === '1'; } catch { /* off */ }
+    el.hidden = false;
     if (!start) {
       // a first look: from here, 30 seconds on
       el.querySelector('[data-x="set-start"]').click();
     }
     draw();
     showJob();
-    el.hidden = false;
+    clearInterval(nowTimer);
+    nowTimer = setInterval(drawNow, 250);
   }
   function close() {
     el.hidden = true;
+    clearInterval(nowTimer);
+    onRange?.(null);
   }
   return {
     open,
@@ -332,6 +435,6 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     isOpen: () => !el.hidden,
     /** The playlist changed (another day or recording): start over. */
     reset() { start = null; end = null; if (!job || !['waiting', 'running'].includes(job.state)) job = null; draw(); showJob(); },
-    destroy() { dead = true; clearTimeout(poll); el.remove(); }
+    destroy() { dead = true; clearTimeout(poll); clearInterval(nowTimer); el.remove(); }
   };
 }
