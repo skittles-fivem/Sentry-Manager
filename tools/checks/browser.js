@@ -138,6 +138,9 @@ function watchVideos() {
   setInterval(() => {
     const now = new Set();
     for (const v of document.querySelectorAll('video')) {
+      // Chrome resets the clock before currentSrc switches to the new
+      // minute. Keep the last observation until the new file is selected.
+      if (v.readyState === 0 && v.paused && v.src && v.src !== v.currentSrc) continue;
       const c = clipOf(v);
       const was = last.get(v);
       if (c && was && was.src === v.currentSrc && was.t - v.currentTime > 0.7) window.smSaw({ back: `${c[2]} of ${c[1]} went from ${was.t.toFixed(2)} to ${v.currentTime.toFixed(2)} s` });
@@ -508,8 +511,13 @@ async function check(browser, root, name) {
         // (live updates keep a connection open: the page is done when nothing was asked for a moment)
         await page.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => {});
         await page.waitForTimeout(400);
+        // The phone's navigation alone says little. The original Encoder lives in its own frame.
+        const embedded = name === 'original' && p === 'encoder';
+        const frame = page.locator('iframe[title="Sentry Studio encoder"]');
+        if (embedded) await frame.waitFor({ state: 'visible', timeout: 10000 });
+        const body = embedded ? frame.contentFrame().locator('body') : page.locator('body');
         // (a busy machine may still be loading the page's parts)
-        await until('its text', 10000, async () => (await page.evaluate(() => document.body.innerText.trim().length)) >= 40)
+        await until('its text', 10000, async () => (await body.innerText({ timeout: 5000 })).trim().length >= 40)
           .catch(() => problems.push(`${where}: the page is empty`));
       }
       await page.close();
@@ -572,7 +580,12 @@ async function main() {
     browser = await chromium.launch({ channel: 'chrome', args: ['--autoplay-policy=no-user-gesture-required'] });
     // two at a time: more would make the playing itself stutter on a small machine
     const names = (arg('only') ? arg('only').split(',') : Object.keys(INTERFACES)).slice();
-    await Promise.all([0, 1].map(async () => { while (names.length) failed += await check(browser, root, names.shift()); }));
+    await Promise.all([0, 1].map(async () => {
+      while (names.length) {
+        const problems = await check(browser, root, names.shift());
+        failed += problems;
+      }
+    }));
   } finally {
     await browser?.close().catch(() => {});
     if (!process.argv.includes('--keep')) fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
