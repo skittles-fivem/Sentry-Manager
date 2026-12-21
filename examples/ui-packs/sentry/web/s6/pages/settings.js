@@ -5,6 +5,10 @@ import { size, ago, plural } from '../format.js';
 import { forms } from './settings/forms.js';
 // the built-in interfaces with a picture in web/s6/previews (an uploaded pack gets the drawn one)
 const PREVIEWS = ['sentry', 'aurora', 'daylight', 'flux', 'horizon'];
+// Opening Updates with an answer over an hour old asks again (the server checks only every
+// 12 hours), at most once a minute however often the page is opened.
+const STALE_UPDATE_MS = 3600 * 1000;
+let lastFreshCheck = 0;
 const groups = [
   [
     'Your car',
@@ -114,7 +118,7 @@ async function renderPage(el, ctx) {
             : 'Source build',
     ],
     security: ['/api/security', (d) => (d.https ? 'HTTPS' : 'HTTP')],
-    system: ['/api/system', (d) => (d.converter?.ready ? 'Ready' : 'Starting')],
+    system: ['/api/system', (d) => (d.converter?.ready ? 'Ready' : d.converter?.error === 'CONVERTER_FAILED' ? "Couldn't start" : 'Starting')],
     power: [
       '/api/settings',
       (d) =>
@@ -171,6 +175,12 @@ async function renderPage(el, ctx) {
     else if (key === 'updates') {
       box.innerHTML = f.updatesCard(upd, await ctx.scope.wait(import('/web/buildLabel.js')));
       f.wireSettings(null);
+      if (admin && upd.enabled && Date.now() - (upd.checkedAt || 0) > STALE_UPDATE_MS && Date.now() - lastFreshCheck > 60000) {
+        lastFreshCheck = Date.now();
+        api('/api/updates/check', { body: {} })
+          .catch(() => null)
+          .then(() => ctx.alive() && ctx.render());
+      }
     } else if (key === 'security') {
       box.innerHTML = f.securityCard(sec);
       f.wireSecurity(sec);
@@ -180,7 +190,10 @@ async function renderPage(el, ctx) {
     } else if (key === 'system') {
       const c = sys.converter || {},
         g = sys.gpu || {};
-      box.innerHTML = `<div class="card"><h2>System</h2><dl class="kv"><dt>Converter</dt><dd>${c.ready ? 'Ready' : esc(c.error || 'Starting')}</dd><dt>Replace originals</dt><dd>${esc(c.capabilities?.replacement || 'Unavailable')}</dd><dt>Ownership cleanup</dt><dd>${esc(c.capabilities?.ownershipCleanup || 'Unavailable')}</dd><dt>Safe rename helper</dt><dd>${sys.nativeHelper ? 'Installed' : 'Link and unlink fallback'}</dd><dt>Data volume free</dt><dd>${size(sys.dataFree)}</dd><dt>Server time zone</dt><dd>${esc(sys.timezone)}</dd><dt>Graphics</dt><dd>${
+      const failed = c.error === 'CONVERTER_FAILED';
+      const status = failed ? `Couldn't start: ${c.message}` : c.ready ? 'Ready' : 'Starting';
+      const cap = (v) => (failed ? 'Not available' : !c.ready || v == null ? 'Waiting for the converter' : v === 'unavailable' ? 'Not available' : 'Available');
+      box.innerHTML = `<div class="card"><h2>System</h2><dl class="kv"><dt>Converter</dt><dd>${esc(status)}</dd><dt>Replace originals</dt><dd>${cap(c.capabilities?.replacement)}</dd><dt>Ownership cleanup</dt><dd>${cap(c.capabilities?.ownershipCleanup)}</dd><dt>Safe rename helper</dt><dd>${sys.nativeHelper ? 'Installed' : 'Not installed (a slower fallback is used)'}</dd><dt>Data volume free</dt><dd>${size(sys.dataFree)}</dd><dt>Server time zone</dt><dd>${esc(sys.timezone)}</dd><dt>Graphics</dt><dd>${
         [
           ...(g.nvidia || []).map((x) => `${esc(x.name)} · driver ${esc(x.driver)}`),
           ...(g.gpus || [])

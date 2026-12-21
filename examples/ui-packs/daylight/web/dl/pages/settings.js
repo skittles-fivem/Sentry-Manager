@@ -429,7 +429,7 @@ async function security({ el }) {
   else if (tls.mode === 'own') certBody = kv([['Certificate', `Your own · ${esc((tls.certificate?.names || []).join(', '))}`], ['Valid until', esc(tls.certificate?.validTo || '?')], ['Fingerprint', `<span class="mono small">${esc(tls.certificate?.fingerprint || '?')}</span>`]]);
   else if (tls.error) certBody = `<p>${esc(tls.error)}</p>`;
   else {
-    certBody = `<p>Every phone, tablet and computer shows the browser’s certificate warning once. To be sure it’s this server, compare the fingerprint below with the one your browser shows. If a device that was fine before suddenly warns again and you changed nothing, don’t continue.</p>
+    certBody = `<p>Every phone, tablet and computer shows the browser’s certificate warning, and again after a few days or a browser restart. To be sure it’s this server, compare the fingerprint below with the one your browser shows. If the fingerprint has changed and you changed nothing, don’t continue.</p>
       ${covered ? '' : `<div class="note note-warn" style="margin-top:12px">${icon('alert')}<span>You opened this page as <b>${esc(host)}</b>, which the certificate doesn’t cover yet. <button class="btn btn-sm" type="button" id="add-host">Add ${esc(host)}</button></span></div>`}
       <div class="row" style="margin-top:14px"><a class="btn btn-primary" href="/api/security/ca.crt" download>${icon('download')} Download the certificate authority</a></div>
       ${details('More details', kv([['Certificate fingerprint', `<span class="mono small">${esc(tls.certificate?.fingerprint || '?')}</span>`], ['Renews by itself', `before ${esc(tls.certificate?.validTo || '?')}`], ['Covers', esc((tls.hostnames || []).join(', '))], ['Authority', `valid until ${esc(tls.ca?.validTo || '?')}`], ['Authority fingerprint', `<span class="mono small">${esc(tls.ca?.fingerprint || '?')}</span>`]]))}
@@ -511,7 +511,7 @@ async function system({ el }) {
   el.innerHTML = `<div class="stack">
     <div class="card stack"><h2>System</h2>
       ${sys ? kv([
-        ['Converter', sys.converter.ready ? 'Ready' : `Not ready yet (${esc(sys.converter.error || 'starting')})`],
+        ['Converter', sys.converter.ready ? 'Ready' : sys.converter.error === 'CONVERTER_FAILED' ? `Couldn't start: ${esc(sys.converter.message)}` : `Not ready yet (${esc(sys.converter.error || 'starting')})`],
         ['Graphics cards', gpuText(sys.gpu)],
         ['Data folder free', bytes(sys.dataFree)],
         ['Server time zone', esc(sys.timezone)]

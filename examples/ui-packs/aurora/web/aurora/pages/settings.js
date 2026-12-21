@@ -361,7 +361,7 @@ async function security(box) {
       <dt>Certificate</dt><dd>Sentry Manager’s own · until ${esc(tls.certificate?.validTo || '?')}, then renews by itself</dd>
       <dt>Covers</dt><dd>${esc((tls.hostnames || []).join(', '))}</dd>
       <dt>Certificate authority</dt><dd>until ${esc(tls.ca?.validTo || '?')} · <span class="mono small">${fp(tls.ca?.fingerprint)}</span></dd></dl>
-      <p class="lead" style="margin-top:14px">Each device shows the browser’s certificate warning once; continue past it and the device remembers. To be sure it is this server, compare the fingerprint above with the browser’s certificate details or the container log. If a device that continued before warns again and nothing changed here, don’t continue. No warning at all: install the certificate authority below (compare its fingerprint first).</p>
+      <p class="lead" style="margin-top:14px">Each device shows the browser’s certificate warning; continue past it to get in. Browsers forget that choice after a few days or a restart, and the page stops loading until you continue again. To be sure it is this server, compare the fingerprint above with the browser’s certificate details or the container log. If the fingerprint has changed and nothing changed here, don’t continue. No warning at all: install the certificate authority below (compare its fingerprint first).</p>
       ${covered ? '' : `<div class="note warn" style="margin-top:12px">You opened this page as <b>${esc(host)}</b>, which the certificate doesn’t cover. <button class="btn sm" type="button" id="add-host" data-host="${esc(host)}">Add ${esc(host)}</button></div>`}
       <details class="more-info"><summary>How to install the certificate authority</summary><ul class="list small" style="margin-top:8px">
         <li><div><b>iPhone / iPad:</b> open the download in Safari, then Settings › General › VPN &amp; Device Management to install it, and Settings › General › About › Certificate Trust Settings to turn on full trust.</div></li>
@@ -405,7 +405,7 @@ async function system(box) {
   const v = sys.version || {};
   box.innerHTML = `<section class="panel"><div class="panel-head"><h2>System</h2></div><dl class="kv">
     <dt>Version</dt><dd class="mono"${buildTip(v) ? ` title="${esc(buildTip(v))}"` : ''}>${esc(buildText(v, v.version || 'development'))}</dd>
-    <dt>Converter</dt><dd>${sys.converter?.ready ? `ready · replace originals ${esc(caps.replacement)} · cleanup ${esc(caps.ownershipCleanup)}` : `not ready (${esc(sys.converter?.error || 'starting')})`}</dd>
+    <dt>Converter</dt><dd>${sys.converter?.ready ? `ready · replace originals ${esc(caps.replacement)} · cleanup ${esc(caps.ownershipCleanup)}` : sys.converter?.error === 'CONVERTER_FAILED' ? `Couldn't start: ${esc(sys.converter.message)}` : `not ready (${esc(sys.converter?.error || 'starting')})`}</dd>
     <dt>Safe rename helper</dt><dd>${sys.nativeHelper ? 'installed' : 'missing (link + unlink fallback)'}</dd>
     <dt>GPUs</dt><dd>${gpus.length ? gpus.join('<br>') : 'none visible (the CPU encoders are used)'}</dd>
     ${(g.hints || []).length ? `<dt>GPU hints</dt><dd>${g.hints.map(esc).join('<br>')}</dd>` : ''}

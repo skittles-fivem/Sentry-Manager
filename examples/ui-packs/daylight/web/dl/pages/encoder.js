@@ -3,7 +3,8 @@
 // once (per GPU / node), automatic conversion, and a speed test.
 
 import '/web/vehicleEncoding.js';
-import { clipFailureWhy } from '/web/clipFailure.js';
+import { readAfterStartup, recoveryText } from '/web/converterStatus.js';
+import { clipFailureWhy, UNFINISHED_FILE, withKeptOriginals } from '/web/clipFailure.js';
 import { resultText } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
 import { autoWhy, checkedNow, pausedLine, freshPause } from '/web/autoStatus.js';
@@ -37,15 +38,19 @@ const QUALITY_WORD = { high: 'Best picture', balanced: 'Balanced', small: 'Small
 
 // shared between visits: the converter's abilities, devices and folders
 const info = { caps: null, devices: null, context: null, answer: null };
-async function loadInfo() {
-  const [caps, devices, context] = await Promise.all([
-    info.caps ? info.caps : invoke('getCapabilities').catch(() => null),
-    invoke('devices').catch(() => null),
-    info.context ? info.context : api('/api/studio/context').catch(() => null)
+async function loadInfo(ctx) {
+  // Devices, unlike the cached capabilities, are read on every visit.
+  const devices = await readAfterStartup(() => invoke('devices'), ctx.alive, () => {
+    ctx.view.innerHTML = `<p class="note" role="status">${esc(describe({ code: 'CONVERTER_STARTING' }))}</p>`;
+  }).catch(err => {
+    if (err?.code === 'CONVERTER_FAILED') throw err;
+    return null;
+  });
+  if (!ctx.alive()) return;
+  [info.caps, info.context] = await Promise.all([
+    info.caps || invoke('getCapabilities').catch(() => null),
+    info.context || api('/api/studio/context').catch(() => null)
   ]);
-  info.caps = caps;
-  info.context = context;
-  // (its cpuLimits: how many CPU encodes run at once on this server)
   info.answer = devices && typeof devices === 'object' ? devices : null;
   // several GPUs, or a helper server (node: each of its graphics cards and
   // its processor is a device of its own, grouped under the helper)
@@ -128,7 +133,7 @@ function configFrom(ch, v) {
     groupOrder: [...GROUPS],
     replacementConfirmed: ch.mode === 'replace',
     ...parallelConfig(),
-    verifyMode: ch.verify
+    verifyMode: ch.mode === 'replace' ? 'full' : ch.verify
   };
 }
 
@@ -136,7 +141,10 @@ export async function render(ctx) {
   const { view, params, query } = ctx;
   if (query.get('vehicle') && vehicleById(query.get('vehicle'))) setVehicle(query.get('vehicle'));
   view.innerHTML = '<div class="page"><div class="loading"><span class="spin"></span><span>Waking up the converter…</span></div></div>';
-  await loadInfo();
+  try { await loadInfo(ctx); } catch (err) {
+    if (ctx.alive()) view.innerHTML = `<div class="note note-bad" role="alert">${icon('alert')}<span>${esc(describe(err))}</span></div>`;
+    return;
+  }
   if (!ctx.alive()) return;
   if (params[0] === 'new') return wizard(ctx);
   if (params[0] === 'speed-test') return speedTest(ctx);
@@ -166,10 +174,13 @@ async function overview(ctx) {
         <div class="grow" style="flex:1;min-width:200px"><h2>Nothing is converting</h2><p class="muted">Converting keeps every clip and its driving data, checks each result, and usually frees a lot of room.</p></div></div>
         <div class="row"><a class="btn btn-primary" href="#/encoder/new">${icon('sparkle')} Save space on my footage</a><a class="btn" href="#/encoder/speed-test">${icon('speed')} Test this server’s speed</a></div></div>`;
     }
+    const recovery = recoveryText(snap);
+    if (recovery) return `<div class="card enc-hero" id="job"><h2>${snap.startupRecovering ? 'Recovering the job' : 'A clip needs attention'}</h2><p role="status">${esc(recovery)}</p></div>`;
     const c = counts(snap);
+    const unfinished = (snap.items || []).filter(i => i.resultCode === 'source-unfinished-file');
     const p = pace.read(snap);
     const v = vehicleForRoot(snap.config?.sourceRoot);
-    const frac = c.total ? c.done / c.total : 0;
+    const frac = c.fraction;
     const paused = PAUSED.has(snap.state);
     const since = pausedLine(snap, clockPref.h24);
     const scanning = active && snap.discoveryComplete === false;
@@ -195,7 +206,7 @@ async function overview(ctx) {
         ${active && power?.all ? `<div class="stat" title="${esc(power.split)}"><span>Power, all servers</span><b>${fin(power.all.totalW) ? `${Math.round(power.all.totalW)} W` : '—'}</b><small class="muted">${esc(power.split)}</small></div>` : ''}
         ${waiting ? `<div class="stat"><span>Waiting on helpers</span><b>${waiting}</b></div>` : ''}
         ${c.failed ? `<div class="stat"><span>Couldn’t convert</span><b style="color:var(--bad)">${c.failed}</b></div>` : ''}
-        ${c.skipped ? `<div class="stat"><span>Skipped (already converted, or already at the destination)</span><b>${c.skipped}</b></div>` : ''}
+        ${c.skipped ? `<div class="stat"><span>Skipped</span><b>${c.skipped}</b></div>` : ''}
       </div>
       ${snap.state === 'paused_network' ? `<div class="note note-warn">${icon('network')}<span>The footage share dropped off the network. Converting carries on by itself once it’s back.</span></div>` : ''}
       ${snap.cleanupPendingCount ? `<div class="note note-warn">${icon('info')}<span>${plural(snap.cleanupPendingCount, 'file')} still need a cleanup step. They are safe; the space comes back once it’s done.</span></div>` : ''}
@@ -206,17 +217,18 @@ async function overview(ctx) {
           + `<button class="btn" type="button" data-cmd="cancel">${icon('close')} Stop</button>`
           : `${c.failed ? `<button class="btn" type="button" data-cmd="retryFailed">${icon('refresh')} Try the failed clips again</button>` : ''}<button class="btn btn-primary" type="button" data-cmd="dismissSummary">${icon('check')} Done</button><a class="btn" href="#/encoder/new">Convert more</a>`}
       </div>
+      ${unfinished.length ? details('Kept as recorded', `<p>${esc(UNFINISHED_FILE)}</p><ul class="files">${unfinished.map(i => `<li>${esc(i.relativePath || i.id)}</li>`).join('')}</ul>`) : ''}
       ${details('More details', `${kv([
         ['Footage', `<span class="mono">${esc(snap.config?.sourceRoot || '')}</span>`],
         ['Copies go to', snap.config?.outputMode === 'replace' ? 'Replace the originals after checking' : `<span class="mono">${esc(snap.config?.destinationRoot || '')}</span>`],
         ['Format', esc(`${CODEC_WORD[snap.config?.codec] || ''} · ${PROFILE_WORD[snap.config?.profileId] || snap.config?.profileId || ''}${snap.config?.qualityLevel ? ` (${QUALITY_WORD[snap.config.qualityLevel]})` : ''}`)],
-        ['Checking', snap.config?.verifyMode === 'full' ? 'Thorough (decodes every frame)' : 'Quick (streams, length, frames, driving data)'],
+        ['Checking', snap.config?.verifyMode === 'full' || snap.config?.outputMode === 'replace' ? 'Thorough (decodes every frame)' : 'Quick (streams, length, frames, driving data)'],
         ['Kinds', esc((snap.config?.includedGroups || []).map((g) => GROUP_WORD[g] || g).join(', '))],
         ['Original size', summary ? bytes(summary.sourceVideoBytes) : bytes(snap.counters?.sourceVideoBytes)],
         ['New size', summary ? bytes(summary.outputVideoBytes) : bytes(snap.counters?.outputVideoBytes)],
         ['Live encoder', snap.progress?.fps ? `${snap.progress.fps} frames/s` : ''],
         ['Job', `<span class="mono">${esc(snap.id)}</span>`]
-      ])}${c.failedItems.length ? `<h4 style="margin:14px 0 6px">Clips that couldn’t be converted</h4><ul class="files">${c.failedItems.map((i) => `<li><span>${esc(i.relativePath || i.id)}</span><span class="muted">${esc(FAIL_WORDS[i.failure?.code] || resultText(i.failure?.code || 'operation-failed'))}</span>${((why) => why ? `<span class="clip-why">${esc(why.plain)}${why.detail ? `<code>${esc(why.detail)}</code>` : ''}</span>` : '')(clipFailureWhy(i.failure))}</li>`).join('')}</ul><p class="muted small">The originals of these clips were kept exactly as they were.</p>` : ''}${c.keptItems?.length ? `<h4 style="margin:14px 0 6px">Kept, though they didn’t shrink as much as chosen</h4><ul class="files">${c.keptItems.map((i) => `<li><span>${esc(i.relativePath || i.id)}</span><span class="muted">${esc(`${i.offTarget.savedPercent}% smaller (aimed for ${i.offTarget.targetPercent}%)`)}</span></li>`).join('')}</ul>` : ''}`)}
+      ])}${c.failedItems.length ? `<h4 style="margin:14px 0 6px">Clips that couldn’t be converted</h4><ul class="files">${c.failedItems.map((i) => `<li><span>${esc(i.relativePath || i.id)}</span><span class="muted">${esc(FAIL_WORDS[i.failure?.code] || resultText(i.failure?.code || 'operation-failed'))}</span>${((why) => why ? `<span class="clip-why">${esc(why.plain)}${why.detail ? `<code>${esc(why.detail)}</code>` : ''}</span>` : '')(clipFailureWhy(i))}</li>`).join('')}</ul><p class="muted small">The originals of these clips were kept exactly as they were.</p>` : ''}${c.keptItems?.length ? `<h4 style="margin:14px 0 6px">Kept, though they didn’t shrink as much as chosen</h4><ul class="files">${c.keptItems.map((i) => `<li><span>${esc(i.relativePath || i.id)}</span><span class="muted">${esc(`${i.offTarget.savedPercent}% smaller (aimed for ${i.offTarget.targetPercent}%)`)}</span></li>`).join('')}</ul>` : ''}`)}
     </div>`;
   };
 
@@ -511,7 +523,7 @@ async function overview(ctx) {
   invoke('getAuto').then((a) => { auto = a; draw(); }, () => { auto = false; draw(); });
   let lastState;
   const stop = follow((s, nw, problem) => {
-    snap = s;
+    snap = withKeptOriginals(s);
     nodeWaiting = nw;
     convProblem = problem;
     const slot = view.querySelector('#job-slot');
@@ -631,7 +643,7 @@ async function wizard(ctx) {
         <div class="choices compact" role="group" aria-label="How much smaller">${[['conservative', 'Light', 'About 5% smaller, looks identical'], ['balanced', 'Balanced', 'About 20% smaller. Recommended'], ['aggressive', 'Strong', 'About half the size'], ['quality', 'Constant quality', 'Size varies: still scenes shrink most']].map(([p, t, d]) => `<button type="button" class="choice" data-profile="${p}" aria-pressed="${ch.profile === p}"><span><b>${t}</b><span>${d}</span></span></button>`).join('')}</div>
         ${ch.profile === 'quality' ? `<label class="check" style="margin-top:14px"><input type="checkbox" id="keeplarger"${ch.keepLarger ? ' checked' : ''}> <span>Always convert, even a clip that comes out a little larger (after two tries at a lower bitrate)</span></label>` : `<label class="check" style="margin-top:14px"><input type="checkbox" id="offtarget"${ch.keepOffTarget ? ' checked' : ''}> <span>Keep clips that can’t shrink quite that much, as long as they’re still smaller than the original and pass every check</span></label>`}
         ${ch.profile === 'quality' ? `<label class="field" style="margin-top:14px"><span>Quality</span><select class="input" id="quality">${Object.entries(QUALITY_WORD).map(([k, t]) => `<option value="${k}"${ch.quality === k ? ' selected' : ''}>${t}</option>`).join('')}</select></label>` : ''}
-        ${details('More details', `<label class="field"><span>How carefully to check each result</span><select class="input" id="verify"><option value="quick"${ch.verify === 'quick' ? ' selected' : ''}>Quick: streams, length, frames, size and driving data (recommended)</option><option value="full"${ch.verify === 'full' ? ' selected' : ''}>Thorough: also decodes every frame (slower)</option></select></label>
+        ${details('More details', `<label class="field"><span>How carefully to check each result</span><select class="input" id="verify"${ch.mode === 'replace' ? ' disabled' : ''}><option value="quick"${ch.mode !== 'replace' && ch.verify === 'quick' ? ' selected' : ''}>Quick: streams, length, frames, size and driving data (recommended)</option><option value="full"${ch.mode === 'replace' || ch.verify === 'full' ? ' selected' : ''}>Thorough: also decodes every frame (slower)</option></select>${ch.mode === 'replace' ? '<span class="muted small">Replacing originals always checks thoroughly.</span>' : ''}</label>
           ${ch.mode === 'separate' ? `<label class="field" style="margin-top:12px"><span>Where the copies go</span><div class="row" style="flex-wrap:nowrap"><input class="input mono" id="dest" value="${esc(ch.destination || defaultDestination(v()))}" style="flex:1;min-width:0"><button class="btn" type="button" id="browse">Browse</button></div></label>` : ''}
           <p class="muted small" style="margin-top:12px">Clips at once: ${parallelConfig().concurrency}${parallelConfig().lanes ? ` across ${plural(parallelConfig().lanes.length, 'device')}` : ''}. Change it on the Encoder page.</p>`, ch.mode === 'separate')}`;
     }
@@ -640,7 +652,7 @@ async function wizard(ctx) {
       <ul class="summary-list">
         <li>${icon('car')}<span>Convert <b>${esc(x.name)}</b>’s ${esc(ch.groups.map((g) => GROUP_WORD[g].toLowerCase()).join(', '))}${x.inventory ? ` (up to ${bytes(x.inventory.bytes)})` : ''}.</span></li>
         <li>${icon('sparkle')}<span>To <b>${CODEC_WORD[ch.codec]}</b>, ${esc(PROFILE_WORD[ch.profile].toLowerCase())}${ch.profile === 'quality' ? `, ${QUALITY_WORD[ch.quality].toLowerCase()}` : ''}.</span></li>
-        <li>${icon('shieldCheck')}<span>Every converted clip is checked (${ch.verify === 'full' ? 'thoroughly' : 'quickly'}) against its original, driving data included.</span></li>
+        <li>${icon('shieldCheck')}<span>Every converted clip is checked (${ch.verify === 'full' || ch.mode === 'replace' ? 'thoroughly' : 'quickly'}) against its original, driving data included.</span></li>
         <li>${icon(ch.mode === 'replace' ? 'restore' : 'folder')}<span>${ch.mode === 'replace' ? 'Then it takes the original’s place. Each original is backed up first and put back if anything goes wrong.' : `Copies go to <span class="mono">${esc(ch.destination || defaultDestination(x))}</span>; originals stay as they are.`}</span></li>
         <li>${icon('clock')}<span>It runs in the background. You can pause or stop it any time.</span></li>
       </ul>

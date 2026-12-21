@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtOrd};
 
 pub const GROUPS: [&str; 3] = ["RecentClips", "SavedClips", "SentryClips"];
+/// Clips in no Tesla clip folder (an app's imports, a hand-made copy): converted only when
+/// `includedGroups` names them, or when it is not set at all.
+pub const OTHER: &str = "OtherClips";
 pub const DEFAULT_GROUP_ORDER: [&str; 3] = ["SavedClips", "SentryClips", "RecentClips"];
 
 pub fn canonical_group(name: &str) -> Option<&'static str> {
@@ -45,14 +48,6 @@ pub fn parse_tesla_filename(name: &str) -> Option<(String, String)> {
         _ => camera,
     };
     Some((format!("{}_{}", &name[0..10], &name[11..19]), camera))
-}
-
-fn starts_ci(name: &str, prefix: &str) -> bool {
-    name.len() >= prefix.len() && name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-}
-
-fn is_replacement_artifact(name: &str) -> bool {
-    starts_ci(name, "TEMP-H265-") || starts_ci(name, "TEMP-AV1-") || starts_ci(name, "BACKUP-")
 }
 
 fn classify_event_asset(name: &str, group: Option<&str>, group_rel: &[String]) -> Option<&'static str> {
@@ -155,17 +150,44 @@ pub struct TidyDir<'a> {
 }
 pub type Tidy<'a> = &'a dyn Fn(&TidyDir) -> bool;
 
+/// A directory discovery can actually enter, with the same file and group
+/// classification as the worker. Folder inventory only needs capture names.
+pub(super) struct ScanFolder<'a> {
+    pub dir: &'a Path,
+    group: Option<&'static str>,
+    group_rel: &'a [String],
+    entries: &'a [(String, fs::FileType)],
+}
+
+impl ScanFolder<'_> {
+    pub fn needs_access(&self, copies_assets: bool, window: Option<&super::keep_recent::Window<'_>>) -> bool {
+        self.entries.iter().any(|(name, ty)| {
+            if !ty.is_file() || name.starts_with('.') || crate::footage::is_converter_artifact(name) { return false; }
+            if let Some((stamp, _)) = parse_tesla_filename(name) {
+                return !window.is_some_and(|w| w.protects_stamp(Some(&stamp)));
+            }
+            copies_assets && classify_event_asset(name, self.group, self.group_rel).is_some()
+                && !window.is_some_and(|w| w.protects_folder(self.group_rel.first().map(String::as_str)))
+        })
+    }
+}
+
 struct Walk<'a> {
     included: Vec<&'static str>,
+    include_other: bool,
     order: Vec<&'static str>,
     source_root: PathBuf,
     source_real: PathBuf,
+    root_group: Option<&'static str>,
     destination: Option<(PathBuf, PathBuf)>,
     dest_abs_inside: bool,
     dest_real_inside: bool,
     cancel: Option<&'a AtomicBool>,
     retry: Option<Retry<'a>>,
     tidy: Option<Tidy<'a>>,
+    issue: &'a dyn Fn(&Path, &std::io::Error),
+    visit: Option<&'a dyn Fn(&Path)>,
+    folders: Option<&'a dyn Fn(ScanFolder<'_>)>,
 }
 
 fn vanished(e: &std::io::Error) -> bool {
@@ -200,8 +222,12 @@ impl<'a> Walk<'a> {
     fn aborted(&self) -> bool {
         self.cancel.is_some_and(|c| c.load(AtOrd::SeqCst))
     }
-    fn list(&self, dir: &Path) -> std::io::Result<Vec<fs::DirEntry>> {
-        let mut op = || -> std::io::Result<Vec<fs::DirEntry>> { fs::read_dir(dir)?.collect() };
+    fn list_with(&self, dir: &Path, issue: &dyn Fn(&Path, &std::io::Error)) -> std::io::Result<Vec<fs::DirEntry>> {
+        let mut op = || -> std::io::Result<Vec<fs::DirEntry>> {
+            let mut entries=vec![];
+            for e in fs::read_dir(dir)? {match e {Ok(e)=>entries.push(e),Err(e)=>issue(dir,&e)}}
+            Ok(entries)
+        };
         match self.retry {
             Some(r) => r(dir, &mut op),
             None => op(),
@@ -218,18 +244,17 @@ impl<'a> Walk<'a> {
     }
     /// The folder's entries in scan order; None: it vanished (not the source root).
     fn listed(&self, dir: &Path) -> CResult<Option<Vec<(String, fs::FileType)>>> {
-        let entries = match self.list(dir) {
+        self.listed_with(dir, self.issue)
+    }
+    fn listed_with(&self, dir: &Path, issue: &dyn Fn(&Path, &std::io::Error)) -> CResult<Option<Vec<(String, fs::FileType)>>> {
+        let entries = match self.list_with(dir, issue) {
             Ok(e) => e,
-            Err(e) if dir != self.source_root && (vanished(&e) || denied(&e, dir)) => return Ok(None),
-            Err(e) => return Err(io_err(e)),
+            Err(e) if dir != self.source_root && !self.aborted() => { denied(&e, dir); issue(dir,&e); return Ok(None); },
+            Err(e) => return Err(CError::new(super::owned::errno_code(&e),format!("Unreadable source root {}: {e}",dir.display()))),
         };
         let mut named: Vec<(String, fs::FileType)> = Vec::new();
         for e in entries {
-            let t = match e.file_type() {
-                Ok(t) => t,
-                Err(x) if dir != self.source_root && denied(&x, dir) => return Ok(None),
-                Err(x) => return Err(io_err(x)),
-            };
+            let t = match e.file_type() {Ok(t)=>t,Err(err)=>{issue(&e.path(),&err);continue;}};
             named.push((e.file_name().to_string_lossy().to_string(), t));
         }
         // (Array.prototype.sort is stable; equal group ranks keep the listing's order)
@@ -240,11 +265,12 @@ impl<'a> Walk<'a> {
         if self.aborted() {
             return Err(cancelled());
         }
+        if let Some(visit)=self.visit {visit(dir);}
         let mut named = match self.listed(dir)? {
             Some(n) => n,
             None => return Ok(true),
         };
-        if let Some(tidy) = self.tidy {
+        if let Some(tidy) = self.tidy.filter(|_| group.is_some() || self.include_other) {
             let found: Vec<super::leftovers::Found> = named
                 .iter()
                 .filter(|(n, _)| super::leftovers::is_leftover_name(n))
@@ -265,11 +291,16 @@ impl<'a> Walk<'a> {
                 }
             }
         }
+        // (files outside the chosen groups are never converted, so their folder needs no access)
+        if let Some(folders) = self.folders.filter(|_| group.is_some() || self.include_other) {
+            folders(ScanFolder { dir, group, group_rel, entries: &named });
+        }
         for (name, t) in named {
             if self.aborted() {
                 return Err(cancelled());
             }
-            if t.is_file() && is_replacement_artifact(&name) {
+            if self.folders.is_some() && !t.is_dir() { continue; }
+            if t.is_file() && crate::footage::is_converter_artifact(&name) {
                 continue;
             }
             if name.starts_with('.') {
@@ -292,8 +323,7 @@ impl<'a> Walk<'a> {
                 }
                 let real = match fs::canonicalize(&child) {
                     Ok(r) => r,
-                    Err(e) if vanished(&e) || denied(&e, &child) => continue,
-                    Err(e) => return Err(io_err(e)),
+                    Err(e) => {(self.issue)(&child,&e);continue;},
                 };
                 if !same_or_descendant(&self.source_real, &real) {
                     continue;
@@ -319,6 +349,9 @@ impl<'a> Walk<'a> {
             if !t.is_file() {
                 continue;
             }
+            if group.is_none() && !self.include_other {
+                continue;
+            }
             let parsed = parse_tesla_filename(&name);
             let asset = classify_event_asset(&name, group, group_rel);
             if parsed.is_none() && asset.is_none() {
@@ -332,8 +365,7 @@ impl<'a> Walk<'a> {
             }) {
                 Ok(Some(st)) => st,
                 Ok(None) => continue,
-                Err(e) if vanished(&e) || (dir != self.source_root && denied(&e, dir)) => continue,
-                Err(e) => return Err(io_err(e)),
+                Err(e) => {(self.issue)(&child,&e);continue;},
             };
             if !st.is_file() {
                 continue;
@@ -400,13 +432,171 @@ pub fn scan(config: &Value, cancel: Option<&AtomicBool>, retry: Option<Retry>, o
 
 /// scan, with `tidy` shown each folder's BACKUP- names first (replace jobs).
 pub fn scan_tidy(config: &Value, cancel: Option<&AtomicBool>, retry: Option<Retry>, tidy: Option<Tidy>, out: &mut dyn FnMut(Discovered) -> bool) -> CResult<()> {
+    scan_reporting(config,cancel,retry,tidy,&|p,e|super::service::log_line(format!("[CONVERTER] Discovery skipped {}: {}: {e}",p.display(),super::owned::errno_code(e))),None,out)
+}
+
+pub fn scan_reporting(config:&Value,cancel:Option<&AtomicBool>,retry:Option<Retry>,tidy:Option<Tidy>,issue:&dyn Fn(&Path,&std::io::Error),visit:Option<&dyn Fn(&Path)>,out:&mut dyn FnMut(Discovered)->bool)->CResult<()> {
+    scan_with(config, cancel, retry, tidy, issue, visit, None, out)
+}
+
+/// Folder listings in flight at once while checking folders. On a network
+/// share one listing is a run of round trips, so listing the selected folders
+/// one after another took minutes on a NAS.
+const FOLDER_LISTERS: usize = 8;
+
+/// Every selected folder with its entries, in no particular order, listed by
+/// up to FOLDER_LISTERS threads. The folders visited and what each one is
+/// given are those of the scanner's own walk (`scan_folders_in_order`).
+pub(super) fn scan_folders(config: &Value, issue: &(dyn Fn(&Path, &std::io::Error) + Sync), folders: &(dyn Fn(ScanFolder<'_>) + Sync)) -> CResult<()> {
+    use std::collections::VecDeque;
+    use std::sync::{Condvar, Mutex};
+    let no_issue = |_: &Path, _: &std::io::Error| {};
+    let Some(w) = walk_for(config, None, None, None, &no_issue, None, None)? else { return Ok(()) };
+    let first = Job { dir: w.source_root.clone(), rel: vec![], group: w.root_group, group_rel: vec![] };
+    let lister = Lister { included: w.included, include_other: w.include_other, order: w.order, source_root: w.source_root, source_real: w.source_real, destination: w.destination, dest_abs_inside: w.dest_abs_inside, dest_real_inside: w.dest_real_inside, issue, folders };
+    // (folders still to list, folders being listed)
+    let work = Mutex::new((VecDeque::from([first]), 0usize));
+    let changed = Condvar::new();
+    let failed: Mutex<Option<CError>> = Mutex::new(None);
+    // A panic in a folder (or a callback) stops every lister and is raised again here.
+    let panicked: Mutex<Option<Box<dyn std::any::Any + Send>>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..FOLDER_LISTERS {
+            scope.spawn(|| loop {
+                let job = {
+                    let mut g = work.lock().unwrap();
+                    loop {
+                        if failed.lock().unwrap().is_some() || panicked.lock().unwrap().is_some() { return; }
+                        if let Some(job) = g.0.pop_front() { g.1 += 1; break job; }
+                        if g.1 == 0 { changed.notify_all(); return; }
+                        g = changed.wait(g).unwrap();
+                    }
+                };
+                let children = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lister.visit(&job))) {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(e)) => { failed.lock().unwrap().get_or_insert(e); Vec::new() }
+                    Err(p) => { panicked.lock().unwrap().get_or_insert(p); Vec::new() }
+                };
+                let mut g = work.lock().unwrap();
+                g.1 -= 1;
+                g.0.extend(children);
+                changed.notify_all();
+            });
+        }
+    });
+    if let Some(p) = panicked.into_inner().unwrap() { std::panic::resume_unwind(p); }
+    match failed.into_inner().unwrap() { Some(e) => Err(e), None => Ok(()) }
+}
+
+/// The scanner's own walk over the folders, one at a time and in scan order.
+#[cfg(test)]
+pub(super) fn scan_folders_in_order(config: &Value, issue: &dyn Fn(&Path, &std::io::Error), folders: &dyn Fn(ScanFolder<'_>)) -> CResult<()> {
+    scan_with(config, None, None, None, issue, None, Some(folders), &mut |_| true)
+}
+
+struct Job { dir: PathBuf, rel: Vec<String>, group: Option<&'static str>, group_rel: Vec<String> }
+
+struct Lister<'a> {
+    included: Vec<&'static str>,
+    include_other: bool,
+    order: Vec<&'static str>,
+    source_root: PathBuf,
+    source_real: PathBuf,
+    destination: Option<(PathBuf, PathBuf)>,
+    dest_abs_inside: bool,
+    dest_real_inside: bool,
+    issue: &'a (dyn Fn(&Path, &std::io::Error) + Sync),
+    folders: &'a (dyn Fn(ScanFolder<'_>) + Sync),
+}
+
+impl Lister<'_> {
+    /// Walk::listed without retries: the entries in scan order; None when a
+    /// folder other than the source root cannot be read.
+    fn listed(&self, dir: &Path) -> CResult<Option<Vec<(String, fs::FileType)>>> {
+        let read = fs::read_dir(dir).and_then(|it| {
+            let mut entries = vec![];
+            for e in it { match e { Ok(e) => entries.push(e), Err(e) => (self.issue)(dir, &e) } }
+            Ok(entries)
+        });
+        let entries = match read {
+            Ok(e) => e,
+            Err(e) if dir != self.source_root => { denied(&e, dir); (self.issue)(dir, &e); return Ok(None); }
+            Err(e) => return Err(CError::new(super::owned::errno_code(&e), format!("Unreadable source root {}: {e}", dir.display()))),
+        };
+        let mut named: Vec<(String, fs::FileType)> = Vec::new();
+        for e in entries {
+            let t = match e.file_type() { Ok(t) => t, Err(err) => { (self.issue)(&e.path(), &err); continue; } };
+            named.push((e.file_name().to_string_lossy().to_string(), t));
+        }
+        let rank = |g: &str| self.order.iter().position(|x| *x == g).unwrap_or(0);
+        named.sort_by(|a, b| match (canonical_group(&a.0), canonical_group(&b.0)) {
+            (Some(l), Some(r)) => rank(l).cmp(&rank(r)),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            _ => js_cmp(&a.0, &b.0),
+        });
+        Ok(Some(named))
+    }
+    /// Lists one folder, hands it to `folders` and returns the subfolders the
+    /// walk enters (the same choices as Walk::walk makes for a folder check).
+    fn visit(&self, job: &Job) -> CResult<Vec<Job>> {
+        let named = match self.listed(&job.dir)? {
+            Some(n) => n,
+            None => return Ok(vec![]),
+        };
+        if job.group.is_some() || self.include_other {
+            (self.folders)(ScanFolder { dir: &job.dir, group: job.group, group_rel: &job.group_rel, entries: &named });
+        }
+        let mut next = vec![];
+        for (name, t) in named {
+            if !t.is_dir() || name.starts_with('.') { continue; }
+            let child = job.dir.join(&name);
+            let child_group = job.group.or_else(|| canonical_group(&name));
+            if child_group.is_some_and(|g| !self.included.contains(&g)) { continue; }
+            let real = match fs::canonicalize(&child) {
+                Ok(r) => r,
+                Err(e) => { (self.issue)(&child, &e); continue; }
+            };
+            if !same_or_descendant(&self.source_real, &real) { continue; }
+            if let Some((abs, dreal)) = &self.destination {
+                if (self.dest_abs_inside && same_or_descendant(abs, &child)) || (self.dest_real_inside && same_or_descendant(dreal, &real)) { continue; }
+            }
+            let group_rel = match child_group {
+                Some(_) if job.group.is_some() => { let mut g = job.group_rel.clone(); g.push(name.clone()); g }
+                _ => vec![],
+            };
+            let mut rel = job.rel.clone();
+            rel.push(name);
+            next.push(Job { dir: child, rel, group: child_group, group_rel });
+        }
+        Ok(next)
+    }
+}
+
+fn scan_with(config:&Value,cancel:Option<&AtomicBool>,retry:Option<Retry>,tidy:Option<Tidy>,issue:&dyn Fn(&Path,&std::io::Error),visit:Option<&dyn Fn(&Path)>,folders:Option<&dyn Fn(ScanFolder<'_>)>,out:&mut dyn FnMut(Discovered)->bool)->CResult<()> {
+    let Some(w) = walk_for(config, cancel, retry, tidy, issue, visit, folders)? else { return Ok(()) };
+    let root = w.source_root.clone();
+    w.walk(&root, &[], w.root_group, &[], out)?;
+    Ok(())
+}
+
+/// The walk scan_with makes for `config`; None: the source root is a group that is not included.
+fn walk_for<'a>(config:&Value,cancel:Option<&'a AtomicBool>,retry:Option<Retry<'a>>,tidy:Option<Tidy<'a>>,issue:&'a dyn Fn(&Path,&std::io::Error),visit:Option<&'a dyn Fn(&Path)>,folders:Option<&'a dyn Fn(ScanFolder<'_>)>)->CResult<Option<Walk<'a>>> {
     let Some(root) = config.get("sourceRoot").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return Err(CError::type_error("sourceRoot is required")) };
+    let mut include_other = false;
     let included: Vec<&'static str> = match config.get("includedGroups") {
-        None | Some(Value::Null) => GROUPS.to_vec(),
+        None | Some(Value::Null) => {
+            include_other = true;
+            GROUPS.to_vec()
+        }
         Some(Value::Array(a)) => {
             let mut v = Vec::new();
             for g in a {
                 let name = g.as_str().unwrap_or("");
+                if name == OTHER {
+                    include_other = true;
+                    continue;
+                }
                 let Some(c) = canonical_group(name) else { return Err(CError::type_error(format!("Unknown Tesla clip group: {name}"))) };
                 if !v.contains(&c) {
                     v.push(c);
@@ -418,14 +608,14 @@ pub fn scan_tidy(config: &Value, cancel: Option<&AtomicBool>, retry: Option<Retr
     };
     let order = group_order(config.get("groupOrder"))?;
     let source_root = resolve(Path::new(root));
-    let source_real = fs::canonicalize(&source_root).map_err(io_err)?;
+    let source_real = fs::canonicalize(&source_root).map_err(|e|CError::new(super::owned::errno_code(&e),format!("Unreadable source root {}: {e}",source_root.display())))?;
     let destination = match config.get("destinationRoot").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         Some(d) => Some(resolve_destination(d)?),
         None => None,
     };
     let root_group = source_root.file_name().and_then(|n| canonical_group(&n.to_string_lossy()));
     if root_group.is_some_and(|g| !included.contains(&g)) {
-        return Ok(());
+        return Ok(None);
     }
     if let Some((abs, real)) = &destination {
         if *abs == source_root || *real == source_real {
@@ -434,14 +624,82 @@ pub fn scan_tidy(config: &Value, cancel: Option<&AtomicBool>, retry: Option<Retr
     }
     let dest_abs_inside = destination.as_ref().is_some_and(|(a, _)| same_or_descendant(&source_root, a));
     let dest_real_inside = destination.as_ref().is_some_and(|(_, r)| same_or_descendant(&source_real, r));
-    let w = Walk { included, order, source_root: source_root.clone(), source_real, destination, dest_abs_inside, dest_real_inside, cancel, retry, tidy };
-    w.walk(&source_root, &[], root_group, &[], out)?;
-    Ok(())
+    Ok(Some(Walk { included, include_other, order, source_root, source_real, root_group, destination, dest_abs_inside, dest_real_inside, cancel, retry, tidy, issue, visit, folders }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The parallel folder check visits the folders the scanner's own walk
+    /// visits, with the same entries and groups, and reports the same issues.
+    #[test]
+    fn parallel_folder_listing_matches_the_walk() {
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        use std::sync::Mutex;
+        let temp = crate::converter::testutil::tempdir().unwrap();
+        let root = temp.path().join("car");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(outside.join("2024-01-01_00-00-00")).unwrap();
+        for d in ["SavedClips/2024-02-01_10-00-00", "SentryClips/2024-03-01_11-00-00", "SentryClips/2024-03-02_12-00-00/nested",
+                  "RecentClips/2024-04-01", "sentryclips/2024-05-01_09-00-00", "Other/stuff", ".hidden/x", "SentryClips/.trash", "copies/SentryClips/a", "copies/RecentClips/2024-06-01"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for f in ["SavedClips/2024-02-01_10-00-00/2024-02-01_09-59-00-front.mp4", "SavedClips/2024-02-01_10-00-00/event.json",
+                  "SentryClips/2024-03-01_11-00-00/2024-03-01_10-59-00-back.mp4", "RecentClips/2024-04-01/2024-04-01_08-00-00-front.mp4", "top.txt"] {
+            fs::write(root.join(f), b"x").unwrap();
+        }
+        symlink(&outside, root.join("SentryClips/escape")).unwrap();
+        symlink(root.join("SavedClips"), root.join("SavedAgain")).unwrap();
+        let locked = root.join("SentryClips/2024-03-02_12-00-00/nested");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let dest = root.join("copies").to_string_lossy().into_owned();
+        let configs = [
+            json!({"sourceRoot": root.to_string_lossy(), "includedGroups": ["SavedClips", "SentryClips"]}),
+            json!({"sourceRoot": root.to_string_lossy()}),
+            json!({"sourceRoot": root.to_string_lossy(), "includedGroups": ["RecentClips"], "destinationRoot": dest}),
+            json!({"sourceRoot": root.join("SentryClips").to_string_lossy(), "includedGroups": ["SentryClips"]}),
+            json!({"sourceRoot": root.join("SentryClips").to_string_lossy(), "includedGroups": ["SavedClips"]}),
+        ];
+        type Seen = BTreeSet<(String, Option<&'static str>, Vec<String>, Vec<String>)>;
+        let record = |seen: &Mutex<Seen>, f: ScanFolder<'_>| {
+            let names = f.entries.iter().map(|(n, t)| format!("{n}:{}", t.is_dir())).collect();
+            seen.lock().unwrap().insert((f.dir.to_string_lossy().into_owned(), f.group, f.group_rel.to_vec(), names));
+        };
+        for config in configs {
+            let (a, b) = (Mutex::new(Seen::new()), Mutex::new(Seen::new()));
+            let (ia, ib) = (Mutex::new(BTreeSet::new()), Mutex::new(BTreeSet::new()));
+            scan_folders_in_order(&config, &|p, _| { ia.lock().unwrap().insert(p.to_path_buf()); }, &|f| record(&a, f)).unwrap();
+            scan_folders(&config, &|p, _| { ib.lock().unwrap().insert(p.to_path_buf()); }, &|f| record(&b, f)).unwrap();
+            assert_eq!(a.into_inner().unwrap(), b.into_inner().unwrap(), "{config}");
+            assert_eq!(ia.into_inner().unwrap(), ib.into_inner().unwrap(), "{config}");
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_panic_while_listing_is_raised_instead_of_hanging() {
+        let temp = crate::converter::testutil::tempdir().unwrap();
+        for i in 0..40 { fs::create_dir_all(temp.path().join(format!("SentryClips/2024-01-{:02}_00-00-00", i % 28 + 1)).join(i.to_string())).unwrap(); }
+        let config = json!({"sourceRoot": temp.path().to_string_lossy()});
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // one lister panics; the others must not wait forever for its folder
+            let once = std::sync::atomic::AtomicBool::new(false);
+            let r = std::panic::catch_unwind(|| scan_folders(&config, &|_, _| {}, &|f| if f.group_rel.len() == 1 && !once.swap(true, AtOrd::SeqCst) { panic!("boom") }));
+            let _ = tx.send(r.is_err());
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(20)), Ok(true), "the panic must reach the caller");
+    }
+
+    #[test]
+    fn parallel_folder_listing_fails_like_the_walk_on_a_missing_root() {
+        let config = json!({"sourceRoot": "/no/such/footage/root"});
+        let walk = scan_folders_in_order(&config, &|_, _| {}, &|_| {}).unwrap_err();
+        let par = scan_folders(&config, &|_, _| {}, &|_| {}).unwrap_err();
+        assert_eq!(format!("{walk:?}"), format!("{par:?}"));
+    }
 
     #[test]
     fn names_and_order() {
@@ -489,6 +747,68 @@ mod tests {
         let reordered: Vec<Value> = after.iter().flat_map(|a| after.iter().map(move |b| (a, b))).map(|(a, b)| compared[at(a) * n + at(b)].clone()).collect();
         theirs["items"] = Value::Array(items);
         theirs["compared"] = Value::Array(reordered);
+    }
+
+    /// The Node scanner took clips in no Tesla clip folder whatever the selection; here a
+    /// selection that does not name Other leaves them out (and their row of `compared`).
+    fn other_opt_in(config: &Value, theirs: &mut Value) {
+        let Some(groups) = config.get("includedGroups").and_then(Value::as_array) else { return };
+        if groups.iter().any(|g| g == OTHER) {
+            return;
+        }
+        let items = theirs["items"].as_array().cloned().unwrap_or_default();
+        let keep: Vec<usize> = (0..items.len()).filter(|&i| !items[i]["group"].is_null() || items[i].get("error").is_some()).collect();
+        if keep.len() == items.len() {
+            return;
+        }
+        let n = items.len();
+        let compared = theirs["compared"].as_array().cloned().unwrap_or_default();
+        let paths = items.iter().filter(|i| i.get("relativePath").is_some()).count();
+        theirs["items"] = Value::Array(keep.iter().map(|&i| items[i].clone()).collect());
+        if compared.len() == paths * paths && paths == n {
+            theirs["compared"] = Value::Array(keep.iter().flat_map(|&a| keep.iter().map(move |&b| (a, b))).map(|(a, b)| compared[a * n + b].clone()).collect());
+        }
+    }
+
+    #[test]
+    fn clips_in_no_clip_folder_are_converted_only_when_other_is_chosen() {
+        let base = std::env::temp_dir().join(format!("lean-scan-other-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("TeslaCam");
+        for f in ["SavedClips/2026-10-19_10-00-00/2026-10-19_09-59-00-front.mp4", "Imported/2026-01-02_13-49-16/2026-01-02_13-38-41-back.mp4", "2026-10-16_01-00-00-front.mp4"] {
+            let p = root.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"clip").unwrap();
+        }
+        let found = |groups: Value| {
+            let mut out = Vec::new();
+            scan(&json!({ "sourceRoot": root, "includedGroups": groups }), None, None, &mut |d| {
+                out.push(d.value["relativePath"].as_str().unwrap().to_string());
+                true
+            }).unwrap();
+            out.sort();
+            out
+        };
+        assert_eq!(found(json!(["SavedClips"])), ["SavedClips/2026-10-19_10-00-00/2026-10-19_09-59-00-front.mp4"]);
+        assert_eq!(found(json!(["SavedClips", "SentryClips", "RecentClips"])).len(), 1);
+        assert_eq!(found(json!(["OtherClips"])), ["2026-10-16_01-00-00-front.mp4", "Imported/2026-01-02_13-49-16/2026-01-02_13-38-41-back.mp4"]);
+        assert_eq!(found(json!(["SavedClips", "OtherClips"])).len(), 3);
+        assert_eq!(found(Value::Null).len(), 3, "a setup that never chose groups keeps converting everything");
+        let needing = |groups: Value| {
+            let seen = std::sync::Mutex::new(Vec::new());
+            scan_folders(&json!({ "sourceRoot": root, "includedGroups": groups }), &|_, _| {}, &|f| {
+                if f.needs_access(false, None) {
+                    seen.lock().unwrap().push(f.dir.strip_prefix(&root).unwrap().to_string_lossy().into_owned());
+                }
+            }).unwrap();
+            let mut v = seen.into_inner().unwrap();
+            v.sort();
+            v
+        };
+        assert_eq!(needing(json!(["SavedClips"])), ["SavedClips/2026-10-19_10-00-00"], "folders holding only unchosen clips need no access");
+        assert_eq!(needing(json!(["OtherClips"])), ["", "Imported/2026-01-02_13-49-16"]);
+        assert_eq!(needing(Value::Null).len(), 3);
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
@@ -550,6 +870,7 @@ mod tests {
         for (n, config) in configs.iter().enumerate() {
             let places = [("{BASE}", base.to_string_lossy().into_owned())];
             let mut theirs = crate::reference::answer("converter-scan", &places, config);
+            other_opt_in(config, &mut theirs);
             ino_of(&mut theirs["items"]);
             listing_order(&root, &mut theirs);
             let mut mine = Vec::new();
@@ -577,6 +898,30 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_only_touches_selected_folders_even_under_an_unselected_ancestor() {
+        let temp = crate::converter::testutil::tempdir().unwrap();
+        let root = temp.path();
+        let other = root.join("Imported");
+        let saved = other.join("SavedClips/2024-01-01_12-00-00");
+        fs::create_dir_all(&saved).unwrap();
+        let clip = "2024-01-01_12-00-00-front.mp4";
+        let backup = format!("BACKUP-{clip}");
+        for dir in [&other, &saved] {
+            fs::write(dir.join(&backup), b"original").unwrap();
+        }
+        let tidy = |d: &TidyDir| fs::rename(d.dir.join(&backup), d.dir.join(clip)).is_ok();
+        let run = |group: &str| {
+            scan_tidy(&json!({"sourceRoot":root, "includedGroups":[group]}), None, None, Some(&tidy), &mut |_| true).unwrap();
+        };
+        run("SavedClips");
+        assert_eq!(fs::read(saved.join(clip)).unwrap(), b"original");
+        assert!(other.join(&backup).exists() && !other.join(clip).exists(), "an unselected backup stays put");
+        run("OtherClips");
+        assert_eq!(fs::read(other.join(clip)).unwrap(), b"original");
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn recycle_bins_snapshots_and_folders_that_may_not_be_read_are_left_out() {
         use std::os::unix::fs::PermissionsExt;
         let d = crate::converter::testutil::tempdir().unwrap();
@@ -657,5 +1002,30 @@ mod tests {
         .unwrap();
         assert_eq!(n, 3);
         fs::remove_dir_all(&base).unwrap();
+    }
+}
+
+
+#[cfg(test)]
+mod readonly_tests {
+    use super::*;
+    #[test]
+    fn readonly_discovery_skips_one_unreadable_subfolder_but_not_the_root() {
+        let d = crate::converter::testutil::tempdir().unwrap();
+        for name in ["bad", "good"] {
+            fs::create_dir_all(d.path().join("SavedClips").join(name)).unwrap();
+            fs::write(d.path().join("SavedClips").join(name).join("2026-01-01_00-00-00-front.mp4"), b"generated").unwrap();
+        }
+        let retry = |p: &Path, op: &mut dyn FnMut() -> std::io::Result<Vec<fs::DirEntry>>| {
+            if p.ends_with("bad") { Err(std::io::Error::from_raw_os_error(libc::EACCES)) } else { op() }
+        };
+        let mut found = vec![];
+        let r = scan(&json!({"sourceRoot":d.path()}), None, Some(&retry), &mut |v| {found.push(v);true});
+        assert!(r.is_ok(), "a child permission error must not kill discovery: {r:?}");
+        assert_eq!(found.len(), 1);
+        let deny = |_: &Path, _: &mut dyn FnMut() -> std::io::Result<Vec<fs::DirEntry>>| Err(std::io::Error::from_raw_os_error(libc::EACCES));
+        let err = scan(&json!({"sourceRoot":d.path()}), None, Some(&deny), &mut |_| true).unwrap_err();
+        assert_eq!(err.code, "EACCES");
+        assert!(err.message.contains("source root"), "{err}");
     }
 }

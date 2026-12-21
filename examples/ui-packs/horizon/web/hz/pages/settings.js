@@ -344,7 +344,7 @@ async function security(box) {
     body += `<dt>Certificate SHA-256</dt><dd class="mono small">${fp(tls.certificate?.fingerprint)}</dd><dt>Valid until</dt><dd>${h(tls.certificate?.validTo || '?')} (renews by itself)</dd>
       <dt>Covers</dt><dd class="mono small">${h((tls.hostnames || []).join(', '))}</dd><dt>Certificate authority</dt><dd>valid until ${h(tls.ca?.validTo || '?')} · <span class="mono small">${fp(tls.ca?.fingerprint)}</span></dd></dl>
       ${covered ? '' : `<div class="note org" style="margin-top:10px">You opened this page as <b>${h(host)}</b>, which the certificate does not cover. <button class="btn sm" type="button" id="sec-add" data-host="${h(host)}">Add ${h(host)}</button></div>`}
-      <p class="small dim" style="margin-top:12px">Every device shows the browser's certificate warning once. To avoid it, install the certificate authority on the device (compare its fingerprint first). It can only vouch for local names and private addresses.</p>
+      <p class="small dim" style="margin-top:12px">Every device shows the browser's certificate warning, again after a few days or a browser restart. To avoid it, install the certificate authority on the device (compare its fingerprint first). It can only vouch for local names and private addresses.</p>
       <details class="arch"><summary>How to install the certificate authority</summary><ul class="small dim legend-l">
         <li><b>iPhone / iPad:</b> open the download in Safari, install it in Settings › General › VPN &amp; Device Management, then turn on full trust in Settings › General › About › Certificate Trust Settings.</li>
         <li><b>Android:</b> Settings › Security › Encryption &amp; credentials › Install a certificate › CA certificate.</li>
@@ -385,7 +385,7 @@ async function sys(box) {
   const gpus = [...(s.gpu?.nvidia || []).map((g) => `${g.name} (driver ${g.driver})`), ...(s.gpu?.gpus || []).filter((g) => g.vendor !== 'nvidia').map((g) => `${g.name || g.vendorName} · ${g.node}${g.virtual ? ' · not a GPU' : g.passedThrough ? (g.encodes ? ` · encodes ${Object.entries(g.encodes).filter(([, x]) => x).map(([k]) => k.toUpperCase()).join(', ') || 'nothing'}` : '') : ' · not passed into the container'}`)];
   box.innerHTML = `<section class="panel hud">${panelHead(`${ico('info')}System`)}<dl class="kv">
     <dt>Version</dt><dd class="mono" title="${h(buildTip(s.version || {}))}">${h(buildText(s.version, st.host?.version || 'dev'))}</dd>
-    <dt>Converter</dt><dd>${s.converter?.ready ? `ready · replace originals ${h(caps.replacement)} · cleanup ${h(caps.ownershipCleanup)} · publication ${h(caps.separatePublication)}` : `not ready (${h(s.converter?.error || 'starting')})`}</dd>
+    <dt>Converter</dt><dd>${s.converter?.ready ? `ready · replace originals ${h(caps.replacement)} · cleanup ${h(caps.ownershipCleanup)} · publication ${h(caps.separatePublication)}` : s.converter?.error === 'CONVERTER_FAILED' ? `Couldn't start: ${h(s.converter.message)}` : `not ready (${h(s.converter?.error || 'starting')})`}</dd>
     <dt>Safe rename helper</dt><dd>${s.nativeHelper ? 'installed' : 'missing (link + unlink fallback)'}</dd>
     <dt>GPUs</dt><dd>${gpus.length ? gpus.map(h).join('<br>') : 'none visible (the CPU encoders are used)'}</dd>
     ${(s.gpu?.hints || []).length ? `<dt>GPU hints</dt><dd class="small">${s.gpu.hints.map(h).join('<br>')}</dd>` : ''}

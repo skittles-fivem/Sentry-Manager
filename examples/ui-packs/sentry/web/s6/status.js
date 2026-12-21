@@ -149,13 +149,15 @@ export function overviewStatus({
   checks = [],
   days = [],
   now = new Date(),
+  conversionPaused = false,
 } = {}) {
   if (!vehicle)
     return {
       tone: 'ok',
-      first: 'Add your first vehicle to get started.',
+      first: 'Add your car to get started.',
       second: '',
       sub: '',
+      clear: false,
     };
   const attention = attentionItems({ vehicle, notes, checks, days, now });
   let tone = attention[0]?.tone || 'ok',
@@ -200,7 +202,7 @@ export function overviewStatus({
       'The newest is from ' +
       label(newest, now) +
       '.';
-  let second = vehicle.scanError && share?.healthy ? 'Check the drive or folder it is on.' : 'Nothing needs you right now.';
+  let second = vehicle.scanError && share?.healthy ? 'Check the drive or folder it is on.' : conversionPaused ? 'Its conversion is paused.' : 'Nothing needs you right now.';
   if (attention.length) {
     if (attention[0].kind === 'space-' + vehicle.id) {
       second =
@@ -214,7 +216,9 @@ export function overviewStatus({
       second = title.replace(/[.!?]+$/, '') + '.';
     }
   }
-  return { tone, first, second, sub };
+  // clear: no warning from the car, its days, its notes or the checks given (an info
+  // notice is not one, so an unfinished Health still shows over it)
+  return { tone, first, second, sub, clear: !attention.some((a) => a.tone === 'warn' || a.tone === 'bad') };
 }
 
 export function healthSummary(checks = []) {

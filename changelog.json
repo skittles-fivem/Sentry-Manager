@@ -2,6 +2,27 @@
   "about": "What changed in each published build of Sentry Manager, newest first. CHANGELOG.md is made from this file (node tools/changelog/changelog.js write), the app's What's new reads it, and each GitHub Release takes its notes from it. The waiting entry is \"build\": \"next\": the Image workflow gives it its run number when it publishes from main. Types: new, improved, fixed, security. docs/updates.md says how to add an entry.",
   "builds": [
     {
+      "build": "next",
+      "title": "Try the Encoder on a few clips before you choose",
+      "changes": [
+        { "type": "new", "text": "In Sentry, the Encoder walks you through what to keep as recorded, how much to shrink the rest and when to run. Compare pictures and sizes from your own footage before you save. Expert still has the individual settings." },
+        { "type": "new", "text": "Keep the newest days as recorded. Check daily, weekly or monthly and catch up after the server was off. A speed test can help choose which devices to use." },
+        { "type": "fixed", "text": "Before replacing a clip, the Encoder checks what the share can do and which file is the original. An interrupted replacement can be picked up again, including on Unraid shares that span disks." },
+        { "type": "improved", "text": "The Encoder keeps working on folders it can write to. It groups the ones that need attention, shows how to fix them and checks again." },
+        { "type": "fixed", "text": "Clips the car did not finish, clips with missing pictures or a change of video settings and clips that would save no space can stay as recorded. Retry failed leaves those clips alone." },
+        { "type": "fixed", "text": "When the Encoder cannot start, the page gives the reason. A crash while encoding a clip can be told apart from pressing Cancel." },
+        { "type": "fixed", "text": "The Recycle Bin keeps track of every file in a recording, even if a move is interrupted or the files are on different disks. Put back what is missing without overwriting another file." },
+        { "type": "improved", "text": "Before deleting for good, the Bin checks which files are still there. It tells you what was deleted and what needs another look, including on Unraid, FUSE and 9p shares." },
+        { "type": "improved", "text": "Cleanup shows when recordings can be deleted for good and what the last run did. Watch-only accounts can see what is in the Bin without the restore and delete buttons." },
+        { "type": "improved", "text": "Overview opens while Health is checking the drives. Activity counts speed indexing and shows when the Encoder is paused. The Bin explains why a recording has to stay." },
+        { "type": "improved", "text": "Shorter explanations when adding a car, setting up security and choosing how to store recordings. Model and year appear when Screenmate CAN Bridge uploads are on. Check for updates again when the last answer is more than an hour old." },
+        { "type": "improved", "text": "Folder checks do less work on network shares. The Encoder uses the same size names throughout and suggests a setting for the hardware it finds." },
+        { "type": "fixed", "text": "The Encoder leaves protected recordings and folders you did not choose alone. Replacing originals always uses full verification. A hot CPU can cool down before the next clip." },
+        { "type": "fixed", "text": "Pausing a conversion keeps it paused through a restart. Schedule changes wait for Save. The Encoder explains what went wrong when a change cannot be saved." },
+        { "type": "fixed", "text": "Exports can show car data from more H.265 recordings." }
+      ]
+    },
+    {
       "build": 192,
       "date": "2026-12-21",
       "commit": "20b0c72f69c1869a7cf283446905e449ff61559a",

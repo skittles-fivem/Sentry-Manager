@@ -121,13 +121,16 @@ function apiError(code, details) {
 
 // Cancel failures that are about the connection or the moment, not the job:
 // these never lead to the offer to set the job aside.
-const CANCEL_NOT_JOB_FAULT = new Set(['NETWORK_ERROR', 'SIGNED_OUT', 'JOB_ACTIVE', 'SERVICE_SHUTDOWN', 'CANCELLED', 'CONVERTER_STARTING']);
+const CANCEL_NOT_JOB_FAULT = new Set(['NETWORK_ERROR', 'HTTP_ERROR', 'SIGNED_OUT', 'JOB_ACTIVE', 'SERVICE_SHUTDOWN', 'CANCELLED', 'CONVERTER_STARTING', 'CONVERTER_FAILED']);
 export const cancelFailureOffersDiscard = (code) => !CANCEL_NOT_JOB_FAULT.has(code);
 
 function unwrap(result) {
     if (result && typeof result === 'object' && Object.prototype.hasOwnProperty.call(result, 'ok')) {
         if (result.ok === true) return result.value;
-        throw apiError(result.error?.code, result.error?.details);
+        const error = apiError(result.error?.code, result.error?.details);
+        if (result.error?.message) error.message = result.error.message;
+        if (Number.isInteger(result.error?.status)) error.status = result.error.status;
+        throw error;
     }
     return result;
 }
@@ -335,8 +338,22 @@ function codeWords(code, message = (_key, fallback) => fallback) {
 // replacing originals in a folder this server cannot write to
 const SOURCE_READ_ONLY_WORDS = ['errorSourceReadOnly', 'This folder is read-only for this server, so its originals can\'t be replaced. Give the server write access to it, or choose a separate folder.'];
 
-function refusalWhy(failure, message = (_key, fallback) => fallback) {
+const UNFINISHED_FILE = "The car stopped recording before this file was finished, so it can't be played. It was left as is.";
+
+function legacyUnfinished(item) {
+    const failure = item.failure || item;
+    return item.kind !== 'asset' && (item.state == null || item.state === 'failed') && (item.attempts ?? 0) === 0 &&
+        failure.code === 'video-inspection-failed' && (!item.resultCode || item.resultCode === failure.code) &&
+        failure.retryable === false && !failure.detail && !item.detail;
+}
+
+function refusalWhy(item, message = (_key, fallback) => fallback) {
+    const failure = item?.failure || item;
+    if ((item?.resultCode || failure?.code) === 'source-unfinished-file' || (item && legacyUnfinished(item))) {
+        return { plain: message('unfinishedFile', UNFINISHED_FILE), detail: '' };
+    }
     const detail = typeof failure?.detail === 'string' ? failure.detail.trim() : '';
+    if (failure?.code === 'video-inspection-failed') return detail ? { plain: detail, detail: '' } : null;
     if (!detail) {
         const words = Object.hasOwn(NO_DETAIL_REASONS, failure?.code) ? NO_DETAIL_REASONS[failure.code] : null;
         return words ? { plain: message(words[0], words[1]), detail: '' } : null;
@@ -575,6 +592,8 @@ function collectElements(root) {
         autoStatus: byId('converterAutoStatus'),
         autoList: byId('converterAutoList'),
         autoCheckNow: byId('converterAutoCheckNow'),
+        autoSave: byId('converterAutoSave'),
+        autoDiscard: byId('converterAutoDiscard'),
         concurrency: byId('converterConcurrency'),
         concurrencyCustom: byId('converterConcurrencyCustom'),
         concurrencyCustomRow: byId('converterConcurrencyCustomRow'),
@@ -820,18 +839,16 @@ function createFootageConverterController(options = {}) {
         return selected(elements.outputOptions, 'converterOutput', 'separate') === 'replace';
     }
 
-    // Quick is the default. Replacing originals never runs without checks.
+    // Quick is the default. Replacing originals always fully decodes the replacement first.
     function selectedVerifyMode() {
         const value = VERIFY_MODES.includes(elements.verifyMode?.value) ? elements.verifyMode.value : 'quick';
-        return value === 'off' && replacingSelected() ? 'quick' : value;
+        return replacingSelected() ? 'full' : value;
     }
 
     function updateVerifyOptions() {
         const replacing = replacingSelected();
-        const offOption = [...(elements.verifyMode?.options || [])].find((option) => option.value === 'off');
-        if (offOption) offOption.disabled = replacing;
-        const forced = replacing && elements.verifyMode?.value === 'off';
-        if (forced) elements.verifyMode.value = 'quick';
+        for (const option of elements.verifyMode?.options || []) option.disabled = replacing && option.value !== 'full';
+        if (replacing && elements.verifyMode) elements.verifyMode.value = 'full';
         setHidden(elements.verifyReplaceNote, !replacing);
     }
 
@@ -1416,7 +1433,10 @@ function createFootageConverterController(options = {}) {
     }
 
     function syncSettings(config) {
-        if (elements.sourcePath) elements.sourcePath.value = config.sourceRoot || '';
+        if (elements.sourcePath && currentSource() !== (config.sourceRoot || '')) {
+            elements.sourcePath.value = config.sourceRoot || '';
+            renderAuto();
+        }
         if (elements.destinationPath) elements.destinationPath.value = config.destinationRoot || '';
         setChecked(elements.codecOptions, 'converterCodec', config.codec);
         setChecked(elements.profileOptions, 'converterProfile', config.profileId);
@@ -1528,21 +1548,17 @@ function createFootageConverterController(options = {}) {
         }
     }
 
-    function renderSummary(items) {
+    function renderSummary(stateCount) {
         const summary = snapshot?.summary;
         setHidden(elements.summary, !summary);
         if (!summary) return;
         setText(elements.summaryRetention, snapshot?.config?.outputMode === 'separate'
             ? message('summarySeparateRetention', 'Video size reduction is not physical storage reclaimed. Originals are retained in separate mode.')
             : message('summaryRetention', 'Video size reduction is not physical storage reclaimed. Retained cleanup artifacts still consume space.'));
-        const skipped = snapshot?.itemStateCounts?.skipped
-            ?? items.filter((item) => item.state === 'skipped').length;
-        const failed = snapshot?.itemStateCounts?.failed
-            ?? items.filter((item) => item.state === 'failed').length;
         const percent = summary.sourceVideoBytes > 0 ? Math.round((summary.savedBytes / summary.sourceVideoBytes) * 100) : 0;
         setText(elements.summaryFiles, summary.files);
-        setText(elements.summarySkipped, skipped);
-        setText(elements.summaryFailed, failed);
+        setText(elements.summarySkipped, stateCount('skipped'));
+        setText(elements.summaryFailed, stateCount('failed'));
         setText(elements.summarySource, renderBytes(summary.sourceVideoBytes));
         setText(elements.summaryOutput, renderBytes(summary.outputVideoBytes));
         setText(elements.summarySaved, renderBytes(summary.savedBytes));
@@ -1564,10 +1580,15 @@ function createFootageConverterController(options = {}) {
         const counters = snapshot?.counters || {};
         const activeItem = items.find((item) => item.id === snapshot?.activeItemId)
             || items.find((item) => item.state === 'processing');
-        const failedItems = items.filter((item) => item.state === 'failed');
+        const failedItems = items.filter((item) => item.state === 'failed' && !legacyUnfinished(item));
+        const old = (snapshot?.itemFailureCounts || items).reduce((n, item) =>
+            n + (legacyUnfinished(item) ? item.count ?? 1 : 0), 0);
         const cleanupItems = items.filter((item) => String(item.resultCode || '').includes('cleanup-pending'));
-        const stateCount = (state) => snapshot?.itemStateCounts?.[state]
-            ?? items.filter((item) => item.state === state).length;
+        const stateCount = (state) => {
+            const count = snapshot?.itemStateCounts?.[state] ?? items.filter((item) => item.state === state).length;
+            if (state === 'failed') return Math.max(0, count - old);
+            return state === 'skipped' ? count + old : count;
+        };
         const cleanupPendingCount = snapshot?.cleanupPendingCount ?? cleanupItems.length;
         const progress = snapshot?.progress;
         const active = ACTIVE_STATES.has(snapshot?.state);
@@ -1651,13 +1672,20 @@ function createFootageConverterController(options = {}) {
             }));
         }
         renderBackupCleanup(elements.backupCleanup, snapshot?.backupCleanup, message);
-        renderRows(elements.errorRows, failedItems.map((item) => [item.relativePath || item.id, words(item.failure?.code || 'operation-failed'), refusalWhy(item.failure, message)]));
+        renderRows(elements.errorRows, failedItems.map((item) => [item.relativePath || item.id, words(item.failure?.code || 'operation-failed'), refusalWhy(item, message)]));
         setHidden(elements.errorRows, failedItems.length === 0);
-        // clips kept off their size target (the option under Compression profile)
+        // Kept originals belong with the other retained clips, outside the
+        // failure list and its Retry failed action.
+        const unfinished = items.filter(item => item.resultCode === 'source-unfinished-file' || legacyUnfinished(item));
+        const why = { plain: message('unfinishedFile', UNFINISHED_FILE) };
+        const keptRows = unfinished.map(item => [item.relativePath || item.id, null, why]);
+        const hidden = (snapshot?.itemKeptCounts?.['source-unfinished-file'] || 0) + old - unfinished.length;
+        if (hidden > 0) keptRows.push([message('moreKept', '{count} more kept as recorded', { count: hidden }), null, why]);
         const offTargetItems = items.filter((item) => item.state === 'completed' && item.offTarget);
-        renderRows(elements.offTargetRows, offTargetItems.map((item) => [item.relativePath || item.id,
-            message('itemOffTarget', 'kept: {saved}% smaller (target {target}%)', { saved: item.offTarget.savedPercent, target: item.offTarget.targetPercent })]));
-        setHidden(elements.offTargetRows, offTargetItems.length === 0);
+        for (const item of offTargetItems) keptRows.push([item.relativePath || item.id,
+            message('itemOffTarget', 'kept: {saved}% smaller (target {target}%)', { saved: item.offTarget.savedPercent, target: item.offTarget.targetPercent })]);
+        renderRows(elements.offTargetRows, keptRows);
+        setHidden(elements.offTargetRows, keptRows.length === 0);
         // Only Start waits for a running job: the setup stays open for the
         // next one (another vehicle, or its automatic conversion)
         setDisabled(elements.startButton, active);
@@ -1672,10 +1700,10 @@ function createFootageConverterController(options = {}) {
         setDisabled(elements.pauseButton, !active || paused || snapshot?.state === 'paused_network');
         setDisabled(elements.resumeButton, !paused);
         setDisabled(elements.cancelButton, !active);
-        setDisabled(elements.retryButton, failedItems.length === 0 || !['completed', 'failed'].includes(snapshot?.state));
+        setDisabled(elements.retryButton, stateCount('failed') === 0 || !['completed', 'failed'].includes(snapshot?.state));
         renderGroupOrder(false);
         renderPipeline();
-        renderSummary(items);
+        renderSummary(stateCount);
         renderAutoStatus();
     }
 
@@ -2203,24 +2231,61 @@ function createFootageConverterController(options = {}) {
         }));
     }
 
+    // Edits to the automatic options wait for Save schedule: one stray click must not
+    // change what runs (an unchecked window would convert around the clock).
+    let autoDraft = null;
+    function setAutoDirty(dirty, sourceChanged = false) {
+        autoDraft = dirty ? { source: currentSource(), sourceChanged: sourceChanged || !!autoDraft?.sourceChanged } : null;
+        setHidden(elements.autoSave, !dirty);
+        setHidden(elements.autoDiscard, !dirty);
+        if (dirty && elements.autoStatus) elements.autoStatus.textContent = message('autoUnsaved', 'Unsaved changes: Save schedule to apply them');
+        else renderAutoStatus();
+    }
+
+    async function saveAutoChanges() {
+        const draft = autoDraft;
+        if (!draft || draft.source !== currentSource()) { renderAuto(); return; }
+        const settings = autoState?.settings;
+        const windowOn = elements.autoWindowEnabled?.checked === true || elements.autoOffPeak?.checked === true;
+        if (elements.autoEnabled?.checked && settings?.window && !windowOn
+            && !confirmAction(message('autoAnyHourConfirm', 'Convert at any hour of the day? Without a time window, conversion can run around the clock.'))) return;
+        // (a save that fails keeps the draft and its Save and Discard)
+        if (!(await saveAuto({ scheduleOnly: !draft.sourceChanged }))) return;
+        // A different car or another edit can have its own draft by the time Save returns.
+        if (draft === autoDraft) setAutoDirty(false);
+        renderAuto();
+    }
+
+    // The hours and "hold manual" follow the window choices on screen, saved or not yet.
+    function syncAutoWindowControls() {
+        const hours = elements.autoWindowEnabled?.checked === true;
+        for (const control of [elements.autoStart, elements.autoEnd]) setDisabled(control, !hours);
+        setDisabled(elements.autoHoldManual, !hours && elements.autoOffPeak?.checked !== true);
+    }
+
     function renderAuto() {
         const settings = autoState?.settings;
         const status = autoState?.status || {};
+        if (autoDraft && autoDraft.source !== currentSource()) setAutoDirty(false);
         if (!settings) return;
+        // (a live update must not overwrite options the person has not saved yet)
+        if (autoDraft) {
+            renderAutoList();
+            return;
+        }
         if (elements.autoEnabled) elements.autoEnabled.checked = Boolean(autoConfigFor(currentSource()));
         if (elements.autoInterval) elements.autoInterval.value = String(settings.intervalMinutes || 60);
         const offPeak = settings.window?.follow === 'off-peak';
         if (elements.autoWindowEnabled) elements.autoWindowEnabled.checked = Boolean(settings.window) && !offPeak;
         if (elements.autoOffPeak) elements.autoOffPeak.checked = offPeak;
         if (elements.autoHoldManual) elements.autoHoldManual.checked = settings.holdManual === true;
-        setDisabled(elements.autoHoldManual, !settings.window);
         if (settings.window && !offPeak) {
             if (elements.autoStart) elements.autoStart.value = String(settings.window.startHour);
             if (elements.autoEnd) elements.autoEnd.value = String(settings.window.endHour);
         }
         if (elements.autoKeepRunning) elements.autoKeepRunning.checked = settings.keepRunning === true;
         if (elements.autoLogin) elements.autoLogin.checked = settings.openAtLogin === true;
-        for (const control of [elements.autoStart, elements.autoEnd]) setDisabled(control, !settings.window || offPeak);
+        syncAutoWindowControls();
         setDisabled(elements.autoCheckNow, !settings.enabled || status.checking === true);
         renderAutoList();
         renderAutoStatus();
@@ -2304,6 +2369,12 @@ function createFootageConverterController(options = {}) {
     // showing it again reads the status at once and starts the poll again.
     let autoReady = false;
     let autoPaused = false;
+    let startupFailureShown = false;
+    function showStartupFailure(error) {
+        if (startupFailureShown) return;
+        startupFailureShown = true;
+        notify(describeError(error), { type: 'error', timeoutMs: 0, dismissible: true });
+    }
     function startAutoPoll() {
         if (autoTimer || autoPaused || !autoReady) return;
         autoTimer = setInterval(() => { void refreshAuto(); }, options.autoPollMs || 30_000);
@@ -2317,9 +2388,12 @@ function createFootageConverterController(options = {}) {
         if (typeof api.getConverterAuto !== 'function') return;
         try {
             autoState = unwrap(await api.getConverterAuto());
+            startupFailureShown = false;
             if (pauseWords?.fresh(snapshot, autoState)) renderPausedLine();
             renderAuto();
-        } catch (_) { /* automatic conversion unavailable */ }
+        } catch (error) {
+            if (error?.code === 'CONVERTER_FAILED') showStartupFailure(error);
+        }
     }
 
     function hourValue(control, fallback) {
@@ -2328,7 +2402,7 @@ function createFootageConverterController(options = {}) {
     }
 
     async function saveAuto({ scheduleOnly = false } = {}) {
-        if (typeof api.setConverterAuto !== 'function') return;
+        if (typeof api.setConverterAuto !== 'function') return false;
         const enabled = scheduleOnly ? autoConfigs().length > 0 : elements.autoEnabled?.checked === true;
         try {
             const windowOn = elements.autoWindowEnabled?.checked === true;
@@ -2353,9 +2427,10 @@ function createFootageConverterController(options = {}) {
         } catch (error) {
             notify(describeError(error), { type: 'error' });
             await refreshAuto();
-            return;
+            return false;
         }
         renderAuto();
+        return true;
     }
 
     async function checkAutoNow() {
@@ -2374,6 +2449,7 @@ function createFootageConverterController(options = {}) {
             const chosen = unwrap(await api.chooseConverterFolder(purpose, field?.value || undefined));
             if (chosen && field) {
                 field.value = chosen;
+                if (purpose === 'source') renderAuto();
                 updateOutputMode();
             }
         } catch (error) {
@@ -2388,7 +2464,8 @@ function createFootageConverterController(options = {}) {
         const includedGroups = elements.groupOptions
             .filter((entry) => entry.checked)
             .map((entry) => entry.dataset?.converterGroup)
-            .filter((group) => GROUPS.includes(group));
+            // (Other: clips in no Tesla clip folder, converted only when chosen)
+            .filter((group) => GROUPS.includes(group) || group === 'OtherClips');
         if (!sourceRoot) throw apiError('SOURCE_REQUIRED');
         if (includedGroups.length === 0) throw apiError('GROUP_REQUIRED');
         if (outputMode === 'separate' && !destinationRoot) throw apiError('DESTINATION_REQUIRED');
@@ -2425,6 +2502,7 @@ function createFootageConverterController(options = {}) {
 
     function describeError(error) {
         const labels = {
+            CONVERTER_STARTING: ['errorConverterStarting', 'The Encoder is still starting. Try again in a moment.'],
             SOURCE_REQUIRED: ['errorSourceRequired', 'Choose a source folder before starting.'],
             DESTINATION_REQUIRED: ['errorDestinationRequired', 'Choose a destination folder for separate output.'],
             BITRATE_INVALID: ['errorBitrateInvalid', 'Enter a bitrate between 0.25 and 100 Mbps.'],
@@ -2439,6 +2517,10 @@ function createFootageConverterController(options = {}) {
             LANES_TOO_MANY: ['errorLanesTooMany', 'Up to {max} conversions at once in total.'],
             INVALID_LANES: ['errorInvalidLanes', "These GPU settings can't be used. Reload the page and set them again."]
         };
+        if (error?.code === 'CONVERTER_FAILED') {
+            const reason = error.message && error.message !== error.code ? error.message.replace(/\.$/, '') : 'Check the server log for details';
+            return message('errorConverterFailed', "The Encoder couldn't start: {reason}. Fix the problem, then restart the container.", { reason });
+        }
         if (error?.code === 'DEVICE_UNSUPPORTED') {
             const codec = error.details?.codec || selectedCodec();
             return message('errorDeviceUnsupported', "{device} can't encode {codec}. Set it to Off or pick another codec.", {
@@ -2447,6 +2529,8 @@ function createFootageConverterController(options = {}) {
             });
         }
         if (error?.code === 'LANES_TOO_MANY') return message(...labels.LANES_TOO_MANY, { max: MAX_CONCURRENCY });
+        if (error?.code === 'NETWORK_ERROR') return message('errorNetwork', "Couldn't reach Sentry Manager. If the browser warned about this site's certificate, reload the page and continue past it, or install the certificate authority from Settings › Security & HTTPS.");
+        if (error?.code === 'HTTP_ERROR') return message('errorHttp', 'Sentry Manager answered {status}. Try again; if it keeps happening, look in Health › Logs.', { status: error.status || '?' });
         return labels[error?.code]
             ? message(...labels[error.code])
             : message('errorActionFailed', 'Converter action failed: {code}', { code: words(error?.code || 'OPERATION_FAILED') });
@@ -2637,14 +2721,18 @@ function createFootageConverterController(options = {}) {
         // Fixed hours and off-peak are one choice or the other
         elements.autoWindowEnabled?.addEventListener?.('change', () => {
             if (elements.autoWindowEnabled.checked && elements.autoOffPeak) elements.autoOffPeak.checked = false;
+            syncAutoWindowControls();
         });
         elements.autoOffPeak?.addEventListener?.('change', () => {
             if (elements.autoOffPeak.checked && elements.autoWindowEnabled) elements.autoWindowEnabled.checked = false;
+            syncAutoWindowControls();
         });
         for (const control of [elements.autoEnabled, elements.autoInterval, elements.autoWindowEnabled, elements.autoOffPeak,
             elements.autoHoldManual, elements.autoStart, elements.autoEnd, elements.autoKeepRunning, elements.autoLogin]) {
-            control?.addEventListener?.('change', () => saveAuto({ scheduleOnly: control !== elements.autoEnabled }));
+            control?.addEventListener?.('change', () => setAutoDirty(true, control === elements.autoEnabled));
         }
+        elements.autoSave?.addEventListener?.('click', () => saveAutoChanges());
+        elements.autoDiscard?.addEventListener?.('click', () => { setAutoDirty(false); refreshAuto(); });
         elements.autoCheckNow?.addEventListener?.('click', () => checkAutoNow());
         // another vehicle chosen: its own automatic setting
         // (also when the vehicles' names arrive: the Start note names the running one)
@@ -2681,7 +2769,8 @@ function createFootageConverterController(options = {}) {
             if (current) applySnapshot(current, current.revision);
             else render();
         } catch (error) {
-            notify(describeError(error), { type: 'error' });
+            if (error?.code === 'CONVERTER_FAILED') showStartupFailure(error);
+            else notify(describeError(error), { type: 'error' });
             render();
         }
         return controller;

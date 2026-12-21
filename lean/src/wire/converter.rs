@@ -9,8 +9,9 @@ use super::Server;
 use crate::converter::ctx::ConverterCtx;
 use crate::converter::ipc::Bridge;
 use crate::converter::runtime::{Converter, RuntimeOptions};
+use crate::converter::service::ClipCounts;
 use crate::core::db::{JobUpdate, NewJob, NewNotification};
-use crate::core::http::{error_json, ApiRaw, Res};
+use crate::core::http::{error_json, send_json, ApiRaw, Res};
 use crate::core::{Ctx as CoreCtx, HttpError, Reply};
 use axum::body::Body;
 use serde_json::{json, Map, Value};
@@ -31,8 +32,6 @@ pub struct Conv {
     /// convertStats.js: the heartbeat's conversion speed per device
     pub convert_stats: crate::converter::stats::ConvertStats,
     streams: Mutex<usize>,
-    /// jobId -> the Activity line last written (mirrorConverterJob's mirroredLines)
-    lines: Mutex<HashMap<i64, String>>,
     /// the jobs the converter knows: id -> state
     pub jobs: Mutex<HashMap<String, String>>,
     /// index.js converterJobs: each job's latest snapshot, slim (slimJob: its counts without its clips)
@@ -65,6 +64,7 @@ pub struct CoreConverter {
 impl Conv {
     /// converterHost stop(): the lifecycle's beforeQuit
     pub fn stop(&self) {
+        if let Some(p) = self.bridge.previews() { p.shutdown(); }
         self.host.stop();
     }
     /// a conversion runs now (encoderStats.js RUNNING)
@@ -75,12 +75,18 @@ impl Conv {
     pub fn active_external(&self) -> Vec<String> {
         self.jobs.lock().unwrap().iter().filter(|(_, st)| ACTIVE.contains(&st.as_str())).map(|(id, _)| format!("converter:{id}")).collect()
     }
+    /// the conversions under way by their Activity external id, with the job's state
+    pub fn external_states(&self) -> HashMap<String, String> {
+        self.jobs.lock().unwrap().iter().filter(|(_, st)| ACTIVE.contains(&st.as_str())).map(|(id, st)| (format!("converter:{id}"), st.clone())).collect()
+    }
     /// index.js busyPaths: the clips of active jobs in hand (`processing`), as absolute paths
-    pub fn busy_paths(&self) -> Vec<String> {
+    pub fn busy_paths(&self) -> Vec<String> { self.checked_busy_paths().unwrap_or_default() }
+
+    pub fn checked_busy_paths(&self) -> Result<Vec<String>,String> {
         let ids: Vec<String> = self.jobs.lock().unwrap().iter().filter(|(_, st)| ACTIVE.contains(&st.as_str())).map(|(id, _)| id.clone()).collect();
         let mut out = Vec::new();
         for id in ids {
-            let Ok(job) = self.runtime.service.get(&id) else { continue };
+            let job = self.runtime.service.get(&id).map_err(|_| "Encoder ownership could not be read.".to_string())?;
             let root = job["config"]["sourceRoot"].as_str().unwrap_or("").to_string();
             for it in job["items"].as_array().into_iter().flatten() {
                 if it["state"] == "processing" {
@@ -90,7 +96,7 @@ impl Conv {
                 }
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -158,12 +164,13 @@ struct OriginalsBin {
 }
 
 impl crate::converter::leftovers::OriginalsBin for OriginalsBin {
-    fn adopt_original(&self, backup: &std::path::Path, original: &std::path::Path, dev: u64, ino: u64) -> Result<String, String> {
+    fn adopt_original(&self, backup: &std::path::Path, original: &std::path::Path, dev: u64, ino: u64, verified_pair: &dyn Fn() -> bool) -> Result<String, String> {
         let s = self.srv.upgrade().ok_or("the server is stopping")?;
-        crate::footage::bin::adopt_original(s.app(), backup, original, dev, ino)
+        crate::footage::bin::adopt_original(s.app(), backup, original, dev, ino, verified_pair)
     }
-    fn holds(&self, original: &std::path::Path) -> bool {
-        self.srv.upgrade().is_some_and(|s| crate::footage::bin::holds_original(s.app(), original))
+    fn holds(&self, original: &std::path::Path) -> Result<bool, String> {
+        let s = self.srv.upgrade().ok_or("the server is stopping")?;
+        crate::footage::bin::holds_original(s.app(), original)
     }
 }
 
@@ -316,7 +323,8 @@ fn slim(s: &Value) -> Value {
     // (the fields but the clip list, in their order)
     let mut out: Map<String, Value> = m.iter().map(|(k, v)| (k.clone(), if k == "items" && items.is_some() { json!([]) } else { v.clone() })).collect();
     if let Some(items) = items {
-        slim_counts(&mut out, clip_counts(items.iter()));
+        let (kept, waiting, in_use) = crate::converter::service::kept_and_waiting(items);
+        slim_counts(&mut out, ClipCounts { videos: clip_counts(items.iter()), kept, waiting, in_use });
     }
     Value::Object(out)
 }
@@ -327,15 +335,19 @@ pub fn slim_snap(snap: &crate::converter::service::Snap) -> Value {
     out.insert("items".into(), json!([]));
     if !snap.is_empty() {
         // (each clip's tally was found when the clip was made: no field of every clip read again)
-        slim_counts(&mut out, snap.clip_tally());
+        slim_counts(&mut out, snap.clip_counts());
     }
     Value::Object(out)
 }
 
 /// the counts slim keeps of a job's clips (counts and job_progress of the full job)
-fn slim_counts(out: &mut Map<String, Value>, (converted, skipped, failed): (u64, u64, u64)) {
+fn slim_counts(out: &mut Map<String, Value>, counts: ClipCounts) {
+    let ClipCounts { videos: (converted, skipped, failed), kept, waiting, in_use } = counts;
     out.insert("itemCounts".into(), json!({ "converted": converted, "skipped": skipped, "failed": failed }));
     out.insert("progressClips".into(), json!(converted as f64));
+    if !kept.is_empty() { out.insert("itemKeptCounts".into(), json!(kept)); }
+    if in_use > 0 { out.insert("itemInUseCount".into(), json!(in_use)); }
+    if waiting > 0 { out.insert("itemFolderWaitCount".into(), json!(waiting)); }
 }
 
 /// What index.js does with each job snapshot: the savings and the stats' job mark (ops), and,
@@ -350,9 +362,11 @@ fn on_snapshot(srv: &Server, conv: &Conv, s: &Value, live: bool, clips: Option<&
     let found = try_vehicle_of(srv, src);
     // (a job's live snapshots one at a time, the newest wins: the service can deliver an older
     // one after a newer one; each job by itself)
-    let rev = live.then(|| job_rev(&conv.revs, id));
-    let mut last = rev.as_ref().map(|r| r.lock().unwrap_or_else(|p| p.into_inner()));
-    if last.as_mut().is_some_and(|last| !take_newer(last, s)) {
+    let rev = job_rev(&conv.revs, id);
+    let mut last = rev.lock().unwrap_or_else(|p| p.into_inner());
+    // A summary listed at startup can arrive after a live snapshot of the same revision.
+    // Keep the live reasons and never reopen an older accounting mark.
+    if !take_newer(&mut last, s, live) {
         return;
     }
     let st = s["state"].as_str().unwrap_or("");
@@ -383,12 +397,13 @@ fn on_snapshot(srv: &Server, conv: &Conv, s: &Value, live: bool, clips: Option<&
     } else {
         conv.snaps.lock().unwrap().entry(id.to_string()).or_insert_with(|| slim(s));
     }
+    conv.snaps.lock().unwrap().insert(id.to_string(), slim(s));
 }
 
 /// Whether live snapshot `s` of a job is not older than its newest taken in, `last` (kept as the newest)
-fn take_newer(last: &mut Option<i64>, s: &Value) -> bool {
-    let Some(r) = s["revision"].as_i64() else { return true };
-    if last.is_some_and(|last| last > r) {
+fn take_newer(last: &mut Option<i64>, s: &Value, live: bool) -> bool {
+    let Some(r) = s["revision"].as_i64() else { return live || last.is_none() };
+    if last.is_some_and(|last| last > r || (!live && last == r)) {
         return false;
     }
     *last = Some(r);
@@ -429,7 +444,11 @@ pub fn settle(srv: &Server, conv: &Conv) -> usize {
         match snap {
             Some(s) if ACTIVE.contains(&s["state"].as_str().unwrap_or("")) => continue,
             Some(s) => {
+                // Only a still-running Activity row needs its final detail after a restart.
+                // The cached summary has no clip reasons. Use the manifest if it is available.
+                let s = conv.runtime.service.get_snap(id).map(|snap| slim_snap(&snap)).unwrap_or(s);
                 let st = s["state"].as_str().unwrap_or("").to_string();
+                if ACTIVE.contains(&st.as_str()) { continue; }
                 let src = source(&s);
                 if looked.as_deref() != Some(src.as_str()) {
                     // (its snapshot came since the vehicle was looked up: settled on a later call)
@@ -451,6 +470,52 @@ pub fn settle(srv: &Server, conv: &Conv) -> usize {
         state.log.info(format!("Jobs: {n} conversion row(s) the converter no longer runs were settled"));
     }
     n
+}
+
+/// Keep reason counts alongside the original Activity detail so each UI can format it.
+fn activity_result(s: &Value, previous: &Value, energy: Option<Value>) -> Value {
+    let mut result = previous.as_object().cloned().unwrap_or_default();
+    result.remove("itemKeptCounts");
+    result.remove("itemFolderWaitCount");
+    result.remove("itemInUseCount");
+    if let Some(items) = s["items"].as_array().filter(|a| !a.is_empty()) {
+        let (kept, waiting, in_use) = crate::converter::service::kept_and_waiting(items);
+        if in_use > 0 { result.insert("itemInUseCount".into(), json!(in_use)); }
+        if !kept.is_empty() { result.insert("itemKeptCounts".into(), json!(kept)); }
+        if waiting > 0 { result.insert("itemFolderWaitCount".into(), json!(waiting)); }
+    } else {
+        for k in ["itemKeptCounts", "itemFolderWaitCount", "itemInUseCount"] {
+            if let Some(v) = s.get(k) { result.insert(k.into(), v.clone()); }
+        }
+    }
+    if let Some(e) = energy { result.insert("energy".into(), e); }
+    if result.is_empty() { Value::Null } else { Value::Object(result) }
+}
+
+#[cfg(test)]
+#[test]
+fn run_summary_activity_keeps_folder_waits_and_originals_distinct() {
+    let snapshot = json!({"items":[
+        {"kind":"asset","state":"skipped","resultCode":"asset-retained"},
+        {"kind":"video","state":"skipped","resultCode":"already-converted"},
+        {"kind":"video","state":"skipped","resultCode":"auto-deferred"},
+        {"kind":"video","state":"completed","resultCode":"converted"},
+        {"kind":"video","state":"completed","resultCode":"no-savings","eligibleVideo":false},
+        {"kind":"video","state":"skipped","resultCode":"too-short"},
+        {"kind":"video","state":"skipped","resultCode":"folder-not-writable"},
+        {"kind":"video","state":"failed","resultCode":"encode-failed"}
+    ],"counters":{"savedBytes":123}});
+    assert_eq!(counts(&snapshot), (1, 4, 1));
+    let energy = json!({"wh": 14});
+    let result = activity_result(&snapshot, &Value::Null, Some(energy.clone()));
+    assert_eq!(result, json!({"itemKeptCounts":{"too-short":1,"no-savings":1}, "itemFolderWaitCount":1, "energy":energy}));
+    let mut resumed = snapshot;
+    resumed["items"][6]["resultCode"] = json!("already-converted");
+    assert_eq!(counts(&resumed), (1, 4, 1));
+    assert_eq!(activity_result(&resumed, &result, None), json!({"itemKeptCounts":{"too-short":1,"no-savings":1}, "energy":energy}));
+    let older = json!({"items":[], "itemCounts":{"converted":1,"skipped":8,"failed":0}});
+    assert_eq!(activity_result(&older, &Value::Null, None), Value::Null);
+    assert_eq!(activity_result(&older, &result, None), json!({"energy":energy}));
 }
 
 /// The clips an automatic conversion could not convert yet, per vehicle: { vehicle id: [clip] }.
@@ -607,7 +672,7 @@ fn fold_job_warnings(srv: &Server, conv: &Conv, jobs: &[Value]) -> Result<(), St
 
 /// index.js mirrorConverterJob: the job's line in Activity (jobs), its end, a notification for failed clips.
 #[allow(clippy::too_many_arguments)]
-fn mirror(srv: &Server, conv: &Conv, s: &Value, id: &str, st: &str, src: &str, v: Option<&crate::footage::vehicles::Vehicle>, clips: Option<&crate::converter::service::Snap>) {
+fn mirror(srv: &Server, _conv: &Conv, s: &Value, id: &str, st: &str, src: &str, v: Option<&crate::footage::vehicles::Vehicle>, clips: Option<&crate::converter::service::Snap>) {
     let state = &srv.state;
     let external = format!("converter:{id}");
     let (ok, skipped, failed) = counts(s);
@@ -651,7 +716,8 @@ fn mirror(srv: &Server, conv: &Conv, s: &Value, id: &str, st: &str, src: &str, v
         if let Err(e) = state.db.set_job_idle(job.id, idle_ms(s, job.started_at, crate::core::db::now_ms())) {
             return failed_row("finished", e);
         }
-        if let Err(e) = state.jobs.finish(job.id, Some(status), Some(detail), energy.map(|e| json!({ "energy": e }))) {
+            let result = activity_result(s, &job.result, energy);
+        if let Err(e) = state.jobs.finish(job.id, Some(status), Some(detail), (result != job.result).then_some(result)) {
             return failed_row("finished", e);
         }
         // (a vehicle's automatic jobs try the same clip again: one warning for them all, over once
@@ -690,26 +756,18 @@ fn mirror(srv: &Server, conv: &Conv, s: &Value, id: &str, st: &str, src: &str, v
         // (the same job running again, after Retry failed: its row is under way once more, and
         // its next end is told again)
         let line = format!("{st}: {detail}");
-        if let Err(e) = state.jobs.update(job.id, JobUpdate { status: Some("running".into()), detail: Some(line.clone()), reopen: true, ..Default::default() }) {
+        if let Err(e) = state.jobs.update(job.id, JobUpdate { status: Some("running".into()), detail: Some(line), result: Some(activity_result(s, &job.result, None)), reopen: true, ..Default::default() }) {
             failed_row("reopened", e);
-        } else {
-            conv.lines.lock().unwrap().insert(job.id, line);
         }
     } else if !terminal {
         let line = format!("{st}: {detail}");
-        let mut lines = conv.lines.lock().unwrap();
-        if lines.get(&job.id) != Some(&line) {
-            lines.insert(job.id, line.clone());
-            drop(lines);
-            if let Err(e) = state.jobs.update(job.id, JobUpdate { detail: Some(line), ..Default::default() }) {
-                // (written again with the next snapshot)
-                conv.lines.lock().unwrap().remove(&job.id);
+        let result = activity_result(s, &job.result, None);
+        let changed_result = (result != job.result).then_some(result);
+        if job.detail.as_ref() != Some(&line) || changed_result.is_some() {
+            if let Err(e) = state.jobs.update(job.id, JobUpdate { detail: Some(line), result: changed_result, ..Default::default() }) {
                 failed_row("updated", e);
             }
         }
-    }
-    if terminal {
-        conv.lines.lock().unwrap().remove(&job.id);
     }
 }
 
@@ -798,12 +856,33 @@ fn to_logger(log: crate::core::log::Scope) -> impl Fn(crate::converter::say::Lev
     }
 }
 
-/// The converter as converterHost.js starts it, on its own thread (open, then start with its
-/// recovery, up to 5 attempts 2 s apart); until it is up, its routes answer as Node does while
-/// the converter starts. Then the bridge (with devices, automatic conversion, the benchmark),
-/// the snapshots to Activity and ops, the conversion speed samples, and the jobs listed.
+/// Only the first line of the startup error belongs in the UI. Scrub before
+/// shortening so credentials cannot be split in the middle and escape redaction.
+fn startup_reason(message: &str) -> String {
+    let clean = crate::ops::reports::scrub::strip_secret_text(message);
+    let line = clean.trim().lines().next().unwrap_or_default();
+    let text: String = line.chars().take(300).map(|c| if c.is_control() || c.is_whitespace() { ' ' } else { c }).collect();
+    if text.trim().is_empty() { "Check the server log for details".into() } else { text.trim().to_owned() }
+}
+
+fn failed(srv: &Server, message: &str) {
+    let reason = startup_reason(message);
+    if srv.converter.set(Err(reason.clone())).is_ok() {
+        if let Some(ops) = srv.ops() {
+            ops.health.converter_failed(&reason);
+        }
+        srv.state.logger.scope("converter").error(format!("Converter did not start: {reason}"));
+    }
+}
+
+/// Open the converter and recover unfinished jobs on its own thread.
 pub fn spawn(srv: &Arc<Server>) {
-    // (first: what the converter says while it opens and recovers its jobs is logged too)
+    if let Err(e) = spawn_with_delay(srv, std::time::Duration::from_secs(2)) {
+        failed(srv, &format!("Could not start the Encoder thread: {e}"));
+    }
+}
+
+fn spawn_with_delay(srv: &Arc<Server>, delay: std::time::Duration) -> std::io::Result<std::thread::JoinHandle<()>> {
     crate::converter::say::connect(to_logger(srv.state.logger.scope("converter")));
     let s = srv.clone();
     std::thread::Builder::new()
@@ -826,8 +905,17 @@ pub fn spawn(srv: &Arc<Server>) {
                 o.before_replace_original = s.arrival().map(|a| a.before_replace_fn());
                 // clips Sentry USB is still copying are held back (sentryUsb.holds)
                 let w = Arc::downgrade(&s);
+                // and clips of a recording protected in Footage are never converted
                 o.hold_discovered = Some(Arc::new(move |_config: &Value, discovered: &Value| {
-                    w.upgrade().is_some_and(|srv| super::arrival::holds(&srv, discovered["sourcePath"].as_str().unwrap_or("")))
+                    let path = discovered["sourcePath"].as_str().unwrap_or("");
+                    w.upgrade().is_none_or(|srv| super::arrival::holds(&srv, path) || protected_clip(srv.app(), path))
+                }));
+                let w = Arc::downgrade(&s);
+                o.swap_gate = Some(Arc::new(move |item: &Value, f: &mut dyn FnMut()| {
+                    let path = item["sourcePath"].as_str().unwrap_or("");
+                    if let Some(srv) = w.upgrade() {
+                        with_clip_gate(srv.app(), path, f);
+                    }
                 }));
                 // a helper server being benchmarked: no automatic conversion starts or resumes meanwhile
                 let w = Arc::downgrade(&s);
@@ -835,6 +923,7 @@ pub fn spawn(srv: &Arc<Server>) {
                 o.power_meter = Some(meter.clone());
                 o.originals_bin = Some(Arc::new(OriginalsBin { srv: Arc::downgrade(&s) }));
                 o.is_cheap_now = Some(cheap_now(st.db.clone(), st.logger.scope("converter")));
+                o.too_hot = Some(Arc::new(CpuHeat::from_env()).hook());
                 let w = Arc::downgrade(&s);
                 o.read_only = Some(Arc::new(move |root: &str| w.upgrade().is_some_and(|srv| source_read_only(&srv, root))));
                 let (w, unkept) = (Arc::downgrade(&s), crate::core::db::LogOnce::default());
@@ -866,16 +955,20 @@ pub fn spawn(srv: &Arc<Server>) {
                 Converter::open(o)
             };
             let host = crate::converter::host::Host::default();
-            let runtime = match host.start(&open, &*ctx, 5, std::time::Duration::from_secs(2)) {
+            let runtime = match host.start(&open, &*ctx, 5, delay) {
                 Ok(r) => r,
                 Err(e) => {
-                    st.logger.scope("converter").error(format!("Converter did not start: {e}"));
+                    failed(&s, if e.message.trim().is_empty() { &e.code } else { &e.message });
                     return;
                 }
             };
             let caps = crate::converter::ipc::capabilities(&runtime.staging.capabilities());
-            let bridge = Bridge::new(Arc::new(runtime.service.clone()), ctx, caps);
+            let bridge = Bridge::new(Arc::new(runtime.service.clone()), ctx.clone(), caps);
             bridge.mount_runtime(&runtime);
+            match super::converter_preview::mount(&s, &runtime, ctx, &bridge) {
+                Ok(p) => bridge.mount_previews(p),
+                Err(e) => st.logger.scope("converter").error(format!("Previews did not start: {e}")),
+            }
             // (the conversion speed notes: best effort, each failure logged; a failed read is not written over)
             let (get_db, set_db) = (st.db.clone(), st.db.clone());
             let (get_log, set_log) = (st.logger.scope("converter"), st.logger.scope("converter"));
@@ -899,7 +992,6 @@ pub fn spawn(srv: &Arc<Server>) {
                 bridge,
                 convert_stats: stats,
                 streams: Mutex::new(0),
-                lines: Mutex::new(HashMap::new()),
                 jobs: Mutex::new(HashMap::new()),
                 snaps: Mutex::new(HashMap::new()),
                 listed: std::sync::atomic::AtomicBool::new(false),
@@ -922,7 +1014,7 @@ pub fn spawn(srv: &Arc<Server>) {
                     }
                 }
             }));
-            let _ = s.converter.set(conv.clone());
+            let _ = s.converter.set(Ok(conv.clone()));
             // jobs from before a restart (a paused one still owns its clips); only a list that
             // loaded settles rows (a failed one would end them all)
             if let Ok(list) = conv.runtime.service.list_summaries() {
@@ -939,21 +1031,341 @@ pub fn spawn(srv: &Arc<Server>) {
                 conv.runtime.service.tidy_old_jobs();
             }
         })
-        .ok();
+}
+
+/// The CPU's heat as conversion sees it: a clip does not start at `limit` °C or more, and
+/// once held back none starts again until the CPU is below `limit - COOL_MARGIN`.
+/// CONVERT_MAX_CPU_TEMP sets the limit (0 turns it off); 95 °C by default, just under where
+/// desktop CPUs throttle themselves, so a PC that runs warm keeps converting at full speed.
+struct CpuHeat {
+    limit: f64,
+    /// while held back: the last reading, and how many checks in a row could not read one
+    hot: Mutex<Option<(f64, u32)>>,
+}
+
+const COOL_MARGIN: f64 = 7.0;
+
+impl CpuHeat {
+    fn from_env() -> CpuHeat {
+        let limit = std::env::var("CONVERT_MAX_CPU_TEMP").ok().and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(95.0);
+        CpuHeat { limit, hot: Mutex::new(None) }
+    }
+
+    fn hook(self: Arc<Self>) -> Arc<dyn Fn() -> Option<f64> + Send + Sync> {
+        Arc::new(move || self.held_back_reading(|| cpu_temp_c(std::path::Path::new("/sys"))))
+    }
+
+    /// Some(°C) while clips are held back. A temperature that can't be read holds nothing
+    /// back, except for a minute while already held (a missed reading is not a cool CPU).
+    #[cfg(test)]
+    fn held_back(&self, temp: Option<f64>) -> Option<f64> {
+        self.held_back_reading(|| temp)
+    }
+
+    /// (the sensor is read inside the lock: a reading taken earlier never overrides a newer one)
+    fn held_back_reading(&self, read: impl FnOnce() -> Option<f64>) -> Option<f64> {
+        if self.limit <= 0.0 {
+            return None;
+        }
+        // (one decision at a time: two workers never both read "cool" from a stale flag)
+        let mut hot = self.hot.lock().unwrap_or_else(|p| p.into_inner());
+        let temp = read();
+        let resume_below = (self.limit - COOL_MARGIN).max(self.limit / 2.0);
+        *hot = match (temp, *hot) {
+            (Some(t), Some(_)) => (t >= resume_below).then_some((t, 0)),
+            (Some(t), None) => (t >= self.limit).then_some((t, 0)),
+            (None, Some((last, misses))) => (misses < 3).then_some((last, misses + 1)),
+            (None, None) => None,
+        };
+        hot.map(|(t, _)| t)
+    }
+}
+
+/// The hottest CPU sensor (coretemp, k10temp and the like), else the CPU thermal zone, in °C.
+fn cpu_temp_c(sys: &std::path::Path) -> Option<f64> {
+    let read = |p: std::path::PathBuf| std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse::<f64>().ok()).map(|m| m / 1000.0);
+    let mut best: Option<f64> = None;
+    for e in std::fs::read_dir(sys.join("class/hwmon")).into_iter().flatten().flatten() {
+        let name = std::fs::read_to_string(e.path().join("name")).unwrap_or_default();
+        if !matches!(name.trim(), "coretemp" | "k10temp" | "zenpower" | "cpu_thermal") {
+            continue;
+        }
+        for f in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
+            let n = f.file_name().to_string_lossy().to_string();
+            if n.starts_with("temp") && n.ends_with("_input") {
+                if let Some(t) = read(f.path()) {
+                    best = Some(best.map_or(t, |b: f64| b.max(t)));
+                }
+            }
+        }
+    }
+    best.or_else(|| {
+        std::fs::read_dir(sys.join("class/thermal")).into_iter().flatten().flatten()
+            .find(|z| std::fs::read_to_string(z.path().join("type")).is_ok_and(|t| t.contains("x86_pkg_temp") || t.contains("cpu")))
+            .and_then(|z| read(z.path().join("temp")))
+    })
+}
+
+#[cfg(test)]
+mod cpu_heat_tests {
+    use super::*;
+
+    #[test]
+    fn clips_wait_at_the_limit_and_start_again_once_cooler_by_the_margin() {
+        let h = CpuHeat { limit: 85.0, hot: Mutex::new(None) };
+        assert_eq!(h.held_back(Some(84.0)), None);
+        assert_eq!(h.held_back(Some(85.0)), Some(85.0));
+        assert_eq!(h.held_back(Some(80.0)), Some(80.0), "still too warm to start again");
+        assert_eq!(h.held_back(Some(77.9)), None);
+        assert_eq!(h.held_back(Some(84.9)), None);
+        assert_eq!(h.held_back(None), None, "an unreadable sensor holds nothing back");
+        assert_eq!(h.held_back(Some(90.0)), Some(90.0));
+        assert_eq!(h.held_back(None), Some(90.0), "a missed reading while hot is not a cool CPU");
+        assert_eq!(h.held_back(None), Some(90.0));
+        assert_eq!(h.held_back(None), Some(90.0));
+        assert_eq!(h.held_back(None), None, "a sensor gone for a minute holds nothing back");
+        let low = CpuHeat { limit: 6.0, hot: Mutex::new(None) };
+        assert_eq!(low.held_back(Some(6.0)), Some(6.0));
+        assert_eq!(low.held_back(Some(2.9)), None, "a limit under the margin still resumes");
+        let off = CpuHeat { limit: 0.0, hot: Mutex::new(None) };
+        assert_eq!(off.held_back(Some(99.0)), None);
+    }
+
+    #[test]
+    fn a_saved_or_sentry_clip_belongs_to_its_event_folder() {
+        assert_eq!(event_folder("SentryClips/2026-11-25_15-31-19/2026-11-25_15-27-11-front.mp4"), Some("SentryClips/2026-11-25_15-31-19"));
+        assert_eq!(event_folder("SavedClips/2026-01-07_14-44-52/event.json"), Some("SavedClips/2026-01-07_14-44-52"));
+        assert_eq!(event_folder("RecentClips/2026-12-01/2026-12-01_13-55-11-front.mp4"), None, "a Recent day is not one recording");
+        assert_eq!(event_folder("SentryClips/loose.mp4"), None);
+        assert_eq!(event_folder("Imported/2026-01-14_15-52-41/a.mp4"), None);
+        assert_eq!(event_folder("TeslaCam/SavedClips/2026-11-10_06-00-00/2026-11-10_05-59-00-back.mp4"), Some("TeslaCam/SavedClips/2026-11-10_06-00-00"));
+        assert_eq!(event_folder("TeslaCam/sentryclips/2026-11-10_06-00-00/a.mp4"), Some("TeslaCam/sentryclips/2026-11-10_06-00-00"));
+        assert_eq!(event_folder("TeslaCam/SavedClips/loose.mp4"), None);
+    }
+
+    #[test]
+    fn the_hottest_cpu_sensor_is_read() {
+        let d = crate::converter::testutil::tempdir().unwrap();
+        let chip = d.path().join("class/hwmon/hwmon3");
+        std::fs::create_dir_all(&chip).unwrap();
+        std::fs::write(chip.join("name"), "coretemp\n").unwrap();
+        std::fs::write(chip.join("temp1_input"), "71000\n").unwrap();
+        std::fs::write(chip.join("temp2_input"), "88000\n").unwrap();
+        let nvme = d.path().join("class/hwmon/hwmon1");
+        std::fs::create_dir_all(&nvme).unwrap();
+        std::fs::write(nvme.join("name"), "nvme\n").unwrap();
+        std::fs::write(nvme.join("temp1_input"), "95000\n").unwrap();
+        assert_eq!(cpu_temp_c(d.path()), Some(88.0));
+    }
+}
+
+fn clip_owner(app: &crate::app::App, path: &str) -> Result<Option<(crate::app::Vehicle, PathBuf)>, ()> {
+    if path.is_empty() { return Err(()); }
+    let vehicles = &app.vehicles;
+    let list = vehicles.try_list().map_err(|_| ())?;
+    crate::footage::vehicles::vehicle_root_or_unknown(list, std::path::Path::new(path), |v| {
+        vehicles.share(&v.id).is_none_or(|share| share.is_healthy())
+    }).map_err(|_| ())
+}
+
+fn with_clip_gate(app: &crate::app::App, path: &str, f: &mut dyn FnMut()) {
+    match clip_owner(app, path) {
+        Ok(Some((vehicle, _))) => {
+            let gate = app.footage.protect_gate(&vehicle.id);
+            let _shared = gate.read().unwrap_or_else(|e| e.into_inner());
+            f();
+        }
+        Ok(None) => f(),
+        Err(()) => {} // the service keeps the original when the swap callback does not run
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn unreadable_vehicle_ownership_holds_the_clip_and_the_swap_until_retry() {
+    let c = crate::footage::testing::on_core("converter-protection");
+    let path = c.dir.join("footage/car/RecentClips/2024-01-01_12-00-00-front.mp4");
+    let abs = path.to_str().unwrap();
+    let admitted = || {
+        let mut ran = false;
+        with_clip_gate(&c.app, abs, &mut || ran = true);
+        (protected_clip(&c.app, abs), ran)
+    };
+    assert_eq!(admitted(), (false, true));
+    c.db.fail_setting_reads("vehicles");
+    assert!(c.app.vehicles.try_list().is_err());
+    assert_eq!(admitted(), (true, false), "an unknown owner cannot authorize the swap");
+    c.db.mend_reads();
+    assert_eq!(admitted(), (false, true));
+}
+
+/// A clip of a recording protected in Footage. A protection that can't be read holds the clip
+/// back too: the converter replaces originals, and protected footage stays as it is.
+fn protected_clip(app: &crate::app::App, abs: &str) -> bool {
+    let (v, root) = match clip_owner(app, abs) {
+        Ok(Some(found)) => found,
+        // not a vehicle's clip: nothing in Footage can protect it
+        Ok(None) => return false,
+        Err(_) => return true,
+    };
+    let real = crate::footage::safe_fs::resolve(std::path::Path::new(abs));
+    let Ok(rel) = real.strip_prefix(&root) else { return true };
+    let rel = rel.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+    let db = app.core.db();
+    db.is_protected(&v.id, &rel).unwrap_or(true) || event_folder(&rel).is_some_and(|dir| db.is_protected_under(&v.id, dir).unwrap_or(true))
+}
+
+/// The event folder of a Saved or Sentry clip (one recording, protected as a whole).
+/// The group folder may sit anywhere in the path (`TeslaCam/SavedClips/...`), as Footage reads it.
+fn event_folder(rel: &str) -> Option<&str> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let mut start = 0;
+    for (i, part) in parts.iter().enumerate() {
+        let group = part.eq_ignore_ascii_case("SavedClips") || part.eq_ignore_ascii_case("SentryClips");
+        // the group, then the event folder, then at least the clip's own name
+        if group && i + 2 < parts.len() {
+            return Some(&rel[..start + part.len() + 1 + parts[i + 1].len()]);
+        }
+        start += part.len() + 1;
+    }
+    None
 }
 
 /// POST /api/converter/invoke/:name
 pub fn invoke(srv: &Arc<Server>, c: &mut CoreCtx) -> Result<Reply, HttpError> {
-    let Some(conv) = srv.converter() else { return Ok(Reply::json(json!({ "ok": false, "error": { "code": "CONVERTER_STARTING" } }))) };
+    if c.method == "GET" || c.method == "HEAD" { return super::converter_preview::image(srv, c); }
+    let Some(conv) = srv.converter() else {
+        let error = match srv.converter_failure() {
+            Some(message) => json!({ "code": "CONVERTER_FAILED", "message": message }),
+            None => json!({ "code": "CONVERTER_STARTING" }),
+        };
+        return Ok(Reply::json(json!({ "ok": false, "error": error })));
+    };
     let name = c.params.get("name").cloned().unwrap_or_default();
     let client = c.headers.get("x-client-id").and_then(|v| v.to_str().ok()).map(String::from);
-    Ok(Reply::json(conv.bridge.invoke(&name, c.body.take(), client.as_deref())))
+    let out = conv.bridge.invoke(&name, c.body.take(), client.as_deref());
+    // every action a person takes (not the pages' status reads) and how it ended, for Health > Logs
+    if !is_status_read(&name) {
+        let result = if out["ok"] == true { "done" } else { out["error"]["code"].as_str().unwrap_or("failed") };
+        srv.state.logger.scope("converter").info(format!("Encoder action {name}: {result}"));
+    }
+    Ok(Reply::json(out))
+}
+
+/// The calls the Encoder and Activity pages repeat on their own to show the current state.
+fn is_status_read(name: &str) -> bool {
+    name.starts_with("get") || name.starts_with("preview") || name.ends_with("Progress") || name == "checkFolders" || name == "devices"
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use axum::http::Method;
+    use crate::core::{AppState, Config, Router};
+
+    #[test]
+    fn startup_reason_is_one_short_line_without_credentials() {
+        let text = startup_reason("  Cannot read smb://user:private@nas/share token=hidden \r\nother details");
+        assert!(text.starts_with("Cannot read smb://") && text.ends_with("[removed]"), "{text}");
+        assert!(!text.contains("private") && !text.contains("hidden"));
+        let text = startup_reason(&format!("{}password=hidden", "x ".repeat(145)));
+        assert!(!text.contains("hidden") && !text.ends_with("=h"));
+        assert_eq!(startup_reason(&"é".repeat(400)), "é".repeat(300));
+        assert!(!startup_reason(" \n ").is_empty());
+    }
+
+    #[tokio::test]
+    async fn routes_distinguish_starting_from_exhausted_retries() {
+        let dir = crate::converter::testutil::tempdir().unwrap();
+        let config = Config::from_map(HashMap::from([
+            ("DATA_PATH".into(), dir.path().display().to_string()), ("TLS_MODE".into(), "off".into()),
+            ("FFMPEG_PATH".into(), "/nonexistent/ffmpeg".into()), ("FFPROBE_PATH".into(), "/nonexistent/ffprobe".into()),
+        ]));
+        let state = AppState::open_with(config, crate::core::log::Logger::with("error", 100, true, None, 1)).unwrap();
+        let srv = crate::wire::build(state.clone(), &mut Router::new());
+        let ctx = |method, path: &str| CoreCtx {
+            state: state.clone(), method, raw_path: path.into(), path: path.into(), params: HashMap::new(),
+            query: HashMap::new(), raw_query: None, headers: Default::default(), body: None, user: Some("admin".into()),
+            conn: crate::core::http::ConnInfo { peer: None, encrypted: false, device: false }, client: "127.0.0.1".into(), secure: false,
+        };
+        let reason = "Could not read the saved conversion pauses";
+        let ops = srv.ops().unwrap();
+        let initial = ops.health.run(&*ops.ctx, None, false);
+        let encoder = |health: &Value| health["checks"].as_array().unwrap().iter().find(|c| c["id"] == "encoder").unwrap().clone();
+        assert_eq!(encoder(&initial)["status"], "warn");
+        for failed in [false, true] {
+            if failed {
+                // A real startup error with all five attempts, without the backoff waits.
+                let auto = dir.path().join("converter/converter-auto");
+                std::fs::create_dir_all(&auto).unwrap();
+                std::fs::write(auto.join("state.json"), "invalid").unwrap();
+                spawn_with_delay(&srv, std::time::Duration::ZERO).unwrap().join().unwrap();
+            }
+            let code = if failed { "CONVERTER_FAILED" } else { "CONVERTER_STARTING" };
+            let message = failed.then_some(reason);
+            let info = ops.ctx.converter();
+            assert!(!info.ready);
+            assert_eq!(info.error.as_deref(), Some(code));
+            assert_eq!(info.message.as_deref(), message);
+
+            let mut request = ctx(Method::POST, "/api/converter/invoke/getCurrent");
+            request.params.insert("name".into(), "getCurrent".into());
+            let Reply::Json(body, _) = invoke(&srv, &mut request).unwrap() else { panic!() };
+            let error = if failed { json!({ "code": code, "message": reason }) } else { json!({ "code": code }) };
+            assert_eq!(body, json!({ "ok": false, "error": error }));
+
+            let Reply::Raw(system) = crate::wire::ops::answer(&srv, &mut ctx(Method::GET, "/api/system")).unwrap() else { panic!() };
+            let system: Value = serde_json::from_slice(&axum::body::to_bytes(system.into_body(), 1 << 20).await.unwrap()).unwrap();
+            let status = &system["converter"];
+            assert_eq!(status["error"], code);
+            assert_eq!(status.get("message"), message.map(Value::from).as_ref());
+
+            let stream = events(srv.clone(), ApiRaw { ctx: ctx(Method::GET, "/api/converter/events"), body: Body::empty() }).await;
+            assert_eq!(stream.status(), 503);
+            let body: Value = serde_json::from_slice(&axum::body::to_bytes(stream.into_body(), 4096).await.unwrap()).unwrap();
+            if failed {
+                assert_eq!(body, json!({ "code": code, "message": reason, "error": reason }));
+                let cached = encoder(&ops.health.last().unwrap());
+                assert_eq!(cached["status"], "bad");
+                assert_eq!(cached["code"], code);
+                assert_eq!(cached["message"], reason);
+                assert!(cached["detail"].as_str().unwrap().contains(reason));
+                assert_eq!(cached, encoder(&ops.health.run(&*ops.ctx, None, false)));
+            } else {
+                assert_eq!(body, json!({ "error": "Converter is starting" }));
+            }
+        }
+    }
 }
 
 struct Stream {
     conv: Arc<Conv>,
     client: String,
     alive: Arc<std::sync::atomic::AtomicBool>,
+}
+
+// A slow browser reconnects and fetches current state instead of retaining the job's
+// history. Include the SSE/envelope overhead above the bridge's snapshot size limit.
+const EVENT_QUEUE_FRAMES: usize = 4;
+const MAX_EVENT_FRAME_BYTES: usize = crate::converter::ipc::MAX_SNAPSHOT_BYTES + 1024;
+
+#[cfg(test)]
+mod event_queue_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn slow_progress_client_is_disconnected_instead_of_queuing_forever() {
+        let (q, mut rx) = EventQueue::new(MAX_QUEUED_BYTES);
+        for _ in 0..EVENT_QUEUE_FRAMES {
+            assert!(q.push("progress"));
+        }
+        assert!(!q.push("one more"));
+        while rx.try_recv().is_ok() {}
+        assert_eq!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected));
+        assert!(!q.push("later"), "an overflowed connection stays closed");
+        let (q, _rx) = EventQueue::new(MAX_QUEUED_BYTES);
+        assert!(!q.push(&"x".repeat(MAX_EVENT_FRAME_BYTES + 1)));
+    }
 }
 
 impl Drop for Stream {
@@ -971,14 +1383,14 @@ const MAX_QUEUED_BYTES: usize = 8 * 1024 * 1024;
 /// still sent, then the stream ends and the page's EventSource reconnects for a fresh snapshot.
 #[derive(Clone)]
 struct EventQueue {
-    tx: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>>,
+    tx: Arc<Mutex<Option<tokio::sync::mpsc::Sender<String>>>>,
     queued: Arc<std::sync::atomic::AtomicUsize>,
     limit: usize,
 }
 
 impl EventQueue {
-    fn new(limit: usize) -> (EventQueue, tokio::sync::mpsc::UnboundedReceiver<String>) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    fn new(limit: usize) -> (EventQueue, tokio::sync::mpsc::Receiver<String>) {
+        let (tx, rx) = tokio::sync::mpsc::channel::<String>(EVENT_QUEUE_FRAMES);
         (EventQueue { tx: Arc::new(Mutex::new(Some(tx))), queued: Arc::new(std::sync::atomic::AtomicUsize::new(0)), limit }, rx)
     }
 
@@ -987,12 +1399,12 @@ impl EventQueue {
         use std::sync::atomic::Ordering::SeqCst;
         let mut tx = self.tx.lock().unwrap();
         let Some(t) = tx.as_ref() else { return false };
-        if self.queued.load(SeqCst).saturating_add(text.len()) > self.limit {
+        if text.len() > MAX_EVENT_FRAME_BYTES || self.queued.load(SeqCst).saturating_add(text.len()) > self.limit {
             *tx = None;
             return false;
         }
         self.queued.fetch_add(text.len(), SeqCst);
-        if t.send(text.to_string()).is_err() {
+        if t.try_send(text.to_string()).is_err() {
             *tx = None;
             return false;
         }
@@ -1037,7 +1449,12 @@ mod event_queue_tests {
 /// GET /api/converter/events?client=<id>: the live updates (Server-Sent Events).
 pub async fn events(srv: Arc<Server>, a: ApiRaw) -> Res {
     let accept = a.ctx.accept_encoding().to_string();
-    let Some(conv) = srv.converter().cloned() else { return error_json(503, "Converter is starting", None, &accept) };
+    let Some(conv) = srv.converter().cloned() else {
+        return match srv.converter_failure() {
+            Some(message) => send_json(503, &json!({ "error": message, "code": "CONVERTER_FAILED", "message": message }), &accept),
+            None => error_json(503, "Converter is starting", None, &accept),
+        };
+    };
     {
         let mut n = conv.streams.lock().unwrap();
         if *n >= MAX_STREAMS {
@@ -1266,13 +1683,15 @@ mod snapshot_order_tests {
     fn an_older_snapshot_delivered_late_is_dropped() {
         let (mut j, mut other) = (None, None);
         let snap = |r: i64| json!({ "id": "j", "state": if r < 9 { "verifying" } else { "completed" }, "revision": r });
-        assert!(take_newer(&mut j, &snap(8)));
-        assert!(take_newer(&mut j, &snap(9)), "the job's end");
-        assert!(!take_newer(&mut j, &snap(8)), "the delayed 'verifying' after the end: it would reopen the row");
-        assert!(take_newer(&mut j, &snap(9)), "the same revision again");
-        assert!(take_newer(&mut j, &snap(10)), "a retry runs it again");
-        assert!(take_newer(&mut other, &snap(1)), "each job by itself");
-        assert!(take_newer(&mut j, &json!({ "id": "j" })), "no revision: taken as before");
+        assert!(take_newer(&mut j, &snap(8), true));
+        assert!(take_newer(&mut j, &snap(9), true), "the job's end");
+        assert!(!take_newer(&mut j, &snap(8), true), "the delayed 'verifying' after the end: it would reopen the row");
+        assert!(take_newer(&mut j, &snap(9), true), "the same revision again");
+        assert!(!take_newer(&mut j, &snap(9), false), "a startup summary must not erase live clip reasons");
+        assert!(!take_newer(&mut j, &snap(8), false), "a late startup listing must not reopen a terminal job");
+        assert!(take_newer(&mut j, &snap(10), true), "a retry runs it again");
+        assert!(take_newer(&mut other, &snap(1), true), "each job by itself");
+        assert!(take_newer(&mut j, &json!({ "id": "j" }), true), "no revision: taken as before");
     }
 
     #[test]
@@ -1301,8 +1720,35 @@ mod slim_tests {
             out["items"] = json!([]);
             out["itemCounts"] = json!({ "converted": converted, "skipped": skipped, "failed": failed });
             out["progressClips"] = json!(clips);
+            let result = activity_result(s, &Value::Null, None);
+            for k in ["itemKeptCounts", "itemFolderWaitCount"] {
+                if let Some(v) = result.get(k) { out[k] = v.clone(); }
+            }
         }
         out
+    }
+
+    #[test]
+    fn run_summary_live_snap_carries_kept_and_waiting_reasons_into_activity() {
+        let mut job = jobs::job("kept-and-waiting", 600).to_value();
+        // Include a copied original and source defects late in the job.
+        job["items"][280]["resultCode"] = json!("no-savings");
+        job["items"][289]["resultCode"] = json!("source-missing-reference-frames");
+        job["items"][303]["resultCode"] = json!("source-mixed-video-settings");
+        job["items"][331]["resultCode"] = json!("source-unfinished-file");
+        let m = crate::converter::jobstore::normalize_manifest(&job).unwrap();
+        let full = jobs::reference_public_snapshot(&m);
+        let want = activity_result(&full, &Value::Null, None);
+        for code in ["no-savings", "source-missing-reference-frames", "source-mixed-video-settings", "source-unfinished-file"] {
+            assert_eq!(want["itemKeptCounts"][code], 1, "{code}");
+        }
+        assert!(want["itemKeptCounts"]["too-short"].as_u64().unwrap() > 0);
+        assert!(want["itemFolderWaitCount"].as_u64().unwrap() > 0);
+        let snap = slim_snap(&Snap::of(&m));
+        assert_eq!(snap["items"], json!([]));
+        assert_eq!(activity_result(&snap, &Value::Null, None), want);
+        assert_eq!(slim(&full), snap);
+        assert_eq!(slim(&snap), snap);
     }
 
     #[test]

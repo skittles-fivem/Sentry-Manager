@@ -6,6 +6,34 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): Try the Encoder on a few clips before you choose
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### New
+
+- In Sentry, the Encoder walks you through what to keep as recorded, how much to shrink the rest and when to run. Compare pictures and sizes from your own footage before you save. Expert still has the individual settings.
+- Keep the newest days as recorded. Check daily, weekly or monthly and catch up after the server was off. A speed test can help choose which devices to use.
+
+### Improved
+
+- The Encoder keeps working on folders it can write to. It groups the ones that need attention, shows how to fix them and checks again.
+- Before deleting for good, the Bin checks which files are still there. It tells you what was deleted and what needs another look, including on Unraid, FUSE and 9p shares.
+- Cleanup shows when recordings can be deleted for good and what the last run did. Watch-only accounts can see what is in the Bin without the restore and delete buttons.
+- Overview opens while Health is checking the drives. Activity counts speed indexing and shows when the Encoder is paused. The Bin explains why a recording has to stay.
+- Shorter explanations when adding a car, setting up security and choosing how to store recordings. Model and year appear when Screenmate CAN Bridge uploads are on. Check for updates again when the last answer is more than an hour old.
+- Folder checks do less work on network shares. The Encoder uses the same size names throughout and suggests a setting for the hardware it finds.
+
+### Fixed
+
+- Before replacing a clip, the Encoder checks what the share can do and which file is the original. An interrupted replacement can be picked up again, including on Unraid shares that span disks.
+- Clips the car did not finish, clips with missing pictures or a change of video settings and clips that would save no space can stay as recorded. Retry failed leaves those clips alone.
+- When the Encoder cannot start, the page gives the reason. A crash while encoding a clip can be told apart from pressing Cancel.
+- The Recycle Bin keeps track of every file in a recording, even if a move is interrupted or the files are on different disks. Put back what is missing without overwriting another file.
+- The Encoder leaves protected recordings and folders you did not choose alone. Replacing originals always uses full verification. A hot CPU can cool down before the next clip.
+- Pausing a conversion keeps it paused through a restart. Schedule changes wait for Save. The Encoder explains what went wrong when a change cannot be saved.
+- Exports can show car data from more H.265 recordings.
+
 ## Build 192: The list of days stays put
 
 _December 21, 2026_

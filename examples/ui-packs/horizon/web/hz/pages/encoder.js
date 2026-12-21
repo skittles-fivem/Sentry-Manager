@@ -2,7 +2,8 @@
 // conversion lanes are cylinders, and the job's progress is a lap counter.
 // Everything goes through /api/converter/invoke/* and /api/converter/events.
 import '/web/vehicleEncoding.js';
-import { clipFailureWhy } from '/web/clipFailure.js';
+import { readAfterStartup, recoveryText } from '/web/converterStatus.js';
+import { clipFailureWhy, withKeptOriginals } from '/web/clipFailure.js';
 import { resultText, errorWords } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
 import { autoWhy, checkedNow, keepWhy, pausedLine, freshPause } from '/web/autoStatus.js';
@@ -42,10 +43,15 @@ const WHY = {
   NETWORK_ERROR: 'The server cannot be reached.',
   TIMEOUT: 'The server took too long to answer.'
 };
-const why = (e) => (e?.code === 'DEVICE_UNSUPPORTED' && e.details ? `${e.details.device} cannot encode ${String(e.details.codec).toUpperCase()}. Set it to 0 or choose the other codec.` : WHY[e?.code] || errorWords(e?.code));
+function why(e) {
+  if (e?.code === 'CONVERTER_FAILED') return window.SentryVehicleEncoding.errorText(e);
+  if (e?.code === 'DEVICE_UNSUPPORTED' && e.details) return `${e.details.device} cannot encode ${String(e.details.codec).toUpperCase()}. Set it to 0 or choose the other codec.`;
+  return WHY[e?.code] || errorWords(e?.code);
+}
+
 // a refused read is not "the engine is off"
 const NOT_SHOWN = 'Only an admin can see the Encoder, and from outside only when the rules in Settings → Security allow it.';
-const readProblem = (err) => (/only watch|home network/i.test(String(err?.code || '')) ? NOT_SHOWN : err?.code === 'CONVERTER_STARTING' ? 'The converter is starting…' : 'What converts could not be read. Trying again when the server answers.');
+const readProblem = (err) => err?.code === 'CONVERTER_FAILED' ? window.SentryVehicleEncoding.errorText(err) : (/only watch|home network/i.test(String(err?.code || '')) ? NOT_SHOWN : err?.code === 'CONVERTER_STARTING' ? 'The converter is starting…' : 'What converts could not be read. Trying again when the server answers.');
 const must = (r) => {
   if (r?.ok) return r.value;
   throw Object.assign(new Error(why(r?.error)), { code: r?.error?.code });
@@ -54,8 +60,9 @@ const TONE = { encoding: 'cyan', discovering: 'mag', waiting: 'mag', staging: 'm
 const TACH = [60, 120, 240, 480, 960, 1920, 3840];
 
 export default {
-  async mount(el, { params, status }) {
+  async mount(el, { params, status, alive: isCurrent }) {
     let snap = null;
+    let startupError = null;
     let problem = ''; // why what converts cannot be shown
     let live = null;
     let enc = null;
@@ -80,6 +87,14 @@ export default {
     // be unsubscribing its channel, which must not silence this one
     const me = `${CLIENT}`.slice(0, 40) + '-' + Math.random().toString(36).slice(2, 10);
     const call = (name, payload) => conv(name, payload, me);
+    const c = await readAfterStartup(() => call('getCapabilities'), isCurrent, () => {
+      el.innerHTML = '<section class="ptitle hud"><h1 class="chrome">Encoder</h1><p role="status">The converter is starting…</p></section>';
+    });
+    if (!isCurrent()) return;
+    if (c.error?.code === 'CONVERTER_FAILED') {
+      el.innerHTML = `<section class="panel hud"><h1 class="chrome">Encoder ${pill('failed', 'red')}</h1><p role="alert">${h(why(c.error))}</p></section>`;
+      return;
+    }
     const v0 = car();
     const form = Object.assign({
       codec: 'h265', profileId: 'balanced', bitrateKbps: 4000, qualityLevel: 'balanced', keepOffTarget: false, keepLarger: false, outputMode: 'replace', verifyMode: 'quick',
@@ -158,6 +173,7 @@ export default {
         return [live?.waitingOnNode ? 'on a node / verify / save' : 'verify / save', 'mag'];
       }
       if (i.state === 'queued') return [snap?.state === 'discovering' ? 'found' : 'waiting', ''];
+      if (i.resultCode === 'source-unfinished-file') return ['kept as recorded', ''];
       if (i.state === 'completed' && i.offTarget) return [`kept off target · ${i.offTarget.savedPercent}% smaller (aimed for ${i.offTarget.targetPercent}%)`, 'org'];
       if (i.state === 'completed') return [i.kind === 'asset' || i.eligibleVideo === false ? 'copied' : 'done', 'grn'];
       if (i.state === 'failed') return [`failed: ${resultText(i.failure?.code || i.resultCode)}`, 'red'];
@@ -167,6 +183,13 @@ export default {
 
     // ---------- header ----------
     function drawHead() {
+      if (startupError) {
+        const failed = startupError.code === 'CONVERTER_FAILED';
+        setHtml($('#e-state'), pill(failed ? 'failed' : 'starting', failed ? 'red' : 'org'));
+        $('#e-sub').textContent = failed ? why(startupError) : 'The converter is starting…';
+        setHtml($('#e-acts'), '');
+        return;
+      }
       const s = snap;
       const name = s?.state || (problem ? 'not shown' : 'idle');
       setHtml($('#e-state'), pill(name.replace('_', ' '), TONE[name] || ''));
@@ -175,7 +198,14 @@ export default {
       $('#e-paused').hidden = !since;
       bus.emit('converter-state', s?.state || null);
       const jc = jobCar();
-      $('#e-sub').textContent = s ? `${jc?.name || s.config?.sourceRoot || ''} → ${String(s.config?.codec || '').toUpperCase()} · ${s.config?.outputMode === 'replace' ? 'replacing originals' : `copies in ${s.config?.destinationRoot}`} · verify ${s.config?.verifyMode || 'full'}${s.config?.autoConvert ? ' · automatic' : ''} · started ${stampFull(s.createdAt)} · job ${s.id.slice(0, 8)}` : problem || 'The engine is off. Fill in the tune-up sheet to start a conversion.';
+      $('#e-sub').textContent = s ? `${jc?.name || s.config?.sourceRoot || ''} → ${String(s.config?.codec || '').toUpperCase()} · ${s.config?.outputMode === 'replace' ? 'replacing originals' : `copies in ${s.config?.destinationRoot}`} · verify ${s.config?.outputMode === 'replace' ? 'full' : s.config?.verifyMode || 'full'}${s.config?.autoConvert ? ' · automatic' : ''} · started ${stampFull(s.createdAt)} · job ${s.id.slice(0, 8)}` : problem || 'The engine is off. Fill in the tune-up sheet to start a conversion.';
+      const recovery = recoveryText(s);
+      if (recovery) {
+        $('#e-acts').innerHTML = `<p role="status">${h(recovery)}</p>`;
+        $('#e-backup').replaceChildren();
+        delete $('#e-backup').dataset.html;
+        return;
+      }
       const a = [];
       const c = tally();
       if (s && RUNNING.has(s.state)) a.push(`<button class="btn" type="button" data-job="pause">${ico('pause')}Pause</button>`);
@@ -325,7 +355,7 @@ export default {
     // ---------- clips table ----------
     // a failed clip's reason (failure.detail), in plain words under its state
     const whyBox = (i) => {
-      const why = i.state === 'failed' ? clipFailureWhy(i.failure) : null;
+      const why = clipFailureWhy(i);
       return why ? `<div class="why">${h(why.plain)}${why.detail ? `<code>${h(why.detail)}</code>` : ''}</div>` : '';
     };
     function drawItems() {
@@ -395,7 +425,7 @@ export default {
           <div class="fld">Output${segs('outputMode', [['replace', 'Replace originals'], ['separate', 'Separate folder']], form.outputMode, 'Output')}${canReplace ? '' : '<span class="hint">Replacing is not possible on this share.</span>'}</div>
           <label class="fld" data-out="separate"${form.outputMode === 'separate' ? '' : ' hidden'}>Destination folder<input class="in mono" name="dest" value="${h(form.dest || defDest(veh))}" spellcheck="false" autocapitalize="none"><span class="hint">inside ${h(outRoots.join(', ') || 'the output folders')}</span></label>
           <label class="chk" data-out="replace"${form.outputMode === 'replace' ? '' : ' hidden'}><input type="checkbox" name="confirmReplace"> Replace each original once its copy is verified (a backup is kept until the swap succeeds)</label>
-          <div class="fld">Verify${segs('verifyMode', [['quick', 'Quick'], ['full', 'Full decode']], form.verifyMode, 'Verify')}<span class="hint">Telemetry is always compared frame by frame; Full also decodes every frame.</span></div>
+          <div class="fld">Verify${segs('verifyMode', [['quick', 'Quick'], ['full', 'Full decode']], form.outputMode === 'replace' ? 'full' : form.verifyMode, 'Verify')}<span class="hint">Telemetry is always compared frame by frame; Full also decodes every frame. Replacing originals always uses Full.</span></div>
           <div class="fld">Clip groups, in order<ol class="grouplist">${form.groupOrder.map((g, i) => `<li><label class="chk"><input type="checkbox" name="g-${g}"${form.groups.includes(g) ? ' checked' : ''}> ${h(g)}</label><span class="row"><button class="btn icon ghost" type="button" data-up="${g}" aria-label="Move ${g} up"${i ? '' : ' disabled'}>${ico('up')}</button><button class="btn icon ghost" type="button" data-down="${g}" aria-label="Move ${g} down"${i < 2 ? '' : ' disabled'}>${ico('down')}</button></span></li>`).join('')}</ol></div>
           ${multi ? `<div class="fld">Conversions at once per device${laneFields(devices, 'next', laneNext)}</div>`
             : `<label class="fld">Conversions at once<input class="in num" type="number" inputmode="numeric" name="concurrency" min="1" max="64" value="${h(form.concurrency)}"></label>`}
@@ -512,7 +542,7 @@ export default {
         includedGroups: form.groupOrder.filter((g) => form.groups.includes(g)),
         groupOrder: [...form.groupOrder],
         replacementConfirmed: form.outputMode === 'replace',
-        verifyMode: form.verifyMode
+        verifyMode: form.outputMode === 'replace' ? 'full' : form.verifyMode
       };
       if (devices.length > 1) {
         const lanes = devices.map((d) => ({ device: d.id, concurrency: Math.max(0, Math.min(64, laneNext(d))) })).filter((l) => l.concurrency > 0);
@@ -651,7 +681,7 @@ export default {
       if (!s || !s.id) return;
       if (snap && s.id === snap.id && !force && Number.isSafeInteger(s.revision) && s.revision < rev) return;
       if (snap && s.id === snap.id && !s.items && snap.items) s = { ...snap, ...s, items: snap.items, pause: s.pause };
-      snap = s;
+      snap = withKeptOriginals(s);
       rev = s.revision ?? rev;
     }
     let queued = false;
@@ -675,6 +705,8 @@ export default {
     }
     async function refresh() {
       const r = await call('getCurrent');
+      if (!isCurrent()) return;
+      startupError = ['CONVERTER_FAILED', 'CONVERTER_STARTING'].includes(r.error?.code) ? r.error : null;
       if (r.ok) { if (r.value) take(r.value, true); else snap = null; problem = ''; } else problem = readProblem(r.error);
       drawAll();
     }
@@ -730,7 +762,7 @@ export default {
     const offRefresh = bus.on('converter-refresh', refresh);
 
     // ---------- start ----------
-    const [d, c, a, st] = await Promise.all([call('devices'), call('getCapabilities'), call('getAuto'), api('/api/stats').catch(() => ({}))]);
+    const [d, a, st] = await Promise.all([call('devices'), call('getAuto'), api('/api/stats').catch(() => ({}))]);
     devices = d.ok ? d.value?.devices || [] : [];
     devAnswer = d.ok ? d.value : null;
     // (a node's number set under Nodes, also from another interface or browser)

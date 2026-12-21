@@ -79,8 +79,56 @@
   // ---- converter: invoke + live progress
   // (the read-only calls the Encoder waits on to start: a stuck one ends as NETWORK_ERROR instead of a skeleton forever)
   const QUICK = new Set(['getCurrent', 'getCapabilities', 'getAuto']);
-  const invoke = (name, payload) => post(`/api/converter/invoke/${name}`, payload, { timeoutMs: QUICK.has(name) ? 15000 : 0 }).catch((err) => ({ ok: false, error: { code: err.status === 401 ? 'SIGNED_OUT' : 'NETWORK_ERROR' } }));
+  // (an answer that is not 2xx keeps its status; no answer at all, a refused certificate
+  // included, is NETWORK_ERROR: the browser does not say which)
+  const failed = (err) => ({ ok: false, error: err.status === 401 ? { code: 'SIGNED_OUT' }
+    : err.status ? { code: 'HTTP_ERROR', status: err.status } : { code: 'NETWORK_ERROR' } });
+  const invoke = (name, payload) => post(`/api/converter/invoke/${name}`, payload, { timeoutMs: QUICK.has(name) ? 15000 : 0 }).catch(failed);
   const converterListeners = { 'converter:progress': new Set(), 'converter:benchmarkProgress': new Set() };
+  let recoveryModule;
+  let recoveryView = 0;
+  let recoveryGuard;
+  function showConverterRecovery(snapshot) {
+    if (embed !== 'encoder' || (snapshot && !snapshot.state)) return;
+    const version = ++recoveryView;
+    const recovering = Boolean(snapshot?.startupRecovering || snapshot?.recovery?.action === 'manual-intervention');
+    const diskFull = snapshot?.itemFailureCounts?.some(f => f.code === 'footage-drive-full')
+      || snapshot?.items?.some(i => i.failure?.code === 'footage-drive-full');
+    if (!recovering && !diskFull) {
+      if (recoveryGuard) {
+        recoveryGuard.field.disabled = false;
+        recoveryGuard.field.style.display = 'contents';
+        recoveryGuard.status.hidden = true;
+      }
+      return;
+    }
+    recoveryModule ||= import('/web/converterStatus.js');
+    void recoveryModule.then(({ recoveryText }) => {
+      if (version !== recoveryView) return;
+      const actions = document.querySelector('.converter-actions');
+      if (!actions) return;
+      if (!recoveryGuard) {
+        const status = document.createElement('p');
+        status.setAttribute('role', 'status');
+        status.style.overflowWrap = 'anywhere';
+        const field = document.createElement('fieldset');
+        actions.before(status, field);
+        field.append(actions);
+        recoveryGuard = { status, field };
+      }
+      const { status, field } = recoveryGuard;
+      status.textContent = recoveryText(snapshot) || 'The footage drive is full. The original was kept.';
+      status.hidden = false;
+      field.disabled = recovering;
+      field.style.display = recovering && !snapshot.startupRecovering ? 'none' : 'contents';
+    });
+  }
+  async function currentConverterJob() {
+    const version = recoveryView;
+    const response = await invoke('getCurrent');
+    if (response?.ok && version === recoveryView) showConverterRecovery(response.value);
+    return response;
+  }
   let source = null;
   let subscribed = false;
   let retryMs = 1000;
@@ -109,6 +157,7 @@
         } catch {
           return;
         }
+        if (ch === 'converter:progress' && payload?.snapshot) showConverterRecovery(payload.snapshot);
         for (const fn of converterListeners[ch]) fn(payload);
       });
     }
@@ -123,7 +172,7 @@
         connectedBefore = true;
         return;
       }
-      const current = await invoke('getCurrent');
+      const current = await currentConverterJob();
       const snapshot = current?.ok ? current.value : null;
       if (!snapshot?.id) return;
       const payload = { jobId: snapshot.id, revision: snapshot.revision, snapshot };
@@ -318,7 +367,7 @@
       return invoke('chooseFolder', { purpose, defaultPath: chosen });
     },
     startConverter: (config) => invoke('start', config),
-    getCurrentConverterJob: () => invoke('getCurrent'),
+    getCurrentConverterJob: currentConverterJob,
     pauseConverter: (jobId) => invoke('pause', { jobId }),
     setConverterConcurrency: (jobId, concurrency) => invoke('setConcurrency', { jobId, concurrency }),
     // several GPUs: the encoding devices, and how many at once on each
@@ -336,7 +385,7 @@
       const fn = (p) => typeof onProgress === 'function' && onProgress(p);
       converterListeners['converter:benchmarkProgress'].add(fn);
       try {
-        return await post('/api/converter/invoke/runBenchmark', request).catch(() => ({ ok: false, error: { code: 'NETWORK_ERROR' } }));
+        return await post('/api/converter/invoke/runBenchmark', request).catch(failed);
       } finally {
         converterListeners['converter:benchmarkProgress'].delete(fn);
       }

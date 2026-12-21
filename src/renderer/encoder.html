@@ -173,6 +173,7 @@
                             <label class="option-card"><input type="checkbox" data-converter-group="RecentClips" checked><span class="option-card-label">RecentClips</span></label>
                             <label class="option-card"><input type="checkbox" data-converter-group="SavedClips" checked><span class="option-card-label">SavedClips</span></label>
                             <label class="option-card"><input type="checkbox" data-converter-group="SentryClips" checked><span class="option-card-label">SentryClips</span></label>
+                            <label class="option-card" title="Clips outside the three Tesla folders, for example another app's imports"><input type="checkbox" data-converter-group="OtherClips"><span class="option-card-label">Other folders</span></label>
                         </div>
                     </fieldset>
 
@@ -197,7 +198,7 @@
                         <legend data-i18n="ui.converter.compressionProfile">Compression profile</legend>
                         <select id="converterProfileSelect" class="converter-select" aria-label="Compression profile" data-i18n="ui.converter.compressionProfile" data-i18n-attr="aria-label">
                             <option value="conservative" data-i18n="ui.converter.profileOptionHigh">High Quality — approximately 5% smaller</option>
-                            <option value="balanced" selected data-i18n="ui.converter.profileOptionBalanced">Balanced — approximately 20% smaller (recommended)</option>
+                            <option value="balanced" selected data-i18n="ui.converter.profileOptionBalanced">Balanced — approximately 20% smaller</option>
                             <option value="aggressive" data-i18n="ui.converter.profileOptionSmaller">Smaller — approximately 50% smaller</option>
                             <option value="custom" data-i18n="ui.converter.profileOptionCustom">Custom bitrate…</option>
                             <option value="quality" data-i18n="ui.converter.profileOptionQuality">Constant quality — size varies by scene…</option>
@@ -213,7 +214,7 @@
                             <span class="converter-field-label" data-i18n="ui.converter.qualityLevelLabel">Quality level</span>
                             <select id="converterQualityLevel" class="converter-select">
                                 <option value="high" data-i18n="ui.converter.qualityHigh">High — keeps the most detail</option>
-                                <option value="balanced" selected data-i18n="ui.converter.qualityBalanced">Balanced (recommended)</option>
+                                <option value="balanced" selected data-i18n="ui.converter.qualityBalanced">Balanced</option>
                                 <option value="small" data-i18n="ui.converter.qualitySmall">Small — smallest files</option>
                             </select>
                             <small class="converter-disclosure" data-i18n="ui.converter.qualityHint">Instead of a size target, each clip is encoded to the same visual quality: parked and still scenes shrink far more, busy driving keeps its detail. A clip that would not get smaller is encoded again under its original bitrate, so every clip ends up in the chosen codec.</small>
@@ -266,8 +267,8 @@
                             <option value="quick" selected data-i18n="ui.converter.verifyQuick">Quick — checks streams, length, frames and telemetry against the original (recommended)</option>
                             <option value="full" data-i18n="ui.converter.verifyFull">Full — also decodes every frame (slowest)</option>
                         </select>
-                        <p id="converterVerifyHint" class="converter-disclosure" data-i18n="ui.converter.verifyHint">Full decoding is most of the verification time — run the benchmark to see the difference on this computer. Replacing originals always uses at least Quick.</p>
-                        <p id="converterVerifyReplaceNote" class="converter-disclosure converter-verify-note" hidden data-i18n="ui.converter.verifyReplaceNote">Off isn't available while replacing originals, so Quick is used.</p>
+                        <p id="converterVerifyHint" class="converter-disclosure" data-i18n="ui.converter.verifyHint">Full decoding is most of the verification time — run the benchmark to see the difference on this computer. Replacing originals always uses Full.</p>
+                        <p id="converterVerifyReplaceNote" class="converter-disclosure converter-verify-note" hidden data-i18n="ui.converter.verifyReplaceNote">While replacing originals every clip is fully decoded before its original is removed, so Full is used.</p>
                     </fieldset>
 
                     <fieldset class="converter-fieldset converter-output-fieldset">
@@ -388,6 +389,7 @@
                         <div class="converter-auto-status">
                             <span id="converterAutoStatus" role="status" data-i18n="ui.converter.autoOff">Off</span>
                             <button id="converterAutoCheckNow" type="button" class="converter-button" data-i18n="ui.converter.autoCheckNow">Check now</button>
+<button id="converterAutoSave" type="button" class="converter-button primary" hidden data-i18n="ui.converter.autoSave">Save schedule</button><button id="converterAutoDiscard" type="button" class="converter-button" hidden data-i18n="ui.converter.autoDiscard">Discard</button>
                         </div>
                     </fieldset>
 

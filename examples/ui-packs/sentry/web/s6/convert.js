@@ -17,6 +17,20 @@ export const ACTIVE = new Set([
   'paused_network',
 ]);
 export const PAUSED = new Set(['paused', 'paused_network']);
+// A Pause lets the clips in progress finish first (a few minutes): until the job says
+// paused, the page that asked says so instead of "Converting" (a wait for the connection
+// included: the pause takes hold once it is back).
+const pauseAsked = new Set();
+export function notePause(id, asked = true) {
+  if (asked) pauseAsked.add(id);
+  else pauseAsked.delete(id);
+}
+export function pausing(snap) {
+  if (!snap?.id || !pauseAsked.has(snap.id)) return false;
+  if (ACTIVE.has(snap.state) && snap.state !== 'paused') return true;
+  pauseAsked.delete(snap.id);
+  return false;
+}
 export const STATE_WORDS = {
   discovering: 'Looking for clips to convert',
   waiting: 'Getting the next clip ready',
@@ -34,12 +48,12 @@ export const STATE_WORDS = {
 };
 export const CODEC_WORD = { h265: 'H.265', av1: 'AV1' };
 export const PROFILE_WORD = {
-  conservative: 'Light (about 5% smaller)',
+  conservative: 'High quality (about 5% smaller)',
   balanced: 'Balanced (about 20% smaller)',
-  aggressive: 'Strong (about 50% smaller)',
+  aggressive: 'Smaller (about 50% smaller)',
   quality: 'Constant quality',
   custom: 'Custom bitrate',
-  smallest: 'Smallest (CPU only)',
+  smallest: 'Smallest (CPU only, about 60% smaller)',
 };
 export const GROUP_WORD = {
   RecentClips: 'Drives',
@@ -74,6 +88,8 @@ export const ERROR_WORDS = {
   CANCELLED: 'Cancelled.',
 };
 export const describe = (err) => {
+  if (err?.code === 'CONVERTER_FAILED')
+    return `The Encoder couldn't start: ${err.message?.replace(/\.$/, '') || 'Check the server log for details'}. Fix the problem, then restart the container.`;
   if (err?.code === 'DEVICE_UNSUPPORTED' && err.details?.device)
     return `${err.details.device} can’t encode ${CODEC_WORD[err.details.codec] || err.details.codec}. Set it to Off or pick another format.`;
   // (an error of core.js has its code as its message)
@@ -263,7 +279,10 @@ function openStream() {
   es.addEventListener('converter:progress', (e) => {
     if (!valid()) return;
     try {
-      applySnapshot(JSON.parse(e.data).snapshot);
+      const event = JSON.parse(e.data);
+      if (event.type === 'preview') {
+        for (const fn of [...previewListeners]) fn(event);
+      } else applySnapshot(event.snapshot);
     } catch {
       /* ignore malformed data */
     }
@@ -318,6 +337,10 @@ export function follow(fn, owner) {
 }
 export function onBenchmark(fn, owner) {
   return subscribe(live.bench, fn, owner);
+}
+const previewListeners = new Set();
+export function onPreview(fn, owner) {
+  return subscribe(previewListeners, fn, owner);
 }
 /** Wait for subscription, without leaving a timer behind on navigation. */
 export function streamReady(owner) {

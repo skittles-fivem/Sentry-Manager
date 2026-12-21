@@ -1,6 +1,8 @@
+import { describeRows, deleteVerification, restoreItem, restoreResult, emptyResult } from '/web/binResults.js';
 import { ownedRender, scope } from '../core.js';
 import { esc, act, sheet, api as send, toast as say } from '../core.js';
 import { binNote, expiresIn } from '../bin.js';
+import { binView } from '../binView.js';
 import { createSelection, longPress } from '../selection.js';
 import { plural, dayLabel, timeLabel, dayKey, size } from '../format.js';
 import { icon } from '../icons.js';
@@ -62,6 +64,7 @@ async function renderPage(el, ctx) {
   async function empty() {
     if (!admin || busy || !valid()) return;
     cancel();
+    const ids = items.map(item => item.id);
     const total = items.reduce((n, i) => n + i.bytes, 0);
     const question = scope(() => [current()?.id], { signal: ctx.scope.signal, alive: valid });
     pending = question;
@@ -87,8 +90,8 @@ async function renderPage(el, ctx) {
     outcome = 'Deleting… The server finishes this by itself, also when you leave this page.';
     draw();
     try {
-      const out = await send('/api/bin/empty', { body: { confirm: true, vehicle: v.id } });
-      outcome = `Deleted ${plural(out.deleted, 'item')} (${size(out.bytes)})${out.failed ? `; ${Number(out.failed).toLocaleString()} could not be deleted` : ''}.`;
+      const out = await send('/api/bin/empty', { body: { ids, confirm: true, vehicle: v.id } });
+      outcome = emptyResult(out, size);
       say(outcome, out.failed > 0);
     } catch (e) {
       outcome = '';
@@ -134,6 +137,8 @@ async function renderPage(el, ctx) {
     let completed = 0;
     let safe = '';
     const failures = [];
+    const restores = [];
+    const deletes = [];
     const elsewhere = []; // (their files are not in this Recycle Bin: only the row can go)
     try {
       for (const id of ids) {
@@ -141,20 +146,14 @@ async function renderPage(el, ctx) {
         progress.at++;
         draw();
         try {
-          const result = await api('/api/bin/' + encodeURIComponent(id) + '/' + action, {
-            body: action === 'delete' ? { confirm: true } : {},
-            signal: controller.signal,
-          });
+          const result = action === 'restore'
+            ? await restoreItem(api, id, { single: ids.length === 1, signal: controller.signal })
+            : await api('/api/bin/' + encodeURIComponent(id) + '/delete', { body: { confirm: true }, signal: controller.signal });
           if (!active()) break;
           if (action === 'restore' && result.protected) safe = KEPT_SAFE;
-          if (action === 'restore' && (result.conflicts || result.missing || result.failed)) {
-            // (one entry per item: the count says how many items failed)
-            failures.push([
-              result.conflicts ? 'a file with that name exists' : '',
-              result.missing ? 'a file was not found in the Recycle Bin' : '',
-              result.failed ? 'a file could not be moved back: ' + (result.error || 'unknown error') : '',
-            ].filter(Boolean).join(', '));
-          } else {
+          if (action === 'restore') restores.push(result);
+          else deletes.push(result);
+          if (!result.remaining && !result.conflicts && !result.failed && !result.missing) {
             completed++;
             items = items.filter((item) => item.id !== id);
           }
@@ -162,6 +161,7 @@ async function renderPage(el, ctx) {
           if (!active()) break;
           failures.push(e.message);
           if (action === 'delete' && filesElsewhere(e)) elsewhere.push(items.find((i) => i.id === id));
+          break;
         }
       }
     } finally {
@@ -177,10 +177,10 @@ async function renderPage(el, ctx) {
         }
         if (valid()) {
           busy = false;
-          outcome = `${action === 'restore' ? 'Restored' : 'Deleted'} ${completed.toLocaleString()}; ${failures.length.toLocaleString()} failed${failures.length ? ': ' + [...new Set(failures)].join('; ') : ''}${safe && `.${safe}`}`;
+          outcome = action === 'restore' ? restoreResult(restores).text : `Deleted ${completed} of ${ids.length} items.` + deleteVerification(deletes);
+          if (failures.length) outcome += ' Stopped: ' + failures.join('. ');
           draw();
-          toast(outcome, failures.length > 0);
-          // (the one row that was asked for)
+          toast(outcome, failures.length > 0 || restores.some(r => r.remaining));
           if (elsewhere[0] && ids.length === 1) {
             try {
               if (await offTheList(elsewhere[0].id, esc(elsewhere[0].label), api, confirmDialog)) {
@@ -211,13 +211,16 @@ async function renderPage(el, ctx) {
           ? 'Cleanup rules'
           : i.reason === 'recovered'
             ? 'Recovered'
-            : 'Moved by you') +
+            : i.reason === 'encoder-backup' ? 'Encoder originals' : 'Moved by you') +
         ' · ' +
         (i.dateWrong ? 'on an unknown date' : dayLabel(dayKey(new Date(i.trashedAt))));
       if (!groups.has(group)) groups.set(group, []);
       groups.get(group).push(i);
     }
-    el.innerHTML = `<div class="toolbar"><span class="grow"></span>${selecting ? `<button data-all>Select all</button><b>${selection.count().toLocaleString()} selected</b>` : ''}${admin ? `<button data-select>${selecting ? 'Done' : 'Select'}</button>` : ''}</div>${items.length || progress || outcome ? `<section class="card"><div class="number">${plural(items.length, 'item')} · ${size(total)}</div><p>Emptying the bin frees ${size(total)} on the share${v.storage?.perDay > 0 ? (total < v.storage.perDay ? ', less than one more day of recording' : ', about ' + Math.floor(total / v.storage.perDay) + ' more days of recording') : ''}.</p>${admin ? `<div class="row"><button data-restore-all ${busy ? 'disabled' : ''}>Restore all</button><button class="danger" data-empty ${busy ? 'disabled' : ''}>Empty Recycle Bin</button></div>` : ''}${progress ? `<div role="status" aria-live="polite"><p>${progress.action === 'restore' ? 'Restoring' : 'Deleting'} ${progress.at.toLocaleString()} of ${progress.total.toLocaleString()}…</p><progress value="${progress.at - 1}" max="${progress.total.toLocaleString()}"></progress></div>` : outcome ? `<p role="status">${esc(outcome)}</p>` : ''}</section>` : '<div class="empty"><h2>The Recycle Bin is empty</h2><p>Footage moved here can be restored until it is deleted permanently.</p></div>'}<div class="segments bin-segments">${[
+    // nothing left to select: leave selection mode with the last item
+    if (!items.length && selecting) { selecting = false; selection.clear(); }
+    const view = binView({ count: items.length, visible: visible.length, reason, busy: !!progress });
+    el.innerHTML = `${view.toolbar ? `<div class="toolbar"><span class="grow"></span>${selecting ? `<button data-all>Select all</button><b>${selection.count().toLocaleString()} selected</b>` : ''}${admin && items.length ? `<button data-select>${selecting ? 'Done' : 'Select'}</button>` : ''}</div>` : ''}${view.summary ? `<section class="card"><div class="number">${plural(items.length, 'item')} · ${size(total)}</div><p>File sizes are shown before deletion. Available space is measured separately.</p>${admin ? `<div class="row"><button data-restore-all ${busy ? 'disabled' : ''}>Restore all</button><button class="danger" data-empty ${busy ? 'disabled' : ''}>Empty Recycle Bin</button></div>` : ''}${progress ? `<div role="status" aria-live="polite"><p>${progress.action === 'restore' ? 'Restoring' : 'Deleting'} ${progress.at.toLocaleString()} of ${progress.total.toLocaleString()}…</p><progress value="${progress.at - 1}" max="${progress.total.toLocaleString()}"></progress></div>` : outcome ? `<p role="status">${esc(outcome)}</p>` : ''}</section>` : `<div class="empty"><h2>The Recycle Bin is empty</h2>${outcome ? `<p role="status">${esc(outcome)}</p>` : `<p>Footage you remove lands here. You can restore it until it is deleted for good.</p><p>${esc(binNote(policy))}</p>`}</div>`}${view.filters ? `<div class="segments bin-segments">${[
       ['', 'All'],
       ['manual', 'Moved by you'],
       ['policy', 'Cleanup rules'],
@@ -227,7 +230,7 @@ async function renderPage(el, ctx) {
         ([r, l]) =>
           `<button data-reason="${r}" class="${reason === r ? 'active' : ''}">${r === 'manual' || r === 'policy' ? `<span class="desktop-label">${l}</span><span class="phone-label">${r === 'manual' ? 'By you' : 'Rules'}</span>` : l}</button>`,
       )
-      .join('')}</div><p>${esc(binNote(policy))}</p>${[...groups]
+      .join('')}</div><p>${esc(binNote(policy))}</p>` : ''}${view.noMatch ? '<div class="empty"><p>Nothing here for this filter.</p></div>' : ''}${[...groups]
       .map(
         ([g, rows]) =>
           `<h3>${esc(g)}</h3><section class="card">${rows
@@ -241,6 +244,7 @@ async function renderPage(el, ctx) {
       .join(
         '',
       )}${selecting ? `<div class="selection-bar"><b>${selection.count().toLocaleString()} selected</b><button data-restore-selected ${busy || !selection.count() ? 'disabled' : ''}>Restore</button><button data-delete-selected class="danger" ${busy || !selection.count() ? 'disabled' : ''}>Delete forever</button></div>` : ''}`;
+    describeRows(el, items);
     document.body.classList.toggle('selecting', selecting);
     el.querySelectorAll('img').forEach(
       (i) =>
