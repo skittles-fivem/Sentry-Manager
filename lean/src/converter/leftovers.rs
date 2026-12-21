@@ -102,8 +102,6 @@ pub enum Outcome {
     Removed,
     /// a quarantine name the tidy left that was one more name of this leftover name's file
     RemovedExtra(String),
-    /// an unfinished copy removed (its codec), the clip kept at its name
-    RemovedCopy(String),
     /// case b: the original put back at its name
     Restored,
     /// case c (or b with the converted clip in the bin): moved to the Recycle Bin as
@@ -118,9 +116,9 @@ pub trait OriginalsBin: Send + Sync {
     /// Move `backup` (still the file `dev`:`ino`) into the Recycle Bin of the vehicle whose
     /// folder holds it, listed under `original`'s name (Restore puts it back there). The
     /// item's id, or why it was not moved (the file is then where it was).
-    fn adopt_original(&self, backup: &Path, original: &Path, dev: u64, ino: u64) -> Result<String, String>;
+    fn adopt_original(&self, backup: &Path, original: &Path, dev: u64, ino: u64, verified_pair: &dyn Fn() -> bool) -> Result<String, String>;
     /// The Recycle Bin lists a file that was at `original` (someone moved the clip there).
-    fn holds(&self, original: &Path) -> bool;
+    fn holds(&self, original: &Path) -> Result<bool, String>;
 }
 
 /// What the job records still own: a BACKUP- name in here is never touched.
@@ -663,6 +661,14 @@ pub struct Folder<'a> {
 /// first (one may put a clip back that a copy then needs to be beside).
 pub fn tidy_folder(t: &Tidy, f: &Folder) -> Vec<(String, Outcome)> {
     let mut out: Vec<(String, Outcome)> = Vec::new();
+    // These are leftovers without an active job's content records. On a share
+    // with potentially coarse versions, filename and header checks cannot
+    // authorize their removal. Journaled replacements use staging recovery.
+    if !f.found.is_empty() && t.tx.replacement_mount(f.real_dir) == super::mount_place::ReplacementFs::NeedsCheck {
+        return f.found.iter().map(|fd| (fd.name.clone(), Outcome::Kept(
+            "this storage needs the original job record to safely change an old backup or copy".into()
+        ))).collect();
+    }
     let mut work: Vec<(&Found, &str, Role, super::staging::Held)> = Vec::new();
     let s = |p: PathBuf| p.to_string_lossy().into_owned();
     let mut order: Vec<&Found> = f.found.iter().collect();
@@ -717,9 +723,9 @@ pub fn tidy_folder(t: &Tidy, f: &Folder) -> Vec<(String, Outcome)> {
             Some(why) => Outcome::Kept(why),
             None => {
                 let r = match (label, role) {
-                    (Some(l), _) => quarantined(t, &dir, f.real_dir, clip, l, &found.name, role),
+                    (_, Role::Copy(_)) => kept("no job record owns this copy"),
+                    (Some(l), Role::Backup) => quarantined(t, &dir, f.real_dir, clip, l, &found.name),
                     (None, Role::Backup) => act(t, &dir, f.real_dir, clip, &found.name),
-                    (None, Role::Copy(codec)) => unfinished_copy(&dir, clip, &found.name, codec),
                 };
                 r.unwrap_or_else(|e| Outcome::Kept(format!("{} ({})", e, super::owned::errno_code(&e))))
             }
@@ -762,40 +768,6 @@ fn remove_checked(dir: &OwnedFd, name: &str, st: &St, keep: Option<(&str, &St)>)
     Ok(None)
 }
 
-/// TEMP-<CODEC>-X: the copy a replace writes beside X before it touches the original.
-fn unfinished_copy(dir: &OwnedFd, clip: &str, name: &str, codec: &'static str) -> io::Result<Outcome> {
-    let c = match stat_at(dir, name) {
-        Ok(c) => c,
-        Err(e) if missing(&e) => return kept("no longer there"),
-        Err(e) => return Err(e),
-    };
-    if !c.regular {
-        return kept(if c.link { "a symbolic link (never followed)" } else { "not a regular file" });
-    }
-    let x = match stat_at(dir, clip) {
-        Ok(x) => x,
-        Err(e) if missing(&e) => return kept(format!("\"{clip}\" is missing: the copy is kept")),
-        Err(e) => return Err(e),
-    };
-    if !x.regular {
-        return kept(format!("\"{clip}\" is not a regular file"));
-    }
-    if x.same(&c) {
-        return kept(format!("the same file as \"{clip}\""));
-    }
-    if c.nlink != 1 {
-        return kept(format!("it has {} names", c.nlink));
-    }
-    let found = codec_at(dir, name, &c);
-    if found != Some(codec) {
-        return kept(format!("not a whole {} copy ({})", codec_word(codec), found.map_or("unreadable", codec_word)));
-    }
-    Ok(match remove_checked(dir, name, &c, Some((clip, &x)))? {
-        None => Outcome::RemovedCopy(codec.to_string()),
-        Some(why) => Outcome::Kept(why),
-    })
-}
-
 fn kept(why: impl Into<String>) -> io::Result<Outcome> {
     Ok(Outcome::Kept(why.into()))
 }
@@ -805,7 +777,7 @@ fn kept(why: impl Into<String>) -> io::Result<Outcome> {
 /// renameat2). When `label` is still there as the same file, `q` is only one more name of
 /// it and goes (label is then settled on its own); when `label` is gone, `q` is settled
 /// exactly as `label` would be.
-fn quarantined(t: &Tidy, dir: &OwnedFd, real_dir: &Path, clip: &str, label: &str, q: &str, role: Role) -> io::Result<Outcome> {
+fn quarantined(t: &Tidy, dir: &OwnedFd, real_dir: &Path, clip: &str, label: &str, q: &str) -> io::Result<Outcome> {
     let qs = match stat_at(dir, q) {
         Ok(s) => s,
         Err(e) if missing(&e) => return kept("no longer there"),
@@ -832,10 +804,7 @@ fn quarantined(t: &Tidy, dir: &OwnedFd, real_dir: &Path, clip: &str, label: &str
             })
         }
         Some(_) => kept(format!("\"{label}\" is there again and is another file")),
-        None => match role {
-            Role::Backup => act(t, dir, real_dir, clip, q),
-            Role::Copy(codec) => unfinished_copy(dir, clip, q, codec),
-        },
+        None => act(t, dir, real_dir, clip, q),
     }
 }
 
@@ -882,11 +851,12 @@ fn put_back(t: &Tidy, dir: &OwnedFd, real_dir: &Path, clip: &str, backup: &str, 
         return kept("it is empty");
     }
     // (the converted clip was moved to the Recycle Bin by someone: the original is not brought back over that choice)
-    if let Some(bin) = t.bin.filter(|bin| bin.holds(&real_dir.join(clip))) {
-        return Ok(match bin.adopt_original(&real_dir.join(backup), &real_dir.join(clip), b.dev, b.ino) {
-            Ok(item) => Outcome::Binned { item, codec: None },
-            Err(why) => Outcome::Kept(format!("\"{clip}\" is in the Recycle Bin, and this original could not join it: {why}")),
-        });
+    if let Some(bin) = t.bin {
+        match bin.holds(&real_dir.join(clip)) {
+            Ok(false) => {}
+            Ok(true) => return kept(format!("The bin lists \"{clip}\", but no matching converted copy has been verified beside this original. Kept in this folder.")),
+            Err(e) => return kept(format!("Cannot check the Recycle Bin for \"{clip}\": {e}. Kept in this folder.")),
+        }
     }
     match rename_noreplace_at(dir, backup, clip) {
         Ok(()) => {}
@@ -928,7 +898,7 @@ fn beside_copy(t: &Tidy, dir: &OwnedFd, real_dir: &Path, clip: &str, backup: &st
     if !still(clip, x) || !still(backup, b) {
         return kept("it changed while it was tidied");
     }
-    Ok(match bin.adopt_original(&real_dir.join(backup), &real_dir.join(clip), b.dev, b.ino) {
+    Ok(match bin.adopt_original(&real_dir.join(backup), &real_dir.join(clip), b.dev, b.ino, &|| still(clip,x) && still(backup,b)) {
         Ok(item) => Outcome::Binned { item, codec: xc.map(str::to_string) },
         Err(why) => Outcome::Kept(format!("the original of \"{clip}\" (which is the converted {word} copy); not moved to the Recycle Bin: {why}")),
     })
@@ -943,7 +913,6 @@ pub fn log_line(rel_dir: &str, name: &str, o: &Outcome) -> String {
     let at = if rel_dir.is_empty() { String::new() } else { format!(" in \"{rel_dir}/\"") };
     match o {
         Outcome::Removed => format!("[CONVERTER] BACKUP cleanup: removed the second name \"{name}\"{at} (the same file as \"{clip}\", 2 names; the clip is kept)"),
-        Outcome::RemovedCopy(c) => format!("[CONVERTER] BACKUP cleanup: removed the unfinished copy \"{name}\"{at} ({}; the clip \"{clip}\" is kept)", codec_word(c)),
         Outcome::RemovedExtra(l) => format!("[CONVERTER] BACKUP cleanup: removed \"{name}\"{at}, a name an earlier tidy left (one more name of \"{l}\")"),
         Outcome::Restored => format!("[CONVERTER] BACKUP cleanup: put the original back: \"{name}\" -> \"{clip}\"{at} (\"{clip}\" was missing)"),
         Outcome::Binned { item, codec: Some(c) } => format!("[CONVERTER] BACKUP cleanup: moved \"{name}\"{at} to the Recycle Bin as the original of \"{clip}\" (item {item}; \"{clip}\" is the converted {} copy)", codec_word(c)),
