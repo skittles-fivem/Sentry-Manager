@@ -35,7 +35,7 @@ async function followIndex(b, start) {
       await new Promise((r) => setTimeout(r, 3000));
       s = await api('/api/speeds/status');
     }
-    if (b.isConnected && (start || was)) toast(`${s.last ? `Speeds indexed for ${s.last.toLocaleString()} clip${s.last === 1 ? '' : 's'}.` : s.failed ? '' : 'Every clip is indexed already.'}${s.failed ? ` ${s.failed.toLocaleString()} clip${s.failed === 1 ? '' : 's'} could not be read.` : ''}`.trim());
+    if (b.isConnected && (start || was)) toast(`${s.last ? `Speeds indexed for ${s.last.toLocaleString()} clip${s.last === 1 ? '' : 's'}.` : s.failed || s.later ? '' : 'Every clip is indexed already.'}${s.failed ? ` ${s.failed.toLocaleString()} clip${s.failed === 1 ? '' : 's'} could not be read.` : ''}${s.later ? ' Older days are read when the conversion ends.' : ''}`.trim());
   } catch (err) {
     if (start) toast(err.message);
   } finally {
@@ -168,11 +168,14 @@ export default {
     if (keep.vehicleId !== v.id) Object.assign(keep, { vehicleId: v.id });
     // back from the Viewer: the hour or recording that was pressed (before anything rewrites the address)
     const back = footageBack(v.id);
-    // "Show in Footage" (?at=<clip>) and a clip that will not play (?all=1) show every kind of
+    // "Show in Footage" (?at=<clip>&rec=<recording>) and a clip that will not play (?all=1) show every kind of
     // footage for this visit: a filter left on would hide what was asked for
     let at = ctx.query?.get('at') || '';
+    // (the recording that was watched: an event can hold copies of the same minutes)
+    const atRec = ctx.query?.get('rec') || '';
     let scrollTo = Boolean(at) && !back;
-    let filt = at || ctx.query?.get('all') || back?.more?.all ? { category: 'all', protectedOnly: false } : keep;
+    // (on the way back the filter as it was left, whatever the address still asks for)
+    let filt = (back ? back.more?.all : at || ctx.query?.get('all')) ? { category: 'all', protectedOnly: false } : keep;
     // a filter picked here is the one that is remembered again
     const setFilter = (change) => { filt = Object.assign(keep, filt, change); };
     let days = [];
@@ -382,7 +385,7 @@ export default {
     }
     // the recording with the clip asked for: marked, and in sight once
     function showAt() {
-      const r = at && shown === 'recordings' ? recordingAt(recs, at) : null;
+      const r = at && shown === 'recordings' ? recs.find((x) => x.id === atRec) || recordingAt(recs, at) : null;
       const row = r && $(`.rec[data-id="${CSS.escape(r.id)}"]`, dayBox);
       if (!row) return;
       row.classList.add('at');
@@ -436,7 +439,7 @@ export default {
         toast(`${plural(out.moved?.length || 0, 'recording')} moved to the Bin (${bytes(out.bytes)}).${out.moved?.length ? ` ${SPACE_LATER}` : ''}${why}${canToast(out.can)}${out.moved?.length && out.can?.removed ? ' Undo brings back only the footage.' : ''}`, out.skipped?.length && !out.moved?.length ? 'bad' : 'ok', out.moved?.length ? {
           label: 'Undo',
           async run() {
-            const done = await undoMove(v.id, list, out.moved, api);
+            const done = await undoMove(v.id, list, out.items || [], api);
             if (!done) return; // (signed out)
             toast(done.text, done.ok ? 'ok' : 'bad');
             await loadVehicles().catch(() => {});

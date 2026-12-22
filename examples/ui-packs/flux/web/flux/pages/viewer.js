@@ -225,7 +225,7 @@ export default {
     });
     // pop out, resume, zoom a still, frame by frame on phones (web/viewerExtras.js)
     const extras = attachViewerExtras({
-      stage: $('#vw-stage'), videos: () => activeVideos(), main: () => master(), buttons: $('#vw-export').parentElement, step,
+      stage: $('#vw-stage'), videos: () => activeVideos(), main: () => shown(), buttons: $('#vw-export').parentElement, step,
       where: () => { const s = st.segs[st.idx]; const m = master(); return s && m ? { vehicle: current()?.id, day: s.key.slice(0, 10), clip: s.key, second: m.currentTime, lateS: s.lateS } : null; },
       resumeTo: (pos) => go(`#/viewer?day=${encodeURIComponent(pos.day)}&at=${encodeURIComponent(`${pos.clip}~${pos.second}`)}&autoplay=0`),
       // (opened on a day, it asks only for a spot of that day; opened at a moment, not at all)
@@ -425,11 +425,12 @@ export default {
       }).join('');
       for (const b of box.children) b.onclick = () => { const r = beside[b.dataset.to]; if (r) go(`#/viewer?rec=${encodeURIComponent(r.id)}`); };
     }
-    /** "Show in Footage" leads to the recording being watched, on its own day (a drive past midnight is listed the evening before). */
+    /** "Show in Footage" leads to the recording being watched, on its own day (a drive past midnight is listed the evening before).
+     *  One opened by itself is named: an event can hold the same minute. */
     function drawLink() {
       const s = st.segs[st.idx];
       const day = details.get(s?.rec)?.day || shownDay;
-      $('#vw-infootage').setAttribute('href', day ? `#/footage?day=${encodeURIComponent(day)}${s ? `&at=${encodeURIComponent(s.key)}` : ''}` : '#/footage');
+      $('#vw-infootage').setAttribute('href', day ? `#/footage?day=${encodeURIComponent(day)}${s ? `&at=${encodeURIComponent(s.key)}` : ''}${s && params.get('rec') ? `&rec=${encodeURIComponent(s.rec)}` : ''}` : '#/footage');
     }
     function drawPick({ pickList, recId, date: day }) {
       drawDays();
@@ -597,8 +598,11 @@ export default {
 
     // ---------- videos ----------
     const camsIn = (s) => GRID_ORDER.filter((c) => s?.files[c]);
+    /** Whether a camera is in the browser's small window, or fills an iPhone's screen: its buttons are the page's then. */
+    const popped = (x) => tiles[x].video === globalThis.document?.pictureInPictureElement || Boolean(tiles[x].video.webkitDisplayingFullscreen);
     // Single and Front + Back hide the other cameras: those are not loaded (each
-    // would be read, sent and decoded for nothing), but for the one that leads.
+    // would be read, sent and decoded for nothing), but for the one that leads and one in
+    // the small window, which would lose its picture.
     // A clip with `all` set needs every camera: its loaded ones could not be played.
     const resting = new Set(); // the cameras of this clip that are not loaded
     // the camera shown large: the one picked, or in a clip without it the front, else any it has (the pick stays)
@@ -608,16 +612,21 @@ export default {
     function camsFor(s) {
       const cams = camsIn(s);
       const lead = cams.includes('front') ? 'front' : cams[0];
-      return s?.all ? cams : cams.filter((c) => c === lead || onStage(c, s));
+      return s?.all ? cams : cams.filter((c) => c === lead || onStage(c, s) || popped(c));
     }
-    // the camera the others follow: the front, else any; a damaged file only
-    // when every camera's is
+    // the camera the others follow: the one in the small window (behind other tabs the browser may
+    // stop those nobody sees), else the front, else any; a damaged file only when every camera's is
     function master() {
       const cams = camsIn(st.segs[st.idx]).filter((x) => !resting.has(x));
       const good = cams.filter((x) => !tiles[x].video.error);
       const from = good.length ? good : cams;
-      const c = from.includes('front') ? 'front' : from[0];
+      const c = from.find(popped) || (from.includes('front') ? 'front' : from[0]);
       return c ? tiles[c].video : null;
+    }
+    /** The one video for the small window and an iPhone's full screen: the large camera, else the one that leads. */
+    function shown() {
+      const big = st.layout === 'grid' || st.layout === 'duo' ? null : tiles[bigIn(st.segs[st.idx])]?.video;
+      return big?.getAttribute('src') && !big.error ? big : master();
     }
     const activeVideos = () => {
       const s = st.segs[st.idx];
@@ -918,6 +927,18 @@ export default {
       if (document.hidden && !document.pictureInPictureElement) return;
       if (st.playing && pendingAt === null && x === master() && x.ended) clipOver();
     }
+
+    // Paused in the small window, or by closing it: the page pauses with it. (Its own pause() has set
+    // st.playing already, and a clip that ended or failed is handled elsewhere.
+    // Some browsers stop just short of the end: tick() goes on from there.)
+    function onPaused(x) {
+      if (fin(x.duration) && x.currentTime >= x.duration - 0.03) return;
+      if (alive && st.playing && pendingAt === null && x === master() && x.paused && !x.ended && !x.error) pause();
+    }
+    // Played in the small window, or in an iPhone's own full screen: every camera plays, not only that one.
+    function onPlayed(x) {
+      if (alive && !st.playing && !starting && pendingAt === null && !x.paused && (x === document.pictureInPictureElement || x.webkitDisplayingFullscreen)) play();
+    }
     function drawFrame() {
       drawHead();
       drawTelemetry();
@@ -1048,10 +1069,8 @@ export default {
       if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
       else if (box.requestFullscreen) box.requestFullscreen().catch(() => toast('Fullscreen is not available here.', 'bad'));
       else {
-        // an iPhone fills the screen with one video only: the large camera, else the one that leads
-        const s = st.segs[st.idx];
-        const big = st.layout === 'grid' || st.layout === 'duo' ? null : tiles[bigIn(s)]?.video;
-        const video = big?.getAttribute('src') && !big.error ? big : master();
+        // an iPhone fills the screen with one video only
+        const video = shown();
         try {
           video.webkitEnterFullscreen();
         } catch {
@@ -1073,6 +1092,8 @@ export default {
       });
       tiles[c].video.addEventListener('loadeddata', () => tiles[c].fig.classList.remove('err'));
       tiles[c].video.addEventListener('ended', () => onEnded(tiles[c].video));
+      tiles[c].video.addEventListener('pause', () => onPaused(tiles[c].video));
+      tiles[c].video.addEventListener('play', () => onPlayed(tiles[c].video));
     }
 
     // ---------- leaving, and news from the server ----------

@@ -142,33 +142,22 @@ const signedOut = (err) => err?.status === 401 || err?.message === 'Signed out';
 export const UNDO_MS = 10000;
 /**
  * Undo after "Move to the Recycle Bin": puts back what was just moved. recs: the recordings asked
- * for (category, start, id); moved: the ids the server moved (its answer's `moved`); api: the
- * interface's own. Never throws: { ok, text } to say, ok false when something stayed in the bin;
- * null when the sign-in ended (the page goes to it). Read the lists again after it.
+ * for; ids: the bin items they became (the answer's `items`); api: the interface's own.
+ * Never throws: { ok, text } to say, ok false when something stayed in the bin; null when
+ * the sign-in ended (the page goes to it). Read the lists again after it.
  *
  *   toast(text, { action: { label: 'Undo', run: async () => {
- *     const back = await undoMove(v.id, recs, out.moved, api);
+ *     const back = await undoMove(v.id, recs, out.items || [], api);
  *     if (back) { toast(back.text, ...); if (alive) reload(); }
  *   } } })
  */
-export async function undoMove(vehicleId, recs, moved, api) {
-  // the bin names an item after its recording, and the browser's clock and the server's need not
-  // agree: so the newest items of each name, as many as were moved now, never an older one
-  const left = new Map();
-  for (const r of recs) {
-    if (!moved.includes(r.id)) continue;
-    const label = `${r.category} ${r.start || ''}`.trim();
-    left.set(label, (left.get(label) || 0) + 1);
-  }
+export async function undoMove(vehicleId, recs, ids, api) {
+  // by id, never by name: two events that begin with the same clip have the same name in the bin
   let restored = 0, conflicts = 0, missing = 0, failed = 0, error = '', refused = 0, why = '', safe = '';
   let mine;
   try {
     const { items } = await api(`/api/bin?vehicle=${encodeURIComponent(vehicleId)}&brief=1`);
-    mine = [...items].sort((a, b) => (b.trashedAt || 0) - (a.trashedAt || 0)).filter((i) => {
-      const more = left.get(i.label) || 0;
-      if (more) left.set(i.label, more - 1);
-      return more > 0;
-    });
+    mine = items.filter((i) => ids.includes(i.id));
   } catch (err) {
     return signedOut(err) ? null : { ok: false, text: `Undo did not work: ${reason(err)}. It is still in the Recycle Bin.` };
   }
@@ -196,7 +185,7 @@ export async function undoMove(vehicleId, recs, moved, api) {
     refused ? `${n(refused, 'recording')} could not be restored: ${why}` : ''
   ].filter(Boolean).join('. ');
   // (deleted for good, or put back on another page, since the move)
-  const lost = [...left.values()].reduce((sum, x) => sum + x, 0);
+  const lost = ids.length - mine.length;
   const lostText = lost ? ` ${n(lost, 'recording')} ${lost === 1 ? 'was' : 'were'} not in the Recycle Bin any more.` : '';
   if (stayed) return { ok: false, text: `Put back ${n(restored, 'file')}. ${stayed}. The rest is still in the Recycle Bin.${lostText}${safe}` };
   if (lost) return { ok: false, text: `Put back ${n(restored, 'file')}.${lostText}${safe}` };

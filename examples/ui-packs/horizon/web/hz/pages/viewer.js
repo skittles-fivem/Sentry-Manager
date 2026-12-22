@@ -354,11 +354,12 @@ export default {
       }).join('');
       for (const b of box.children) b.onclick = () => { const r = beside[b.dataset.to]; if (r) go(`#/viewer?rec=${encodeURIComponent(r.id)}`); };
     }
-    /** "Show in Footage" leads to the recording being watched, on its own day (a drive past midnight is listed the evening before). */
+    /** "Show in Footage" leads to the recording being watched, on its own day (a drive past midnight is listed the evening before).
+     *  One opened by itself is named: an event can hold the same minute. */
     function drawLink() {
       const c = st.clips[st.i];
       const day = details.get(c?.rec)?.day || shownDay;
-      $('#vw-infootage').setAttribute('href', day ? `#/footage?day=${encodeURIComponent(day)}${c ? `&at=${encodeURIComponent(c.key)}` : ''}` : '#/footage');
+      $('#vw-infootage').setAttribute('href', day ? `#/footage?day=${encodeURIComponent(day)}${c ? `&at=${encodeURIComponent(c.key)}` : ''}${c && params.get('rec') ? `&rec=${encodeURIComponent(c.rec)}` : ''}` : '#/footage');
     }
     function drawPick({ list, recId, day }) {
       drawDays();
@@ -628,18 +629,22 @@ export default {
 
     // ---------- video ----------
     const camsIn = (c) => CAMS.filter((x) => c?.files[x]);
-    // One camera: the others are not loaded (each would be read, sent and decoded for nothing).
+    /** Whether a camera is in the browser's small window. */
+    const popped = (x) => tiles[x].video === globalThis.document?.pictureInPictureElement;
+    // One camera: the others are not loaded (each would be read, sent and decoded for nothing),
+    // but for one in the small window, which would lose its picture.
     // A clip with `all` set needs every camera: its large one could not be played.
     const resting = new Set(); // the cameras of this clip that are not loaded
     const onlyOne = (c) => Boolean(st.solo && !c?.all);
-    const camsFor = (c) => (onlyOne(c) ? camsIn(c).filter((x) => x === biggest(c.files, st.main, CAMS)) : camsIn(c));
-    // the camera the others follow: the main one, else the front, else any;
+    const camsFor = (c) => (onlyOne(c) ? camsIn(c).filter((x) => x === biggest(c.files, st.main, CAMS) || popped(x)) : camsIn(c));
+    // the camera the others follow: the one in the small window (behind other tabs the browser may
+    // stop those nobody sees), else the main one, else the front, else any;
     // a damaged file only when every camera's is
     function master() {
       const cams = camsIn(st.clips[st.i]).filter((x) => !resting.has(x));
       const good = cams.filter((x) => !tiles[x].video.error);
       const from = good.length ? good : cams;
-      const k = [st.main, 'front'].find((x) => from.includes(x)) || from[0];
+      const k = from.find(popped) || [st.main, 'front'].find((x) => from.includes(x)) || from[0];
       return k ? tiles[k].video : null;
     }
     const active = () => camsIn(st.clips[st.i]).filter((c) => !resting.has(c)).map((c) => tiles[c].video);
@@ -922,8 +927,22 @@ export default {
     }
     // A page behind other tabs has no frames, so tick() rests while a popped out camera plays on: there
     // its own `ended` leads to the next clip. (Once a clip: the one that opens is not at its end.)
+    // With no camera popped out nobody watches: it goes on when the page is shown again.
     function onEnded(x) {
+      if (document.hidden && !document.pictureInPictureElement) return;
       if (st.playing && pendingAt === null && x === master() && x.ended) clipOver();
+    }
+
+    // Paused in the small window, or by closing it: the page pauses with it. (Its own pause() has set
+    // st.playing already, and a clip that ended or failed is handled elsewhere.
+    // Some browsers stop just short of the end: tick() goes on from there.)
+    function onPaused(x) {
+      if (ok(x.duration) && x.currentTime >= x.duration - 0.03) return;
+      if (alive && st.playing && pendingAt === null && x === master() && x.paused && !x.ended && !x.error) pause();
+    }
+    // Played in the small window: every camera plays, not only that one.
+    function onPlayed(x) {
+      if (alive && !st.playing && !starting && pendingAt === null && !x.paused && x === document.pictureInPictureElement) play();
     }
     function frame() {
       drawTime();
@@ -1071,6 +1090,8 @@ export default {
       tiles[k].video.addEventListener('error', () => { if (tiles[k].video.getAttribute('src')) tiles[k].fig.classList.add('err'); });
       tiles[k].video.addEventListener('loadeddata', () => tiles[k].fig.classList.remove('err'));
       tiles[k].video.addEventListener('ended', () => onEnded(tiles[k].video));
+      tiles[k].video.addEventListener('pause', () => onPaused(tiles[k].video));
+      tiles[k].video.addEventListener('play', () => onPlayed(tiles[k].video));
     }
 
     // ---------- controls ----------

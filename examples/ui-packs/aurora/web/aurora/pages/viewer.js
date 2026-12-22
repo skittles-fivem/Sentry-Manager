@@ -590,7 +590,7 @@ export default {
       // its recording in Footage, where it is protected or deleted (a drive from the evening before is on its own day)
       const foot = q('#vw-foot');
       foot.hidden = !c;
-      if (c) foot.href = `#/footage/${encodeURIComponent(rec?.day || day)}?at=${encodeURIComponent(c.key)}`;
+      if (c) foot.href = `#/footage/${encodeURIComponent(rec?.day || day)}?at=${encodeURIComponent(c.key)}${rec?.id ? `&rec=${encodeURIComponent(rec.id)}` : ''}`;
       const why = rec?.event ? eventText(rec.event, NAMES) : '';
       q('#vw-why').innerHTML = rec ? `${why ? `<span class="chip">${esc(why)}</span>` : ''}${rec.event?.city ? `<span class="muted small">${icon('pin', 'ico-sm')} ${esc([rec.event.street, rec.event.city].filter(Boolean).join(', '))}</span>` : ''}` : '';
     }
@@ -723,6 +723,8 @@ export default {
         ready.then(() => {
           if (mine !== clipSeq || dead || pauses !== pausedBefore) return;
           ahead.clear();
+          // (the page was hidden while it loaded: nothing plays unseen, except a camera popped out)
+          if (document.hidden && !document.pictureInPictureElement) { pause(); return; }
           play();
         });
       };

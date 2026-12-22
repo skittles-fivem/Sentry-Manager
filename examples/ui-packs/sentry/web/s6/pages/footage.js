@@ -346,7 +346,7 @@ async function renderPage(el, ctx) {
       `${part ? `Moving ${movingText(part, size)} too. ` : ''}${plural(out.moved?.length, 'recording')} moved to the Recycle Bin.${out.skipped?.length ? ' ' + out.skipped.length + ' skipped.' : ''}${out.can?.skip ? ' CAN data was not deleted: ' + out.can.skip : out.can ? ' ' + out.can.removed + ' CAN logs permanently deleted.' : ''}${undo && out.can?.removed ? ' Undo brings back only the footage.' : ''}${moved.length || part ? ' ' + SPACE_LATER : ''}`,
       false,
       undo
-        ? { label: 'Undo', ms: UNDO_MS, run: () => putBack(car, flow.recs, moved) }
+        ? { label: 'Undo', ms: UNDO_MS, run: () => putBack(car, flow.recs, out.items || []) }
         : moved.length || part
           ? OPEN_BIN
           : null,
@@ -354,8 +354,8 @@ async function renderPage(el, ctx) {
     await draw();
   }
   // (Undo works after this page was left too: so not by the page's own scope)
-  async function putBack(car, recs, moved) {
-    const back = await undoMove(car, recs, moved, send);
+  async function putBack(car, recs, items) {
+    const back = await undoMove(car, recs, items, send);
     if (!back) return;
     say(back.text, !back.ok);
     if (!valid()) return;
@@ -632,11 +632,13 @@ async function renderPage(el, ctx) {
       const s = await api('/api/speeds/status');
       for (const chip of document.querySelectorAll('[data-index]')) {
         if (!valid()) return;
-        chip.hidden = !s.running;
+        chip.hidden = !s.running && !s.later;
         chip.textContent = s.running
           ? 'Indexing speed data' +
             (s.total ? ' · ' + Math.round((100 * s.done) / s.total) + '%' : '…')
-          : '';
+          : s.later
+            ? 'Older days: speeds after the conversion'
+            : '';
       }
       // the days' own tags: once when a pass has finished, and now and then while one runs
       const pass = s.running ? 'running' : String(s.finishedAt);

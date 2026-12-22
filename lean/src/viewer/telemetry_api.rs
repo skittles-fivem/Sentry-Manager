@@ -342,8 +342,19 @@ impl Telemetry {
         }
         self.once(key, who, |until| {
             let slot = self.limit.take_until(until).ok_or_else(busy)?;
-            self.read_whole(slot, real, md.size(), key)
+            self.read_whole(Some(slot), real, md.size(), key)
         })
+    }
+
+    /// A clip's records for CAN matching: from the cache, or read and kept for everyone. It takes
+    /// no slot, so the clip on the screen and the lines on the map never wait behind it; a page
+    /// that asks for the same clip meanwhile shares this read.
+    pub fn for_can(&self, real: &Path) -> Result<Bytes, Refused> {
+        let (md, key) = self.identity(real)?;
+        if let Some(body) = self.cached(&key) {
+            return Ok(body);
+        }
+        self.once(&key, "can", |_| self.read_whole(None, real, md.size(), &key))
     }
 
     /// body() for a line on a map: every 8th frame and the last. Of a clip not read whole before,
@@ -375,7 +386,7 @@ impl Telemetry {
                     self.keep(&name, &body);
                     Ok(body)
                 }
-                None => self.read_whole(slot, real, md.size(), key).map(thin),
+                None => self.read_whole(Some(slot), real, md.size(), key).map(thin),
             }
         })
     }
@@ -388,8 +399,8 @@ impl Telemetry {
         std::fs::read_to_string(self.cache_file(name)).ok().filter(|b| !b.is_empty()).map(Bytes::from)
     }
 
-    /// Every record of a clip, read in this slot and cached.
-    fn read_whole(&self, slot: Slot, real: &Path, size: u64, key: &str) -> Result<Bytes, Refused> {
+    /// Every record of a clip, read in this slot (CAN matching has none) and cached.
+    fn read_whole(&self, slot: Option<Slot>, real: &Path, size: u64, key: &str) -> Result<Bytes, Refused> {
         let read = crate::telemetry::read_records(real, size);
         drop(slot);
         let body = match read {

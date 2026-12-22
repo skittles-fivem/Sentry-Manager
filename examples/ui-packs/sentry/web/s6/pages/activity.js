@@ -153,11 +153,11 @@ async function renderPage(el, ctx) {
     }
     put(
       parts.head,
-      `<div class="toolbar"><span class="grow"></span>${admin ? `<button data-clear ${!history.length ? 'disabled' : ''}>Clear finished</button>` : ''}</div>${running.length || mine || speed.running ? '<h2>Now</h2>' : '<p>Nothing running right now</p>'}`,
+      `<div class="toolbar"><span class="grow"></span>${admin ? `<button data-clear ${!history.length ? 'disabled' : ''}>Clear finished</button>` : ''}</div>${running.length || mine || speed.running || speed.later ? '<h2>Now</h2>' : '<p>Nothing running right now</p>'}`,
     );
     put(
       parts.lists,
-      `${speed.running ? `<section class="card"><h3>Indexing speed data</h3>${speed.total ? `<progress value="${speed.done}" max="${speed.total}"></progress><p>${Number(speed.done || 0).toLocaleString()} of ${plural(speed.total, 'clip')} read</p>` : '<p>Reading clips…</p>'}${speed.day ? `<p>Working on ${dayLabel(speed.day)}</p>` : ''}</section>` : ''}${running
+      `${speed.running ? `<section class="card"><h3>Indexing speed data</h3>${speed.total ? `<progress value="${speed.done}" max="${speed.total}"></progress><p>${Number(speed.done || 0).toLocaleString()} of ${plural(speed.total, 'clip')} read</p>` : '<p>Reading clips…</p>'}${speed.day ? `<p>Working on ${dayLabel(speed.day)}</p>` : ''}</section>` : speed.later ? '<section class="card"><h3>Indexing speed data</h3><p>Older days are read when the conversion ends.</p></section>' : ''}${running
         .filter((j) => !mine || j.type !== 'conversion')
         .map(row)
         .join(

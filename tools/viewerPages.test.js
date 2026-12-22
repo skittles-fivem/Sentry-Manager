@@ -212,10 +212,12 @@ for (const name of NAMES) {
     assert.doesNotMatch(src, /Convert it to|no decoder/);
     const c = { key: '2026-12-13_00-05-00', rec: 'r1' };
     let href = '';
-    const draw = (st, details, shownDay) => run({ st: { i: 0, idx: 0, clips: st, segs: st }, details, shownDay, $: () => ({ setAttribute: (_, x) => { href = x; } }) },
+    const draw = (st, details, shownDay, query = '') => run({ params: new URLSearchParams(query), st: { i: 0, idx: 0, clips: st, segs: st }, details, shownDay, $: () => ({ setAttribute: (_, x) => { href = x; } }) },
       `${between(src, '    function drawLink() {', '    function drawPick(')} drawLink();`);
     draw([c], new Map([['r1', { day: '2026-12-12' }]]), '2026-12-13');
     assert.equal(href, '#/footage?day=2026-12-12&at=2026-12-13_00-05-00', 'a drive past midnight is listed the evening before');
+    draw([c], new Map([['r1', { day: '2026-12-12' }]]), '2026-12-13', 'rec=r1');
+    assert.equal(href, '#/footage?day=2026-12-12&at=2026-12-13_00-05-00&rec=r1', 'one opened by itself is named');
     draw([], new Map(), '2026-12-13');
     assert.equal(href, '#/footage?day=2026-12-13');
     draw([], new Map(), null);
@@ -229,14 +231,14 @@ test('horizon pauses behind other tabs unless a camera is popped out', () => {
   assert.doesNotMatch(PAGE.horizon, /visibilitychange/);
 });
 
-test('flux: Fullscreen on an iPhone opens the camera that is large, or says it is not available', () => {
+test('flux: Pop out and Fullscreen on an iPhone take the camera that is large, or says it is not available', () => {
   const said = [];
   const video = () => ({ error: null, opened: 0, getAttribute: () => 'x', webkitEnterFullscreen() { this.opened += 1; } });
   const tiles = { front: { video: video() }, back: { video: video() } };
   const st = { layout: 'grid', segs: [{}], idx: 0 };
   const button = {};
   const $ = (s) => (s === '#vw-full' ? button : {}); // (a box without requestFullscreen)
-  run({ $, st, tiles, document: {}, bigIn: () => 'back', master: () => tiles.front.video, toast: (x) => said.push(x) }, between(PAGE.flux, "    $('#vw-full').onclick = () => {", "    $('#vw-tele-btn')"));
+  run({ $, st, tiles, document: {}, bigIn: () => 'back', master: () => tiles.front.video, toast: (x) => said.push(x) }, `${between(PAGE.flux, '    function shown() {', '    const activeVideos')}${between(PAGE.flux, "    $('#vw-full').onclick = () => {", "    $('#vw-tele-btn')")}`);
   button.onclick();
   assert.deepEqual([tiles.front.video.opened, tiles.back.video.opened], [1, 0]);
   st.layout = 'focus';
@@ -245,4 +247,5 @@ test('flux: Fullscreen on an iPhone opens the camera that is large, or says it i
   delete tiles.back.video.webkitEnterFullscreen;
   button.onclick();
   assert.match(said[0], /not available/);
+  assert.match(PAGE.flux, /attachViewerExtras\(\{[^}]*main: \(\) => shown\(\)/);
 });

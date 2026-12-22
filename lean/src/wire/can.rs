@@ -34,14 +34,15 @@ fn camera_of(rel: &str) -> Option<String> {
 }
 
 /// A clip's records as the Viewer reads them: kept in data/telemetry, one read for everyone who
-/// asks at once, and in its line of reads. None when it gives none (busy, not readable, or a clip
-/// without records): the caller then reads the clip itself, so a busy line is never "no data".
+/// asks at once, but outside its line of reads (a page never waits behind CAN matching). A clip
+/// without records is an answer too. None only when busy or not readable: the caller then reads the
+/// clip itself, so busy is never "no data".
 fn kept_telemetry(t: &crate::viewer::telemetry_api::Telemetry, real: &Path) -> Option<Value> {
     // (the Viewer's key is of the real path; a drive's clips come by the vehicle's folder as set)
     let real = std::fs::canonicalize(real).ok()?;
-    let (_, body) = t.for_file(&real, "can").ok()?;
+    let body = t.for_can(&real).ok()?;
     let v: Value = serde_json::from_slice(&body).ok()?;
-    v["frames"].as_array().is_some_and(|f| !f.is_empty()).then_some(v)
+    v["frames"].is_array().then_some(v)
 }
 
 impl CanCtx for CoreCan {
@@ -362,7 +363,7 @@ pub async fn serve_upload(can: Arc<Can>, req: axum::http::Request<axum::body::Bo
 #[cfg(test)]
 mod telemetry_tests {
     use super::*;
-    use crate::viewer::telemetry_api::{body_of, Limiter, Telemetry};
+    use crate::viewer::telemetry_api::{body_of, Limiter, Telemetry, WAITING_EACH};
     use crate::viewer::testkit::{clip, drive, tmp};
 
     #[test]
@@ -390,20 +391,26 @@ mod telemetry_tests {
     }
 
     #[test]
-    fn a_busy_line_or_a_clip_without_records_leaves_the_clip_to_a_read_of_its_own() {
+    fn can_matching_takes_no_slot_and_only_a_busy_or_unreadable_clip_has_no_answer() {
         let dir = tmp("can-telemetry-busy");
         let limit = Limiter::new(|| 1);
-        let mut t = Telemetry::new(dir.join("cache"), limit.clone());
-        t.line_wait = std::time::Duration::from_millis(30);
+        let t = Telemetry::new(dir.join("cache"), limit.clone());
         let file = dir.join("2026-12-12_20-00-00-front.mp4");
         drive(&file, &[10.0], 41.0, -87.0);
-        let held = limit.take();
+        // too many wait already: busy, not "no data"
+        let places: Vec<_> = (0..WAITING_EACH).map(|_| t.waiting.take("can").unwrap()).collect();
         assert!(kept_telemetry(&t, &file).is_none());
-        drop(held);
+        drop(places);
+        // the one slot is taken by a page: read all the same, without waiting for it
+        let held = limit.take();
         assert!(kept_telemetry(&t, &file).is_some());
+        drop(held);
         let bare = dir.join("2026-12-12_20-01-00-front.mp4");
         clip(&bare, 4, &[None; 8], 4);
-        assert!(kept_telemetry(&t, &bare).is_none());
+        assert_eq!(kept_telemetry(&t, &bare).unwrap()["frames"], serde_json::json!([]));
+        // kept as well: the clip is not read again for it
+        let (_, key) = t.identity(&std::fs::canonicalize(&bare).unwrap()).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(format!("cache/{key}.json"))).unwrap(), body_of(&[]));
         assert!(kept_telemetry(&t, &dir.join("gone-front.mp4")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }

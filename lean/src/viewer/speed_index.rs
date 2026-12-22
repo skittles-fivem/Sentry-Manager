@@ -976,6 +976,10 @@ impl SpeedIndex {
         if failed > 0 {
             out["failed"] = json!(failed);
         }
+        // (not all is indexed though nothing runs: older days wait for the conversion to end)
+        if self.later.load(Ordering::SeqCst) {
+            out["later"] = json!(true);
+        }
         out
     }
 

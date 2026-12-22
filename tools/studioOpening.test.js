@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
+const vm = require('node:vm');
 
 const ROOT = path.join(__dirname, '..');
 const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8').replace(/\r\n/g, '\n');
@@ -169,4 +170,48 @@ test('put away before it started, it stops following too', async () => {
     await sleep(50);
     assert.equal(unsubs, 1);
   } finally { c.destroy(); }
+});
+
+test('the page subscribes once for each stream, so one unsubscribe ends the live updates', async () => {
+  const calls = [];
+  const streams = [];
+  const noop = () => {};
+  const el = () => ({ dataset: {}, style: {}, addEventListener: noop, append: noop, querySelector: () => null });
+  const window = { addEventListener: noop, open: noop };
+  const ctx = {
+    window, console, location: { search: '', pathname: '/studio/encoder.html', href: '' }, top: { location: {} },
+    fetch: async (url) => {
+      const name = /\/invoke\/(\w+)$/.exec(url)?.[1];
+      if (name) calls.push(name);
+      return { ok: true, status: 200, json: async () => (name === 'getCurrent' ? { ok: true, value: { id: 'j', revision: 3 } } : {}) };
+    },
+    document: { documentElement: el(), addEventListener: noop, createElement: el, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], body: el() },
+    crypto: { randomUUID: () => 'test-client' }, navigator: { userAgent: 'node' },
+    URLSearchParams, AbortSignal, AbortController, setTimeout, clearTimeout,
+    EventSource: function () {
+      const on = {};
+      const stream = { readyState: 1, addEventListener: (type, fn) => { (on[type] ||= []).push(fn); }, close: noop, hello: () => on.hello.forEach((fn) => fn()) };
+      streams.push(stream);
+      return stream;
+    }
+  };
+  ctx.self = ctx.globalThis = ctx;
+  vm.runInNewContext(SHIM, ctx);
+  const api = window.electronAPI;
+  const got = [];
+  const since = async () => { await settle(); return calls.splice(0); };
+  await since();
+  const off = api.onConverterProgress((p) => got.push(p.revision));
+  assert.deepEqual(await since(), [], 'the stream is not greeted yet');
+  streams[0].hello();
+  assert.deepEqual(await since(), ['subscribeProgress']);
+  off();
+  assert.deepEqual(await since(), ['unsubscribeProgress']);
+  api.onConverterProgress((p) => got.push(p.revision));
+  assert.deepEqual(await since(), ['subscribeProgress']);
+  assert.deepEqual(got, []);
+  // a reconnect: a new stream on the server, and what was missed
+  streams[0].hello();
+  assert.deepEqual(await since(), ['subscribeProgress', 'getCurrent']);
+  assert.deepEqual(got, [3]);
 });

@@ -141,6 +141,8 @@ pub fn skip_why(skipped: &[Skip]) -> String {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Trashed {
     pub moved: Vec<String>,
+    /// the bin item each of `moved` became: what Undo puts back (two recordings can have one label)
+    pub items: Vec<String>,
     pub skipped: Vec<Skip>,
     pub bytes: u64,
 }
@@ -149,6 +151,7 @@ impl Trashed {
     pub fn json(&self) -> Value {
         json!({
             "moved": self.moved,
+            "items": self.items,
             "skipped": self.skipped.iter().map(|s| {
                 let mut v = json!({ "id": s.id, "reason": s.reason });
                 if let Some(m) = &s.message { v["message"] = json!(m); }
@@ -447,6 +450,7 @@ pub fn trash_parts(app: &Arc<App>, vid: &str, ids: &[String], parts: &HashMap<St
             // (a scan of this source walking now does not put them back)
             app.footage.scan_lock(vid).moved.lock().unwrap().extend(moved.iter().map(|m| (inv.root.clone(), m.rel.clone())));
             result.moved.push(rec.id.clone());
+            result.items.push(id.clone());
             result.bytes += bytes;
             remove_empty_dirs(&root, &rels, &is_kept_dir);
         });

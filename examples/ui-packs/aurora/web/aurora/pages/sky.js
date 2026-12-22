@@ -71,7 +71,7 @@ function hero(v) {
       ${cars}
       <div class="hero-actions">
         <a class="btn primary" href="#/footage">${icon('film')} Browse footage</a>
-        <a class="btn" href="#/viewer">${icon('play')} Play latest</a>
+        <a class="btn" href="#/viewer?autoplay=1">${icon('play')} Play latest</a>
         <button class="btn" type="button" id="scan">${icon('refresh')} Refresh</button>
       </div>
     </div>

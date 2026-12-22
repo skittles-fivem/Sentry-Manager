@@ -274,8 +274,8 @@ impl App {
     }
 
     /// scan_now after files were put back: a scan that began its walk before they were is no
-    /// answer. A whole one that began after them is, so several put back at once are followed by
-    /// one or two walks in all, not one each.
+    /// answer. A whole one that began after them is, so those put back during one walk share the
+    /// next.
     pub fn scan_fresh(self: &Arc<Self>, vid: &str, light: bool) -> Res<VehicleState> {
         self.scan_with(vid, light, false)
     }

@@ -463,6 +463,7 @@ fn while_a_conversion_runs_the_newest_days_are_indexed_and_the_rest_after_it() {
     let s = idx.status();
     assert_eq!((s["running"].clone(), s["total"].clone(), s["done"].clone(), s["last"].clone(), s.get("failed")), (json!(false), json!(7), json!(7), json!(6), None), "{s}");
     assert!(idx.unfinished(), "the older days are still to come");
+    assert_eq!(s["later"], json!(true), "and the page is told so");
     // a clip of a later scan, the conversion still at it
     film(&rel(10, 1));
     car.scan();
@@ -475,6 +476,7 @@ fn while_a_conversion_runs_the_newest_days_are_indexed_and_the_rest_after_it() {
     run(&idx);
     assert_eq!(read(), (1..=10).collect::<Vec<u32>>());
     assert!(!idx.unfinished());
+    assert_eq!(idx.status().get("later"), None);
 }
 
 #[test]
@@ -496,7 +498,7 @@ fn a_conversion_that_starts_during_a_pass_holds_the_older_days_back() {
     car.ctx.converting.store(true, Ordering::SeqCst);
     idx.settled();
     let s = idx.status();
-    assert_eq!((s["done"].clone(), s["total"].clone()), (json!(28), json!(28)), "seven days of four clips: {s}");
+    assert_eq!((s["done"].clone(), s["total"].clone(), s["later"].clone()), (json!(28), json!(28), json!(true)), "seven days of four clips: {s}");
     assert!(idx.day("v1", "2026-10-03").is_empty() && idx.day("v1", "2026-10-04").len() == 4);
 }
 

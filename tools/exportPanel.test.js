@@ -492,4 +492,6 @@ test('the small panel keeps clear of the player controls on a phone held sideway
   // (the same screens as those it opens small on)
   assert.match(src, /@media \(max-width:600px\),\(max-height:480px\)\{\.xp\.xp-small\{bottom:var\(--xp-low,8px\)/);
   assert.match(src, /matchMedia\?\.\('\(max-width:600px\), \(max-height:480px\)'\)/);
+  // (the Viewer inside Original and Sentry: above its 60px bar)
+  assert.match(read('web/studioEmbed.css'), /\.xp \{ --xp-low: 84px;/);
 });

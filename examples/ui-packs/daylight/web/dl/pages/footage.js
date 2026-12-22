@@ -39,7 +39,7 @@ async function followIndex(b, start) {
       await new Promise((r) => setTimeout(r, 3000));
       s = await api('/api/speeds/status');
     }
-    if (b.isConnected && (start || was)) toast(`${s.last ? `Speeds indexed for ${s.last.toLocaleString()} clip${s.last === 1 ? '' : 's'}.` : s.failed ? '' : 'Every clip is indexed already.'}${s.failed ? ` ${s.failed.toLocaleString()} clip${s.failed === 1 ? '' : 's'} could not be read.` : ''}`.trim());
+    if (b.isConnected && (start || was)) toast(`${s.last ? `Speeds indexed for ${s.last.toLocaleString()} clip${s.last === 1 ? '' : 's'}.` : s.failed || s.later ? '' : 'Every clip is indexed already.'}${s.failed ? ` ${s.failed.toLocaleString()} clip${s.failed === 1 ? '' : 's'} could not be read.` : ''}${s.later ? ' Older days are read when the conversion ends.' : ''}`.trim());
   } catch (err) {
     if (start) toast(err.message);
   } finally {
@@ -99,7 +99,7 @@ export async function moveToBin(v, recs, { ask = true } = {}) {
       action: {
         label: 'Undo',
         run: async () => {
-          const back = await undoMove(v.id, recs, out.moved, api);
+          const back = await undoMove(v.id, recs, out.items || [], api);
           if (!back) return; // (the sign-in ended)
           toast(back.text, { kind: back.ok ? 'good' : 'bad' });
           loadVehicles().catch(() => {});

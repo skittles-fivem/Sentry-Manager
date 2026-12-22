@@ -150,6 +150,6 @@ test('Back from the Viewer is not sent to the top of the page, and the bars abov
   assert.match(app, /'sentry-health-bar', 'sentry-app-updated'/);
   assert.match(app, /new Event\('sentry-live-again'\)/);
   const footage = read('pages/footage.js');
-  assert.match(footage, /undoMove\(v\.id, recs, out\.moved, api\)/);
+  assert.match(footage, /undoMove\(v\.id, recs, out\.items \|\| \[\], api\)/);
   assert.match(footage, /leaveFootage\(\{ vehicle: v\.id, day, row: r\.id \}\); go\(/);
 });

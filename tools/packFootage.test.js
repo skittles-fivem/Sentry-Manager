@@ -55,10 +55,10 @@ for (const [name, dir] of Object.entries(DIR)) {
   });
 
   test(`${name}: the row to come back to is current once it is in the list`, () => {
-    const run = (o) => new Function('o', 'withClip', `
+    const run = (o) => new Function('o', 'withClip', 'params', `
       let { recs, partial = false, backRow = '', want = '' } = o; const shown = recs; const f = { cur: 0, cursor: 0 };
       ${between(src, '    /** Once, when it is in the list', horizon ? '    function drawTracks() {' : '    /** live: not asked for')}
-      return { marked, add(more) { recs.push(...more); partial = false; }, at: () => f.${horizon ? 'cur' : 'cursor'} };`)(o, top.withClip);
+      return { marked, add(more) { recs.push(...more); partial = false; }, at: () => f.${horizon ? 'cur' : 'cursor'} };`)(o, top.withClip, new URLSearchParams(o.query));
     const recs = ['a', 'b', 'c'].map((id, i) => ({ id, start: `2026-12-20 1${i}:00:00`, end: `2026-12-20 1${i}:30:00` }));
     const back = run({ recs: [...recs], backRow: 'c' });
     assert.deepEqual([back.marked(), back.at()], ['', 2]);
@@ -68,6 +68,11 @@ for (const [name, dir] of Object.entries(DIR)) {
     at.add(recs.slice(1));
     assert.deepEqual([at.marked(), at.at()], ['b', 1]);
     assert.equal(at.marked(), '');
+    // the drive that was open in the Viewer, not the event inside it; gone from the list: by its time
+    const both = [{ id: 'event', start: '2026-12-20 14:20:00', end: '2026-12-20 14:30:00' }, { id: 'drive', start: '2026-12-20 14:00:00', end: '2026-12-20 15:00:00' }];
+    const asked = (query) => run({ recs: [...both], want: '2026-12-20_14-25-00', query }).marked();
+    assert.deepEqual([asked('rec=drive'), asked('rec=gone'), asked('')], ['drive', 'event', 'event']);
+    assert.equal(run({ recs: [...both], query: 'rec=drive' }).marked(), '', 'only with a clip to go to');
   });
 
   test(`${name}: Footage takes the filters, the search and the row back from the Viewer`, () => {
@@ -76,6 +81,49 @@ for (const [name, dir] of Object.entries(DIR)) {
     assert.match(src, /leaveFootage\(\{ \.\.\.now\(\), row: r\.id \}\);\n\s*go\(/);
     assert.match(src, /= watchLeaving\(/);
     assert.ok(src.indexOf('footageBack(v.id)') < src.indexOf('history.replaceState('));
+  });
+
+  test(`${name}: a date is opened after a pause in typing, not at each key`, () => {
+    const id = horizon ? 'ft' : 'fo';
+    const f = { day: '2026-12-20', date: '2026-12-20' };
+    const on = {};
+    const picked = [];
+    const told = [];
+    let wait = null;
+    const debounce = (go, ms) => (...a) => { assert.ok(ms >= 500); wait = () => go(...a); };
+    const env = {
+      f, debounce, nearestDay: top.nearestDay, days: { dates: ['2026-12-20', '2026-12-18', '2026-11-11', '2026-11-09'] }, toast: (t) => told.push(t), dayName: String, dayTitle: String,
+      $: () => ({ addEventListener: (type, fn) => { on[type] = fn; } }), drawDays() {}, loadDays: async () => {}, pickDay: (d) => { picked.push(d); f.day = f.date = d; }
+    };
+    const page = new Function(...Object.keys(env), `let alive = true; let seek = '';
+      ${between(src, '    const goToDate = ', `    $('#${id}-date').addEventListener('blur'`)} return { leave() { alive = false; } };`)(...Object.values(env));
+    const type = (value) => { const target = { value }; on.change({ target }); target.value = f.day; }; // (blur puts the open day back)
+    type('2026-01-20');
+    type('2026-11-20');
+    assert.deepEqual([picked, told], [[], []]);
+    wait();
+    assert.deepEqual([picked, told.length], [['2026-11-11'], 1]);
+    // another day was clicked meanwhile, or the page was left
+    type('2026-11-09');
+    f.day = f.date = '2026-12-18';
+    wait();
+    type('2026-11-09');
+    page.leave();
+    wait();
+    assert.deepEqual(picked, ['2026-11-11']);
+  });
+
+  test(`${name}: "Index speeds" does not say all is read while older days wait for a conversion`, async () => {
+    const says = async (answer) => {
+      const told = [];
+      const follow = page({ api: async () => ({ running: false, last: 0, ...answer }), toast: (t) => told.push(t) }, between(src, 'async function followIndex(', '\n}\n') + '\n}', 'followIndex');
+      await follow({ innerHTML: '', dataset: {}, isConnected: true }, true);
+      return told[0];
+    };
+    assert.equal(await says({}), 'Every clip is indexed already.');
+    assert.equal(await says({ later: true }), 'Older days are read when the conversion ends.');
+    assert.equal(await says({ last: 2, later: true }), 'Speeds indexed for 2 clips. Older days are read when the conversion ends.');
+    assert.equal(await says({ failed: 1 }), '1 clip could not be read.');
   });
 
   const opened = (day, days) => {
@@ -200,7 +248,7 @@ for (const [name, dir] of Object.entries(DIR)) {
 
   test(`${name}: a move says that no space is free yet, and offers the way back`, () => {
     assert.equal(src.split('SPACE_LATER').length - 1, 5, 'the import, two questions and two messages');
-    assert.match(src, /undoMove\(v\.id, list, out\.moved, api\)/);
+    assert.match(src, /undoMove\(v\.id, list, \(?out\.items \|\| \[\]\)?, api\)/);
     assert.match(src, /label: 'Open Recycle Bin', run: \(\) => go\('#\/bin'\)/);
   });
 
@@ -226,6 +274,17 @@ for (const [name, dir] of Object.entries(DIR)) {
     assert.match(main, /console\.warn\(err\);\n\s*\/\/ \(the browser keeps a module[^\n]*\n[^]{0,400}location\.reload\(\)/);
   });
 }
+
+test('flux: By recording after "Show in Footage" ends with its day, also once a filter let the clip go', () => {
+  const src = read('flux/web/flux/pages/footage.js');
+  const after = (visit, view, query) => new Function('visit', 'view', 'params', `
+    const f = {}; const last = {}; const location = { hash: '' }; const history = { replaceState() {} }; let leaving = null; let want = ''; let backRow = '';
+    const dayView = () => 'hours'; const toDayStart = () => {}; const $ = () => null; const drawDays = () => {}; const load = () => {};
+    ${between(src, '    function pickDay(day) {', '    let asking = false;')} pickDay('2026-12-18'); return view;`)(visit, view, new URLSearchParams(query));
+  assert.equal(after(true, 'recordings', 'day=2026-12-20&at=x'), 'hours');
+  assert.equal(after(true, 'recordings', 'day=2026-12-20'), 'hours', 'at= went with a filter');
+  assert.equal(after(false, 'recordings', ''), 'recordings');
+});
 
 test('horizon: Shift + click ticks every track in between', () => {
   const code = between(read('horizon/web/hz/pages/footage.js'), '        // Shift: every track', '        if (e.target.checked)');

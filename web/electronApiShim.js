@@ -85,7 +85,7 @@
   let subscribed = false;
   let retryMs = 1000;
   // the first hello is the page's own start; every later one is a reconnect
-  let connectedBefore = false;
+  let greeted = false;
   function ensureEvents() {
     if (source) return;
     source = new EventSource(`/api/converter/events?client=${encodeURIComponent(clientId)}`);
@@ -117,12 +117,11 @@
     // starts an automatic job, or a job finished): the current job arrives as
     // a full update, so the page shows it instead of the last one it saw.
     source.addEventListener('hello', async () => {
+      const again = greeted;
+      greeted = true;
       if (!subscribed) return;
       await invoke('subscribeProgress');
-      if (!connectedBefore) {
-        connectedBefore = true;
-        return;
-      }
+      if (!again) return;
       const current = await invoke('getCurrent');
       const snapshot = current?.ok ? current.value : null;
       if (!snapshot?.id) return;
@@ -377,7 +376,9 @@
       set.add(callback);
       if (set.size === 1) {
         subscribed = true;
-        waitOpen().then(() => invoke('subscribeProgress'));
+        // once for each stream (the server counts them, and one unsubscribe takes back one):
+        // before the first hello, that hello does it
+        if (greeted) invoke('subscribeProgress');
       }
       let active = true;
       return () => {

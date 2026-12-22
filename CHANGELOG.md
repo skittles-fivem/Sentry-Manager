@@ -25,14 +25,14 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 
 - Viewer: speed, gear and pedals no longer wait behind the map line of the whole day, and are asked for before the next clip starts. The map line reads about an eighth of what it did for H.264 and H.265 clips.
 - While a long conversion runs, the newest seven days of footage still get their moments, places and driving totals. Older days follow when it ends.
-- Conversions give way to the pages, to previews you ask for and to exports. With nothing else to do they run as fast as before.
+- Conversions give way to the pages and to previews you ask for. With nothing else to do they run as fast as before.
 - Clips converted in place keep their card picture, and their match with the car data when every frame kept its exact time, so these are not made or read again.
-- Putting several items back from the Recycle Bin looks through the car's footage once or twice in all, not once for every item.
+- Putting several items back from the Recycle Bin no longer looks through the car's footage once for every item: those put back while it is looking share the next look.
 - One damaged clip no longer makes a graphics card decode every later clip the slow way. A helper server with an NVIDIA or VA-API card keeps the video on the card while converting, and goes on as before if it cannot.
 - Going back from the Viewer returns to the hour or recording you pressed. Horizon and Flux also keep the search and the Protected filter. Show in Footage in Horizon, Flux and Aurora opens the day at the recording you are watching.
 - Export remembers the camera choice you used last. On a phone it opens as a small strip, so you can still play and scrub while you mark the start and the end.
 - Viewer: a moment you pick starts playing with the cameras in sight, an event says in plain words what happened and which camera saw it, and a clip that cannot play says what helps.
-- The pages say what time the server uses for conversion hours and cleanup, and how far that is from yours. Horizon and Flux let you pick the hours from a list in your own clock.
+- The pages say what time the server uses for conversion hours and cleanup, and how far that is from yours. Horizon and Flux let you pick the hours from a list, written in the 12-hour or 24-hour style you use.
 - Health says at the top whether everything is working. The low-space alert says how much is left and what to do, and a share problem shows the advice next to the error.
 - Settings > Updates has a Copy button and the steps for Synology and TrueNAS. In Horizon the 24-hour clock and kilometers are now under Settings > Appearance, which was called Background.
 - Footage in Horizon and Flux: the search finds times and dates the way you see them. In Horizon and Original the buttons for ticked recordings stay in sight, and Horizon has Shift + click to tick everything in between.
@@ -47,7 +47,7 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 - Horizon, Flux and Aurora: with one event open, tapping a moment outside it did nothing. It now opens the day at that moment. In Horizon and Flux, scrolling with a thumb on the timeline no longer jumps the video.
 - A cleanup rule that is off no longer says that it will move recordings, and moving footage to the Recycle Bin says that the space comes free when the bin is emptied.
 - Horizon and Flux: Check now under Automatic conversion keeps what you typed, and a cancelled conversion can be cleared from the page.
-- Daylight and Aurora: Play starts playing at once, and in Daylight an event opens just before it happened, not at its first minute.
+- Daylight and Aurora: Play starts playing at once (not when you asked for less motion), and in Daylight an event opens just before it happened, not at its first minute.
 
 ## Build 194: The right time on every clip
 

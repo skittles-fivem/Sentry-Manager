@@ -62,7 +62,7 @@ async function followIndex(b, start) {
       await new Promise((r) => setTimeout(r, 3000));
       s = await api('/api/speeds/status');
     }
-    if (b.isConnected && (start || was)) toast(`${s.last ? `Speeds indexed for ${s.last.toLocaleString()} clip${s.last === 1 ? '' : 's'}.` : s.failed ? '' : 'Every clip is indexed already.'}${s.failed ? ` ${s.failed.toLocaleString()} clip${s.failed === 1 ? '' : 's'} could not be read.` : ''}`.trim());
+    if (b.isConnected && (start || was)) toast(`${s.last ? `Speeds indexed for ${s.last.toLocaleString()} clip${s.last === 1 ? '' : 's'}.` : s.failed || s.later ? '' : 'Every clip is indexed already.'}${s.failed ? ` ${s.failed.toLocaleString()} clip${s.failed === 1 ? '' : 's'} could not be read.` : ''}${s.later ? ' Older days are read when the conversion ends.' : ''}`.trim());
   } catch (err) {
     if (start) toast(err.message);
   } finally {
@@ -322,15 +322,18 @@ export default {
       box.scrollTop += row.top - at.top - (box.clientHeight - row.height) / 2;
       box.scrollLeft += row.left - at.left - (box.clientWidth - row.width) / 2;
     }
-    $('#ft-date').addEventListener('change', (e) => {
-      const { value } = e.target;
+    // (browsers tell of every key that leaves a whole date: 1 on the way to 11 is January. So it waits
+    // for a pause in typing, and lets go when another day was opened meanwhile)
+    const goToDate = debounce((value, from) => {
+      if (!alive || f.day !== from) return;
       const day = nearestDay(value, days.dates || []);
       if (!day) return;
       if (day !== value) toast(`No footage on ${dayName(value, true)}. Showing ${dayName(day, true)}.`);
       seek = day;
       if (day !== f.day) pickDay(day); else drawDays();
       if (seek) loadDays().finally(() => { seek = ''; }); // (an old day: the list is read as far as it)
-    });
+    }, 700);
+    $('#ft-date').addEventListener('change', (e) => goToDate(e.target.value, f.day));
     $('#ft-date').addEventListener('blur', (e) => { e.target.value = f.day; });
     $('#ft-days').addEventListener('click', (e) => {
       const older = e.target.closest('[data-older]');
@@ -545,10 +548,10 @@ export default {
       }
     }
     /** Once, when it is in the list: the recording played last is the current row again, or the one
-     *  with the clip asked for is. The latter's id is returned: it is still to be brought in sight. */
+     *  with the clip asked for is (rec= names it when the Viewer had one open). The latter's id is returned: it is still to be brought in sight. */
     function marked() {
       if (!recs.length) return '';
-      const id = backRow || (partial ? '' : withClip(shown, want)?.id) || '';
+      const id = backRow || (partial ? '' : (want && shown.find((r) => r.id === params.get('rec')) || withClip(shown, want))?.id) || '';
       const at = id ? shown.findIndex((r) => r.id === id) : -1;
       if (at >= 0) f.cur = at;
       const show = at >= 0 && want ? id : '';
@@ -692,7 +695,7 @@ export default {
     const undo = (list, out) => (out.moved.length ? {
       label: 'Undo',
       run: async () => {
-        const got = await undoMove(v.id, list, out.moved, api);
+        const got = await undoMove(v.id, list, out.items || [], api);
         if (!got) return; // (the sign-in ended)
         toast(got.text, got.ok ? 'ok' : 'bad');
         if (alive) await Promise.all([loadRecs(), loadDays(), loadHours()]);

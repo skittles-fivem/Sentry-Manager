@@ -139,6 +139,23 @@ test('footage: the index tags are read again once the index is done', async () =
   assert.equal(asked, 2);
 });
 
+test('footage: older days that wait for the conversion are said, not left out', async () => {
+  const src = read('pages/footage.js');
+  const chip = {};
+  const look = (status) => new Function('api', 'document', `
+    const valid = () => true; let lastPass; let tagsAt = 0; const daysRead = null;
+    const indexTags = async () => {};
+    ${between(src, '  async function indexStatus() {', '  /** The index tags of the days shown')}
+    return indexStatus();`)(async () => status, { querySelectorAll: () => [chip] });
+  await look({ running: false, later: true, finishedAt: 1 });
+  assert.equal(chip.hidden, false);
+  assert.match(chip.textContent, /Older days/);
+  await look({ running: true, later: true, done: 1, total: 4 });
+  assert.equal(chip.textContent, 'Indexing speed data · 25%');
+  await look({ running: false, finishedAt: 2 });
+  assert.deepEqual([chip.hidden, chip.textContent], [true, '']);
+});
+
 test('footage check: a read that failed is tried again, and said once', async () => {
   const src = read('pages/health.js');
   const answers = [{ running: true, done: 10, total: 100 }, null, null, { checked: 100 }];

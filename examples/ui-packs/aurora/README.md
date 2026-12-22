@@ -49,8 +49,9 @@ same place, or open `/original` in a browser.
   Sentry and Saved events, Play, Export). **By recording** instead shows select
   all and each recording as a glass card (play, protect/unprotect,
   move to the Bin with an Undo, files with codecs and downloads), and bulk
-  actions. `#/footage/<day>?at=<clip>` (the Viewer's **Show in Footage**) marks
-  the recording with that clip; `?all=1` opens the day without a filter. Back
+  actions. `#/footage/<day>?at=<clip>&rec=<recording>` (the Viewer's **Show in
+  Footage**) marks that recording, or the one with that clip; `?all=1` opens
+  the day without a filter. Back
   from the Viewer returns to the hour or recording that was pressed.
 - **Viewer**: the six cameras as a cockpit. A row of hour buttons
   plays one hour of the day or the whole day (`?hour=15` in the address;

@@ -314,3 +314,27 @@ test('the day\'s line waits until the map is in sight', async (t) => {
   assert.deepEqual([seen, gone], [true, 1]);
   for (const name of Object.keys(PACKS)) assert.match(viewer(name), /async function loadRoute\(\) \{[\s\S]{0,300}await (mapSeen|whenSeen\()/, name);
 });
+
+test('aurora: a clip opened to play does not start in a tab hidden while it loaded', async () => {
+  const start = async (page) => {
+    const seen = [];
+    const vids = Object.fromEntries(CAMS.map((c) => [c, new Video()]));
+    const env = {
+      ...await camSync(), showLarge: none, document: page,
+      CAMS, vids, NAMES: {}, opts: { speed: 1 }, dead: false, durations: [60], clips: [{ key: 'a', cams: files('a') }], media: String,
+      camEl: () => ({ classList: { add: none, remove: none } }), note: none, scrubPos: null, scrubber: { warm: none, show: none, release: none },
+      ahead: { follow: none, clear: none }, readyTogether: async () => {}, title: none, loadTelemetry: none, paint: none, fin: Number.isFinite,
+      play: () => seen.push('play'), pause: () => seen.push('pause')
+    };
+    run(env, `let index = 0; let master = null; let playing = false; let focus = null;
+      ${between(viewer('aurora'), '    function pickMaster() {', '    function play() {')}
+      function now() { return pendingAt ?? vids[master].currentTime; }
+      return loadClip;`)(0, 0, true);
+    vids.front.ready();
+    await settle();
+    return seen;
+  };
+  assert.deepEqual(await start({ hidden: false, pictureInPictureElement: null }), ['play']);
+  assert.deepEqual(await start({ hidden: true, pictureInPictureElement: null }), ['pause']);
+  assert.deepEqual(await start({ hidden: true, pictureInPictureElement: {} }), ['play'], 'a camera popped out is watched');
+});

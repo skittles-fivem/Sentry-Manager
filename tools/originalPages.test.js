@@ -83,13 +83,13 @@ test('after a move the message says no space is free yet and has Undo; a refused
     await trash({ id: 'car' }, ['a']);
     return { told, asked, undone };
   };
-  const r = await move({ moved: ['a'], skipped: [], bytes: 5, can: { removed: 2 } });
+  const r = await move({ moved: ['a'], items: ['bin-a'], skipped: [], bytes: 5, can: { removed: 2 } });
   assert.match(r.asked, /The space comes free when the Recycle Bin is emptied\./);
   const [text, bad, { action, ms }] = r.told[0];
   assert.match(text, /The space comes free when the Recycle Bin is emptied\..* Undo brings back only the footage\.$/);
   assert.deepEqual([bad, action.label, ms], [false, 'Undo', 10000]);
   await action.run();
-  assert.deepEqual(r.undone, [['car', [{ id: 'a', bytes: 5 }], ['a']]]);
+  assert.deepEqual(r.undone, [['car', [{ id: 'a', bytes: 5 }], ['bin-a']]]);
   assert.equal(r.told[1][0], 'Put back where it was.');
   const none = await move({ moved: [], skipped: [{ id: 'a', reason: 'protected' }], bytes: 0 });
   assert.equal(none.told[0][2].action, undefined);

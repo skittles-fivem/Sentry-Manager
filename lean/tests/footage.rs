@@ -209,7 +209,8 @@ fn trash_restore_and_delete_forever() {
     let f = fixture("bin", &[(A, b"clip"), (A2, b"clip!"), (B, b"other"), (EV, b"event"), (EVT, b"png")]);
     let a = id_at(&f.app, "2020-01-01 08:00:00");
     let out = call(&f, "POST", "vehicles/car/trash", json!({ "ids": [a, "nope"] })).unwrap();
-    assert_eq!(out, json!({ "moved": [a], "skipped": [], "bytes": 9 }));
+    let binned = f.core.db().bin_items(Some("car")).unwrap()[0].id.clone();
+    assert_eq!(out, json!({ "moved": [a], "items": [binned], "skipped": [], "bytes": 9 }));
     assert!(!f.root.join(A).exists() && f.root.join("TeslaCam/RecentClips").is_dir(), "files moved, the clip folder stays");
     let items = call(&f, "GET", "bin", json!(null)).unwrap()["items"].clone();
     assert_eq!(items.as_array().unwrap().len(), 1);
@@ -260,6 +261,34 @@ fn trash_restore_and_delete_forever() {
     assert_eq!(call(&f, "POST", "bin/empty", json!({ "confirm": true })).unwrap(), json!({ "deleted": 1, "failed": 0, "bytes": 8 }));
     assert_eq!(f.core.db().bin_items(None).unwrap().len(), 0);
     assert_eq!(f.core.jobs.lock().unwrap().last().unwrap(), &("done".to_string(), "8 B freed".to_string()));
+}
+
+/// Two events that begin with the same clip have one label in the bin: the answer's item ids tell
+/// them apart, so Undo puts back the one that was moved.
+#[test]
+fn the_trash_answer_names_the_bin_item_of_each_recording() {
+    const FIRST: &str = "TeslaCam/SentryClips/2020-01-02_10-04-00/2020-01-02_10-00-00-front.mp4";
+    const SECOND: &str = "TeslaCam/SentryClips/2020-01-02_10-07-00/2020-01-02_10-00-00-front.mp4";
+    let f = fixture("binitems", &[(FIRST, b"one"), (SECOND, b"two!")]);
+    let of = |rel: &str| f.app.state_of("car").unwrap().recordings.iter().find(|r| r.files().any(|(x, _)| x == rel)).unwrap().id.clone();
+    let (first, second) = (of(FIRST), of(SECOND));
+    assert_ne!(first, second);
+    let item = |id: &str| {
+        let out = call(&f, "POST", "vehicles/car/trash", json!({ "ids": [id] })).unwrap();
+        assert_eq!((out["moved"].clone(), out["items"].as_array().unwrap().len()), (json!([id]), 1), "{out}");
+        f.core.db().bin_item(out["items"][0].as_str().unwrap()).unwrap().unwrap()
+    };
+    let (a, b) = (item(&first), item(&second));
+    assert_eq!(a.label, b.label);
+    assert_eq!((a.files[0].rel.as_str(), b.files[0].rel.as_str()), (FIRST, SECOND));
+    // the older of the two is put back, the newer one stays
+    call(&f, "POST", &format!("bin/{}/restore", a.id), json!({})).unwrap();
+    assert!(f.root.join(FIRST).exists() && !f.root.join(SECOND).exists());
+    // one that did not move has no item
+    f.core.busy.lock().unwrap().insert(f.root.join(FIRST));
+    f.app.scan_now("car", false).unwrap();
+    let out = call(&f, "POST", "vehicles/car/trash", json!({ "ids": [of(FIRST)] })).unwrap();
+    assert_eq!((out["moved"].clone(), out["items"].clone()), (json!([]), json!([])));
 }
 
 #[test]

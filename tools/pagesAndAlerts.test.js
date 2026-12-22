@@ -240,6 +240,9 @@ for (const [name, file] of Object.entries(FOOTAGE)) {
     assert.equal(await says({ last: 0 }), 'Every clip is indexed already.');
     assert.equal(await says({ last: 0, failed: 1 }), '1 clip could not be read.');
     assert.equal(await says({ last: 2, failed: 3 }), 'Speeds indexed for 2 clips. 3 clips could not be read.');
+    // (days older than the newest wait for a conversion: not indexed already)
+    assert.equal(await says({ last: 0, later: true }), 'Older days are read when the conversion ends.');
+    assert.equal(await says({ last: 1, later: true }), 'Speeds indexed for 1 clip. Older days are read when the conversion ends.');
   });
 }
 

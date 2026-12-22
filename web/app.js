@@ -1515,7 +1515,7 @@
         await new Promise((r) => setTimeout(r, 3000));
         s = await api('/api/speeds/status');
       }
-      if (b.isConnected && (start || was)) toast(`${s.last ? `Speeds indexed for ${s.last.toLocaleString()} clip${s.last === 1 ? '' : 's'}.` : s.failed ? '' : 'Every clip is indexed already.'}${s.failed ? ` ${s.failed.toLocaleString()} clip${s.failed === 1 ? '' : 's'} could not be read.` : ''}`.trim());
+      if (b.isConnected && (start || was)) toast(`${s.last ? `Speeds indexed for ${s.last.toLocaleString()} clip${s.last === 1 ? '' : 's'}.` : s.failed || s.later ? '' : 'Every clip is indexed already.'}${s.failed ? ` ${s.failed.toLocaleString()} clip${s.failed === 1 ? '' : 's'} could not be read.` : ''}${s.later ? ' Older days are read when the conversion ends.' : ''}`.trim());
     } catch (err) {
       if (start) toast(err.message, true);
     } finally {
@@ -1796,7 +1796,7 @@
       const moved = out.moved.length;
       const only = moved && out.can?.removed ? ' Undo brings back only the footage.' : '';
       toast(`${plural(moved, 'recording')} moved to the Recycle Bin (${bytes(out.bytes)}).${moved ? later : ''}${why}${canWhy}${only}`, out.skipped.length > 0 && !moved,
-        moved ? { action: { label: 'Undo', run: () => undoTrash(v, recs, out.moved) }, ms: footDays.UNDO_MS } : {});
+        moved ? { action: { label: 'Undo', run: () => undoTrash(v, recs, out.items || []) }, ms: footDays.UNDO_MS } : {});
       ids.forEach((id) => state.footage.selected.delete(id));
     } catch (err) {
       toast(err.message, true);
@@ -1806,8 +1806,8 @@
   }
 
   /** Undo of that move: what was just moved goes back where it was (web/footageDays.js). */
-  async function undoTrash(v, recs, moved) {
-    const back = await footDays.undoMove(v.id, recs, moved, api);
+  async function undoTrash(v, recs, items) {
+    const back = await footDays.undoMove(v.id, recs, items, api);
     if (!back) return; // (signed out: the page goes to the sign-in)
     toast(back.text, !back.ok);
     await loadVehicles().catch(() => {});

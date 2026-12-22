@@ -126,6 +126,34 @@ test('the recording a clip is in', () => {
   assert.equal(recordingAt(recs, 'nonsense'), null);
 });
 
+test('Show in Footage marks the recording that was watched, not an event inside it', () => {
+  const footage = aurora('pages/footage.js');
+  const recordingAt = new Function(`${plain(between(footage, 'export function recordingAt(', 'const thumb = '))} return recordingAt;`)();
+  const recs = [{ id: 'drive 1', start: '2026-12-01 10:00:00', end: '2026-12-01 10:40:00' }, { id: 'event', start: '2026-12-01 10:20:00', end: '2026-12-01 10:30:00' }];
+  const href = /if \(c\) foot\.href = (.*);\n/.exec(aurora('pages/viewer.js'))[1];
+  const link = (rec) => new Function('c', 'rec', 'day', `return ${href};`)({ key: '2026-12-01_10-22-00' }, rec, '2026-12-01');
+  const pick = /const r = (at && shown === 'recordings' .*);\n/.exec(footage)[1];
+  const marked = (hash) => {
+    const query = new URLSearchParams(hash.split('?')[1]);
+    return new Function('at', 'atRec', 'shown', 'recs', 'recordingAt', `return ${pick};`)(query.get('at') || '', query.get('rec') || '', 'recordings', recs, recordingAt)?.id;
+  };
+  assert.equal(marked(link({ id: 'drive 1', day: '2026-12-01' })), 'drive 1');
+  assert.equal(marked(link({ id: 'deleted', day: '2026-12-01' })), 'event', 'gone meanwhile: the one with that clip');
+  assert.equal(marked(link(null)), 'event');
+});
+
+test('a filter picked on a day opened with every kind of footage is there again on Back', () => {
+  const start = /let filt = (.*);\n/.exec(aurora('pages/footage.js'))[1];
+  const keep = { category: 'Sentry', protectedOnly: false };
+  const filt = (query, back = null) => new Function('back', 'at', 'ctx', 'keep', `return ${start};`)(back, new URLSearchParams(query).get('at') || '', { query: new URLSearchParams(query) }, keep).category;
+  assert.equal(filt('all=1'), 'all');
+  assert.equal(filt('at=x'), 'all');
+  assert.equal(filt(''), 'Sentry');
+  assert.equal(filt('all=1', { more: { all: false } }), 'Sentry');
+  assert.equal(filt('all=1', { more: { all: true } }), 'all');
+  assert.equal(filt('', { more: { all: false } }), 'Sentry');
+});
+
 test('an alert\'s button goes to its page, for its vehicle', async () => {
   const { alertLink, ALERT_TARGETS } = await import(pathToFileURL(path.join(ROOT, 'web/alertLinks.js')).href);
   const kept = { 'bin-scope': 'one' };
@@ -195,6 +223,7 @@ test('Play in Footage plays, the speed stays, and only a day in the address offe
   const viewer = aurora('pages/viewer.js');
   const footage = aurora('pages/footage.js');
   assert.match(footage, /play: \(h\) => `\$\{open\(h\)\}&autoplay=1`, export: \(h\) => `\$\{open\(h\)\}&export=1`/);
+  assert.match(aurora('pages/sky.js'), /href="#\/viewer\?autoplay=1">\$\{icon\('play'\)\} Play latest/);
   assert.match(viewer, /store\.set\('speed', s\)/);
   const offer = /offerResume: (.*)\n/.exec(viewer)[1];
   const says = (params, query = '') => new Function('params', 'query', `return ${offer};`)(params, new URLSearchParams(query));

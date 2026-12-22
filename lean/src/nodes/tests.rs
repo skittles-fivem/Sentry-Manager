@@ -654,6 +654,18 @@ fn the_picture_check_decodes_on_the_gpu_and_on_the_cpu_when_that_fails() {
     assert_eq!(calls.lock().unwrap().iter().map(|a| a.contains(&"-hwaccel".to_string())).collect::<Vec<_>>(), vec![false], "no GPU: the CPU");
 }
 
+/// The picture check is part of a conversion: its ffmpeg runs as low as the converter's other tools.
+#[test]
+fn the_picture_checks_ffmpeg_runs_below_the_pages() {
+    let run = super::picture::ffmpeg_runner("sh".into(), Duration::from_secs(30));
+    // (field 19 of /proc/self/stat is the nice value: of the shell itself, which reads it)
+    let args = ["-c", "read -r line < /proc/$$/stat; set -- ${line##*) }; shift 16; echo $1"].map(String::from);
+    let out = String::from_utf8(run(&args, 1000, &Cancel::new()).unwrap()).unwrap();
+    // SAFETY: a plain system call about this thread
+    let own = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    assert_eq!(out.trim().parse::<i32>().unwrap(), own.max(crate::converter::process::TOOL_NICE));
+}
+
 #[test]
 fn picture_check_with_real_ffmpeg_a_genuine_encode_passes_a_black_one_does_not() {
     if !has_tools() {
