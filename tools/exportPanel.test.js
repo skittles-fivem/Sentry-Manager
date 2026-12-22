@@ -255,6 +255,10 @@ test('a clip the car named late has its time worked back, and the hole its name 
   assert.deepEqual(marksAt(day, h(13, 0, 30)), { marks: [{ index: 1, t: 4 }], exact: true });
   assert.deepEqual(marksAt(day, h(13, 1, 30)), { marks: [{ index: 2, t: 4 }], exact: true });
   assert.deepEqual(marksAt([{ ...at('2026-11-04_00-00-20'), lateS: 30 }], h(23, 59, 55)), { marks: [{ index: 0, t: 5 }], exact: true }, 'back over midnight');
+  // a clip of the day that began before midnight does not make the evening before one of its days
+  const early = [{ ...at('2026-11-04_00-00-20'), lateS: 30 }, at('2026-11-04_17-59-00')];
+  for (const past of [false, true]) assert.deepEqual(marksAt(early, h(22), past), { marks: [{ index: 1, t: 60 }], exact: false });
+  assert.deepEqual(marksAt([at('2026-11-03_18-00-00'), { ...at('2026-11-04_00-00-20'), lateS: 30 }], h(0, 5)), { marks: [{ index: 1, t: 60 }], exact: false });
   assert.equal(outside(day.slice(1), h(13, 0, 30)), null);
   // a real hole before a late clip is still one
   assert.equal(follows([at('2026-11-03_12-50-00'), day[1]], 0), false);

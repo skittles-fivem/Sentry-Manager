@@ -90,6 +90,8 @@ These routes of the Node server answer more than it did:
   answer is the same as before.
   A day's `minutes` are its minutes with footage, each once: the sum of the
   day's rows in `/hours` under the same filters, not of its recordings' minutes.
+  The minutes a drive has after midnight are the next day's; when no recording
+  starts on that day, it is not listed and they stay with the day before.
   Its answer has `removedDays` (`["YYYY-MM-DD", …]`, oldest first, the newest
   400) when footage of any day was deleted here or is in the Recycle Bin: such
   a day without footage is not missing.

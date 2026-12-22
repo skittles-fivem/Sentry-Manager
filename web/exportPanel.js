@@ -250,8 +250,9 @@ export function marksAt(clips, seconds, past = false) {
   for (const ms of at) if (Number.isFinite(ms)) days.add(Math.floor(ms / DAY_MS));
   // (a drive's last clip can run over midnight with no clip named for the day after; the nearest
   // footage is looked for only on the days that have clips, and for an end, past: true, also there)
-  const named = new Set(days);
-  for (const d of named) days.add(d + 1);
+  // (by their names: a clip named late can start before midnight, on a day that is not in the list)
+  const named = new Set(clips.map((c) => Math.floor(keyMs(c.key) / DAY_MS)).filter(Number.isFinite));
+  for (const d of named) days.add(d).add(d + 1);
   clips.forEach((c, index) => {
     if (!Number.isFinite(at[index])) return;
     const own = Math.floor(at[index] / DAY_MS);
@@ -263,7 +264,7 @@ export function marksAt(clips, seconds, past = false) {
         const k = `${day} ${c.clockBack && own === day ? 'again' : ''}`;
         const had = found.get(k);
         if (!had || at[index] >= at[had.index]) found.set(k, { index, t });
-      } else if ((past || named.has(day)) && (!near || off < near.off)) near = { off, index, t: t < 0 ? 0 : lenOf(c) };
+      } else if ((named.has(day) || (past && named.has(day - 1))) && (!near || off < near.off)) near = { off, index, t: t < 0 ? 0 : lenOf(c) };
     }
   });
   if (found.size) return { marks: [...found.values()].sort((a, b) => a.index - b.index || a.t - b.t), exact: true };

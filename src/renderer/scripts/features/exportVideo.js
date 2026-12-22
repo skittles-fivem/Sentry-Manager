@@ -671,7 +671,13 @@ export function markToSec(mark) {
     if (!mark) return null;
     const nv = getNativeVideo?.();
     const groups = getState?.()?.collection?.active?.groups || [];
-    const i = groups.findIndex(g => g.id === mark.clip);
+    let i = groups.findIndex(g => g.id === mark.clip);
+    if (i < 0) {
+        // (the same minute from its other copy: an event's or Recent's)
+        const moment = (id) => String(id).split('/').pop();
+        const [key, again] = moment(mark.clip).split('~');
+        i = groups.findIndex(g => moment(g.id) === moment(mark.clip) || (g.keys?.includes(key) && Boolean(g.clockBack) === Boolean(again)));
+    }
     const start = nv?.cumulativeStarts?.[i];
     if (start == null) return null;
     return start + Math.min(mark.second, nv.segmentDurations?.[i] || 60);

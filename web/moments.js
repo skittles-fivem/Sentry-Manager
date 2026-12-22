@@ -114,7 +114,7 @@ export function createMoments(container, { clock = defaultClock, speedUnit = () 
   }
   let items = [];
   let stars = [];
-  let last = { moments: [] };
+  let last = null; // the answer drawn; none while it is on its way or could not be loaded
   let seq = 0;
   let vehicle = null;
   let shownDay = null;
@@ -294,6 +294,7 @@ export function createMoments(container, { clock = defaultClock, speedUnit = () 
       if ((vehicleId || null) !== vehicle) closeStar();
       vehicle = vehicleId || null;
       shownDay = day || null;
+      last = null;
       if (!vehicleId || !day) { list.innerHTML = ''; loadStars(); return; }
       list.innerHTML = '<p class="sentry-moments-note">Looking…</p>';
       loadStars();
@@ -307,8 +308,11 @@ export function createMoments(container, { clock = defaultClock, speedUnit = () 
         if (mine === seq) list.innerHTML = `<p class="sentry-moments-note">${esc(err.message)}</p>`;
       }
     },
-    /** Draw again (the speed unit changed). */
-    refresh() { draw(last); drawStars(); },
+    /** Draw again (the speed unit changed). A star's note being typed is left alone. */
+    refresh() {
+      if (last) draw(last);
+      if (!starList.querySelector('[data-renote-form]')) drawStars();
+    },
     destroy() { seq++; starSeq++; clearTimeout(statusTimer); root.remove(); }
   };
 }

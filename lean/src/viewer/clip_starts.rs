@@ -61,6 +61,10 @@ pub fn late_names(clips: &[Clip]) -> Vec<Option<u32>> {
         if clip.clock_back || follows.clock_back || !overlaps(after) {
             continue;
         }
+        // (names this close are the cameras of one moment, not a clip and the next)
+        if follows.name - clip.name <= ROUNDING {
+            continue;
+        }
         match late_run(clips, i, after) {
             Some(late) => {
                 for (k, l) in late.iter().enumerate() {
@@ -342,6 +346,8 @@ mod tests {
         // a minute late or more is something else
         assert_eq!(late(&[("13-00-51", 90), ("13-01-21", 60)]), [None, None]);
         assert_eq!(late(&[("13-00-51", 89), ("13-01-21", 60)]), [Some(59), None]);
+        // another camera's file named a second later is no next clip
+        assert_eq!(late_names(&[clip("13-00-51", 60), clip("13-00-52", None::<i64>), clip("13-01-51", 60)]), [None; 3]);
     }
 
     #[test]

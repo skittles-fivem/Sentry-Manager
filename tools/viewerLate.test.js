@@ -112,6 +112,10 @@ test('another hour or day: the marks move to their frames, or are cleared', () =
   p.placeExportMarks();
   assert.deepEqual([p.markToSec(p.exportState.startMark), p.markToSec(p.exportState.endMark)], [10, 64]);
   assert.ok(Math.abs(p.exportState.startMarkerPct - (10 / 120) * 100) < 1e-9);
+  // the same minutes from an event's folder
+  p.show(DAY.slice(1).map(([id, len]) => [`SentryClips/e/${id}`, len]));
+  p.placeExportMarks();
+  assert.deepEqual([p.markToSec(p.exportState.startMark), p.markToSec(p.exportState.endMark)], [10, 64]);
   p.show(DAY.slice(0, 2)); // (the clip of the end is not in it)
   p.placeExportMarks();
   assert.deepEqual(p.exportState, { startMarkerPct: null, endMarkerPct: null, startMark: null, endMark: null });

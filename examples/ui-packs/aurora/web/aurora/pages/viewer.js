@@ -440,10 +440,12 @@ export default {
     function usePlaylist({ recs, all, list, part = '' }) {
       clips = list;
       partOf = part;
-      // (a minute each until its real length is known: the car names some clips late, so the next name does not tell)
-      durations = clips.map(() => 60);
-      events = [];
       const startOf = (c) => c.at - (c.lateS || 0) * 1000;
+      // (until its real length is known: up to where the next one starts, a minute at most. The hour
+      // that comes twice starts again)
+      const turned = (a, b) => (b.clockBack && !a.clockBack ? 3600 : 0);
+      durations = clips.map((c, k) => (clips[k + 1] ? Math.min(60, Math.max(1, (startOf(clips[k + 1]) - startOf(c)) / 1000 + turned(c, clips[k + 1]))) : 60));
+      events = [];
       // (every recording's: a minute two of them hold is in the playlist once)
       for (const rec of recs) {
         const at = stampMs(rec.eventAt);

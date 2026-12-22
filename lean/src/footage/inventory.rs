@@ -411,6 +411,34 @@ pub fn minutes_of_days<'d>(recs: &[&Recording], days: &HashSet<&'d str>, late: L
     of.into_iter().map(|(day, recs)| (day, covered_minutes(&starts_of(&recs, day, late)).into_iter().filter(|m| *m).count())).collect()
 }
 
+/// The minutes with footage of each of `days`, of `every` recording asked for whatever its day. A drive's minutes
+/// after midnight are the next day's; where nothing starts on that day it has no card, and they
+/// stay with the day the drive is listed under.
+pub fn minutes_shown<'d>(every: &[&Recording], days: &HashSet<&'d str>, late: LateOf) -> HashMap<&'d str, usize> {
+    let mut minutes = minutes_of_days(every, days, late);
+    let own: HashSet<&str> = every.iter().map(|r| r.day.as_str()).collect();
+    // each day without a card, and the last day a recording that runs into it is listed under
+    let mut tails: HashMap<String, &str> = HashMap::new();
+    for r in every.iter().filter(|r| r.last_day > r.day) {
+        for f in r.clip_at.iter().map(|&i| &r.list[i as usize]) {
+            let Some(day) = footage::ts_from(basename(&f.rel)).map(|s| &s[..10]) else { continue };
+            if day > r.day.as_str() && !own.contains(day) && tails.get(day).map_or(true, |had| *had < r.day.as_str()) {
+                tails.insert(day.to_string(), r.day.as_str());
+            }
+        }
+    }
+    tails.retain(|_, listed| days.contains(*listed));
+    if !tails.is_empty() {
+        let without: HashSet<&str> = tails.keys().map(String::as_str).collect();
+        for (day, n) in minutes_of_days(every, &without, late) {
+            if let Some(&listed) = tails.get(day).and_then(|l| days.get(*l)) {
+                *minutes.entry(listed).or_insert(0) += n;
+            }
+        }
+    }
+    minutes
+}
+
 /// A day by the clock: its hours with footage, earliest first, from the clips named for that day
 /// alone (of a drive past midnight, that day's part). `later`: the clips from after the clocks went
 /// back (viewer/clock_back.rs). A clip is in the hour of its name, as the Viewer lists it; the

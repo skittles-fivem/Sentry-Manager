@@ -201,7 +201,7 @@ fn day_page(list: &[&Recording], every: &[&Recording], codecs: &inventory::Codec
     let days: Vec<&str> = list.iter().map(|r| r.day.as_str()).collect::<std::collections::BTreeSet<_>>().into_iter().rev().collect();
     let page: std::collections::HashSet<&str> = slice(&days, start, end).into_iter().collect();
     let on_page: Vec<&Recording> = list.iter().copied().filter(|r| page.contains(r.day.as_str())).collect();
-    let minutes = inventory::minutes_of_days(every, &page, late);
+    let minutes = inventory::minutes_shown(every, &page, late);
     (inventory::summarize_days(&on_page, codecs, &minutes), days.len(), list.len())
 }
 
@@ -383,7 +383,7 @@ fn recordings(app: &App, v: &Vehicle, q: &HashMap<String, String>) -> Res {
         };
         let lates = crate::viewer::clip_starts::lates(&v.id);
         let late = |rel: &str| lates.as_ref().and_then(|l| l.of(rel));
-        let minutes = inventory::minutes_of_days(&every, &std::collections::HashSet::from([day]), &late);
+        let minutes = inventory::minutes_shown(&every, &std::collections::HashSet::from([day]), &late);
         out.insert("dayMinutes".into(), json!(minutes.get(day).copied().unwrap_or(0)));
     }
     let has_can = match app.core.has_can(&v.id) {
@@ -947,6 +947,18 @@ mod tests {
         let mut own: Vec<u64> = list["recordings"].as_array().unwrap().iter().map(|r| r["minutes"].as_u64().unwrap()).collect();
         own.sort();
         assert_eq!(own, [1, 2, 3, 3]);
+        // with nothing that starts after midnight, the day has no card: its minutes stay with the drive
+        for e in std::fs::read_dir(car.join("RecentClips")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("_08-")) {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+        f.app.scan_now("car", false).unwrap();
+        let q = [("category", "Recent")];
+        let alone = ask(days, &q);
+        assert_eq!((card(&alone, "2026-11-09"), card(&alone, "2026-11-10")), (Some(json!(3)), None));
+        assert_eq!(ask(recordings, &[("category", "Recent"), ("date", "2026-11-09")])["dayMinutes"], json!(3));
+        // (the events' day has a card, with the minutes after midnight on it)
+        let all = ask(days, &[]);
+        assert_eq!((card(&all, "2026-11-09"), card(&all, "2026-11-10")), (Some(json!(1)), Some(json!(4))));
     }
 
     #[test]

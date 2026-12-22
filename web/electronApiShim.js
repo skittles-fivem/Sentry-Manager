@@ -634,13 +634,19 @@
           lateOf: (clip) => window.sentryViewer?.lateOf?.(clip) || 0,
           openAt
         });
-        // (clipsLoaded: how late a clip is named is known once its day is loaded)
-        for (const type of ['timeFormatChanged', 'clipsLoaded']) window.addEventListener(type, () => { if (shown) moments.refresh(); });
+        window.addEventListener('timeFormatChanged', () => { if (shown) moments.refresh(); });
         const follow = () => {
           // (the server lists moments under the day a recording began)
           const day = window.sentryViewer?.firstDay?.() || document.getElementById('dayFilter')?.value;
           if (day && /^\d{4}-\d{2}-\d{2}$/.test(day) && day !== shown) { shown = day; moments.load(vehicleId, day); }
         };
+        // (how late a clip is named is known once its day is loaded; the day opened can be an older
+        // one than was picked first, when that has no camera clips)
+        window.addEventListener('clipsLoaded', () => setTimeout(() => {
+          if (!shown) return;
+          if (window.sentryViewer?.firstDay?.()) follow();
+          moments.refresh();
+        }, 0));
         document.getElementById('dayFilter')?.addEventListener('change', () => setTimeout(follow, 1500));
         const first = setInterval(() => { follow(); if (shown) clearInterval(first); }, 1000);
         setTimeout(() => clearInterval(first), 180000);

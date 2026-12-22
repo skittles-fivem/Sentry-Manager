@@ -164,6 +164,8 @@ const LATER: [&str; 4] = ["3", "8", "20", "40"];
 const SOONER: [&str; 3] = ["2", "0.5", "0.2"];
 /// None of them is started once the clip's pictures took this long
 const LATER_TIME: Duration = Duration::from_secs(15);
+/// The first picture took this long: the share is slow
+const SLOW: Duration = Duration::from_secs(4);
 /// A clip that gave no picture is not tried again for this long
 const FAILED_FOR: Duration = Duration::from_secs(120);
 /// A 320-wide JPEG of at least this many bytes shows something: it is not looked at
@@ -529,6 +531,10 @@ impl Thumbnails {
                 }
                 if sooner && !best.is_some_and(|b| b.empty()) {
                     break;
+                }
+                // (a slow share: of a dark scene, the later moments are the ones more likely lit)
+                if i < 2 && best.is_some_and(|b| !b.empty()) && began.elapsed() > SLOW {
+                    continue;
                 }
                 // (the clip ends before one moment: so it does before those later still)
                 if ended && !sooner {
