@@ -1764,6 +1764,8 @@ fn a_recycle_bin_run_whose_vehicle_cannot_be_read_again_moves_nothing_and_is_an_
 #[test]
 fn a_page_of_recordings_is_written_as_the_whole_answer_made_at_once_would_be() {
     let f = fixture("slice-written", &[(A, b"clip"), (A2, b"clips"), (B, b"c"), (EV, b"event"), (EVT, b"png"), ("TeslaCam/SavedClips/2020-01-03_07-00-00/2020-01-03_06-59-00-left_repeater.mp4", b"x")]);
+    // (the codecs are read after the scan: not between two of the answers compared)
+    wait(|| !f.app.jobs.busy("codecs:car"));
     let body = |q: &[(&str, &str)]| {
         let q: HashMap<String, String> = q.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let res = sentry_lean::api::slice_route(&f.app, &axum::http::Method::GET, "/api/vehicles/car/recordings", &q, &axum::http::HeaderMap::new()).unwrap();
