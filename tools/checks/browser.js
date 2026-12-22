@@ -138,14 +138,15 @@ function watchVideos() {
     try { s = decodeURIComponent(s); } catch { /* as it is */ }
     return /\d{4}-\d\d-\d\d_(\d\d-\d\d)-\d\d-(\w+)\.mp4/.exec(s);
   };
+  // (a clip just given to an element puts its time at 0 a moment before currentSrc names it: v.src does at once)
   setInterval(() => {
     const now = new Set();
     let cameras = 0;
     for (const v of document.querySelectorAll('video')) {
       const c = clipOf(v);
       const was = last.get(v);
-      if (c && was && was.src === v.currentSrc && was.t - v.currentTime > 0.7) window.smSaw({ back: `${c[2]} of ${c[1]} went from ${was.t.toFixed(2)} to ${v.currentTime.toFixed(2)} s` });
-      last.set(v, { src: v.currentSrc, t: v.currentTime });
+      if (c && was && was.src === v.currentSrc && was.next === v.src && was.t - v.currentTime > 0.7) window.smSaw({ back: `${c[2]} of ${c[1]} went from ${was.t.toFixed(2)} to ${v.currentTime.toFixed(2)} s` });
+      last.set(v, { src: v.currentSrc, next: v.src, t: v.currentTime });
       if (c && !v.paused && !v.ended && v.currentTime > 0.1) { now.add(c[1]); cameras += 1; }
     }
     if (now.size === 1) window.smSaw({ minute: [...now][0], cameras });
@@ -590,8 +591,8 @@ async function check(browser, root, name) {
         // (live updates keep a connection open: the page is done when nothing was asked for a moment)
         await page.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => {});
         await page.waitForTimeout(400);
-        // (a busy machine may still be loading the page's parts)
-        await until('its text', 10000, async () => (await page.evaluate(() => document.body.innerText.trim().length)) >= 40)
+        // (a busy machine may still be loading the page's parts; the original Encoder is a frame, whose text is its own)
+        await until('its text', 10000, async () => (await Promise.all(page.frames().map((f) => f.evaluate(() => document.body?.innerText.trim().length || 0).catch(() => 0)))).reduce((a, b) => a + b, 0) >= 40)
           .catch(() => problems.push(`${where}: the page is empty`));
       }
       await page.close();
