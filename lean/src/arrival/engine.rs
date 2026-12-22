@@ -894,7 +894,9 @@ impl Inner {
                 lock(&self.st).pending_of.insert(car.v.id.clone(), car.waiting);
             }
             // (kept before the others may wait for days)
-            self.save();
+            if !self.ctx.idle() {
+                self.save();
+            }
         }
         // then the older clips, newest first; new arrivals (a kick) end the pass so the next one takes them first
         for car in &cars {

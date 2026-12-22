@@ -134,9 +134,9 @@ impl Viewer {
                 let mut seen: HashMap<String, f64> = HashMap::new();
                 let mut was_busy = false;
                 loop {
-                    // (a conversion ended: the older days' speeds waited for that)
+                    // (a conversion ended: the older days' speeds waited for that, if any were left)
                     let busy = w.ctx.busy();
-                    if was_busy && !busy {
+                    if was_busy && !busy && w.speed_index.unfinished() {
                         w.speed_index.kick();
                     }
                     was_busy = busy;
