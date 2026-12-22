@@ -311,6 +311,8 @@ export function missingDaySummary(days = []) {
   );
 }
 
+/** How many of a vehicle's jobs are under way. */
+export const activeJobs = (jobs, id) => (jobs || []).filter((j) => j.vehicleId === id && ['running', 'waiting', 'paused'].includes(j.status)).length;
 export function spaceTone(vehicle, checks = []) {
   const days = daysLeft(vehicle);
   if (days != null && days < 14) return 'bad';

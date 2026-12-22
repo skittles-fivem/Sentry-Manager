@@ -238,6 +238,10 @@ test('a time of day finds its clip, past midnight, in a gap and in the hour that
   const long = clips('2026-11-03_08-00-00', '2026-11-03_12-00-00', '2026-11-03_17-59-00');
   assert.deepEqual(marksAt(long, 0), { marks: [{ index: 0, t: 0 }], exact: false });
   assert.deepEqual(marksAt(long, h(20)), { marks: [{ index: 2, t: 60 }], exact: false });
+  // but an end just past midnight is the end of the evening's last clip, not the first clip
+  const evening = clips('2026-11-03_23-00-00', '2026-11-03_23-30-00', '2026-11-03_23-57-00');
+  assert.deepEqual(marksAt(evening, 0, true), { marks: [{ index: 2, t: 60 }], exact: false });
+  assert.deepEqual(marksAt(evening, h(22), true), { marks: [{ index: 0, t: 0 }], exact: false });
 });
 
 test('a typed time outside the footage that is open is not called a time without footage', async (t) => {

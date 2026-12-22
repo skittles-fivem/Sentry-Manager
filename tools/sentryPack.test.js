@@ -65,23 +65,35 @@ test('overview: a share the cleanup rules keep from filling does not run out', a
   assert.doesNotMatch(overviewStatus({ vehicle: car({ storage: { ...storage, capped: true } }), checks, days: [day(0)], now }).second, /runs out/);
 });
 
-test('overview: a job that starts or ends draws it again, one redraw at a time', async () => {
+test('overview: a job that starts or ends draws it again, a job\'s own steps do not', async () => {
   const src = read('main.js');
   const code = between(src, 'const onOverview =', 'let eventsRetry');
   const draws = [];
   const sent = [];
   const location = { hash: '#/overview' };
-  const onChanged = new Function('location', 'render', 'refresh', 'window', 'CustomEvent', 'offline', 'toast', `${code}; return onChanged;`)(
-    location, () => new Promise((done) => draws.push(done)), async () => {}, { dispatchEvent: () => sent.push(1) }, class {}, () => false, () => {});
+  const { activeJobs } = await load('status.js');
+  const state = { activeJobs: 0 };
+  let jobs = [{ vehicleId: 'car', status: 'running' }, { vehicleId: 'car', status: 'done' }, { vehicleId: 'other', status: 'running' }];
+  // (a redraw stores the number it shows, as the page does)
+  const render = () => new Promise((done) => draws.push(() => { state.activeJobs = activeJobs(jobs, 'car'); done(); }));
+  const onChanged = new Function('location', 'render', 'refresh', 'window', 'CustomEvent', 'offline', 'toast', 'api', 'current', 'state', 'activeJobs', `${code}; return onChanged;`)(
+    location, render, async () => {}, { dispatchEvent: () => sent.push(1) }, class {}, () => false, () => {}, async () => ({ jobs }), () => ({ id: 'car' }), state, activeJobs);
   onChanged(['jobs', 'bin']);
+  await tick();
   assert.deepEqual([draws.length, sent.length], [1, 1]);
   onChanged(['jobs']);
   onChanged(['jobs']);
+  await tick();
   assert.equal(draws.length, 1);
+  jobs = []; // it ended while the page was being drawn
   draws[0]();
+  state.activeJobs = 1;
   await tick();
   assert.equal(draws.length, 2, 'what came meanwhile is one more');
   draws[1]();
+  await tick();
+  assert.equal(draws.length, 2);
+  onChanged(['jobs']); // a step of a job: the same number
   await tick();
   assert.equal(draws.length, 2);
   location.hash = '#/footage';

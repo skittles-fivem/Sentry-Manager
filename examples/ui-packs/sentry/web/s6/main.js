@@ -3,7 +3,7 @@ import { api, esc, sheet, act, toast, scope, offline, OFFLINE_TEXT, timeoutSigna
 import { icon } from './icons.js';
 import { showStudio, hideStudio } from './studio.js';
 import { notifications } from './pages/notifications.js';
-import { bellTone } from './status.js';
+import { activeJobs, bellTone } from './status.js';
 import { whatsNewAfterSignIn } from './whatsnew.js';
 export const state = {
   vehicles: [],
@@ -287,7 +287,13 @@ function drawJobs() {
     jobsAgain = true;
     return;
   }
-  jobsDraw = render(false, { quiet: true }).finally(() => {
+  // (a running job tells of every step: only another number of jobs changes the page)
+  const read = async () => {
+    const { jobs } = await api('/api/jobs');
+    if (onOverview() && activeJobs(jobs, current()?.id) !== state.activeJobs) await render(false, { quiet: true });
+  };
+  // (not answered: the next update tries again)
+  jobsDraw = read().catch(() => {}).finally(() => {
     jobsDraw = null;
     if (!jobsAgain) return;
     jobsAgain = false;

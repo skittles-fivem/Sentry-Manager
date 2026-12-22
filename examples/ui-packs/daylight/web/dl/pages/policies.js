@@ -67,6 +67,8 @@ async function renderRetention(ctx) {
     const out = await api(`/api/vehicles/${enc(v.id)}/policy`, { method: 'PUT', body });
     policy = out.policy;
     preview = out.preview;
+    // (saved now: set back before the page is drawn again, it counts as a change)
+    was = { ...was, ...body, keepDays: { ...was.keepDays, ...body.keepDays } };
   };
   const wire = () => {
     view.querySelector('#vehicle-pick')?.addEventListener('change', (e) => { setVehicle(e.target.value); ctx.rerender(); });

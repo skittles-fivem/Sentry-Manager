@@ -129,7 +129,7 @@ test('aurora: Empty deletes only the items its question counted', async () => {
 // ---------- the cleanup rule ----------
 const RULE = { enabled: true, runAt: '03:30', keepDays: { Recent: 30, Sentry: null, Saved: null, Other: null }, binDays: 7, maxGB: null };
 
-test('daylight: only what was changed in the cleanup rules is sent', () => {
+test('daylight: only what was changed in the cleanup rules is sent', async () => {
   const src = page(`${DAYLIGHT}/policies.js`);
   let form = structuredClone(RULE);
   const p = new Function('read', `${between(src, '  let was = {};', '  const save = async')} was = read(); return changes;`)(() => structuredClone(form));
@@ -139,6 +139,15 @@ test('daylight: only what was changed in the cleanup rules is sent', () => {
   form = { ...structuredClone(RULE), enabled: false };
   form.keepDays.Recent = null;
   assert.deepEqual(p(), { enabled: false, keepDays: { Recent: null } });
+  // saved for Run now, then set back before the page is drawn again: the set-back is sent
+  form = structuredClone(RULE);
+  const q = new Function('read', 'api', 'enc', 'v', `let policy, preview; ${between(src, '  let was = {};', '  const wire = ')} was = read(); return { changes, save };`)(
+    () => structuredClone(form), async () => ({ policy: {}, preview: {} }), String, { id: 'car' });
+  form.keepDays.Sentry = 30;
+  await q.save(q.changes());
+  assert.deepEqual(q.changes(), {});
+  form.keepDays.Sentry = null;
+  assert.deepEqual(q.changes(), { keepDays: { Sentry: null } });
   assert.match(src, /await save\(changes\(\)\)/);
   assert.match(src, /const wanted = changes\(\);/);
   assert.match(src, /expect: would\.policy/);

@@ -235,14 +235,14 @@ const DAY_MS = 86400000;
  * time of the next day, or the clocks went back (clockBack). In a gap, exact is false and the one
  * mark is the nearest footage. null for an empty playlist.
  */
-export function marksAt(clips, seconds) {
+export function marksAt(clips, seconds, past = false) {
   const found = new Map(); // the day and the pass it is in -> its mark
   let near = null;
   const days = new Set();
   const at = clips.map((c) => keyMs(c.key));
   for (const ms of at) if (Number.isFinite(ms)) days.add(Math.floor(ms / DAY_MS));
   // (a drive's last clip can run over midnight with no clip named for the day after; the nearest
-  // footage is looked for only on the days that have clips)
+  // footage is looked for only on the days that have clips, and for an end, past: true, also there)
   const named = new Set(days);
   for (const d of named) days.add(d + 1);
   clips.forEach((c, index) => {
@@ -256,7 +256,7 @@ export function marksAt(clips, seconds) {
         const k = `${day} ${c.clockBack && own === day ? 'again' : ''}`;
         const had = found.get(k);
         if (!had || at[index] >= at[had.index]) found.set(k, { index, t });
-      } else if (named.has(day) && (!near || off < near.off)) near = { off, index, t: t < 0 ? 0 : lenOf(c) };
+      } else if ((past || named.has(day)) && (!near || off < near.off)) near = { off, index, t: t < 0 ? 0 : lenOf(c) };
     }
   });
   if (found.size) return { marks: [...found.values()].sort((a, b) => a.index - b.index || a.t - b.t), exact: true };
@@ -458,7 +458,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     const secs = readTime(text);
     if (!text) { drawSet(which); return; }
     if (refused(which)) { note(''); sayRefused(which); return; }
-    const got = marksAt(all, secs);
+    const got = marksAt(all, secs, which === 'end');
     if (!got) return;
     err('');
     // the same time twice: the end goes after the start; the start where the player is nearest
