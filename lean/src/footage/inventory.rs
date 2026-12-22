@@ -411,7 +411,8 @@ pub fn minutes_of_days<'d>(recs: &[&Recording], days: &HashSet<&'d str>, late: L
     of.into_iter().map(|(day, recs)| (day, covered_minutes(&starts_of(&recs, day, late)).into_iter().filter(|m| *m).count())).collect()
 }
 
-/// The minutes with footage of each of `days`, of `every` recording asked for whatever its day. A drive's minutes
+/// The minutes with footage of each of `days` as its card has them, of `every` recording asked for,
+/// whatever its day. A drive's minutes
 /// after midnight are the next day's; where nothing starts on that day it has no card, and they
 /// stay with the day the drive is listed under.
 pub fn minutes_shown<'d>(every: &[&Recording], days: &HashSet<&'d str>, late: LateOf) -> HashMap<&'d str, usize> {

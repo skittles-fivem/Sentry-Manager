@@ -1124,7 +1124,7 @@ mod tests {
         let list: Vec<&Recording> = recs.iter().collect();
         let codecs = inventory::Codecs::default();
         let every_day: std::collections::HashSet<&str> = list.iter().map(|r| r.day.as_str()).collect();
-        let all = inventory::summarize_days(&list, &codecs, &inventory::minutes_of_days(&list, &every_day, &|_| None));
+        let all = inventory::summarize_days(&list, &codecs, &inventory::minutes_shown(&list, &every_day, &|_| None));
         assert!(all.len() >= 5 && all.iter().any(|d| d["recordings"] == json!(2)) && all.iter().any(|d| d["day"] == json!("")), "{all:?}");
         for (start, end) in [(0.0, 30.0), (0.0, 1.0), (1.0, 3.0), (2.0, 4.0), (4.0, 9.0), (9.0, 12.0), (3.0, 3.0)] {
             let (shown, total, recordings) = day_page(&list, &list, &codecs, &|_| None, start, end);
