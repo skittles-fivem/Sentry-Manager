@@ -37,6 +37,15 @@ test('a frame nearby stands in: the same camera and folder, within ten minutes',
   assert.equal(nearestFrame('/x/other.mp4', 3, ready), null);
 });
 
+test('the time of day in a clip: from its name, or the seconds before it the clip starts', async () => {
+  const { timeAfter } = await load();
+  assert.equal(timeAfter('2026-11-03_13-00-51', 4.9), '13-00-55');
+  assert.equal(timeAfter('2026-11-03_13-00-51', 4.9, 25), '13-00-30');
+  assert.equal(timeAfter('/cars/a/RecentClips/2026-11-04_00-00-20-front.mp4', 5, 30), '23-59-55', 'back over midnight');
+  assert.equal(timeAfter('2026-11-03_23-59-50', 15, undefined), '00-00-05');
+  assert.equal(timeAfter('x', 5, 3), null);
+});
+
 /** A page with a timeline of `clips`, a pixel each; loading: the pictures asked for and not here yet. */
 async function timeline(t, clips) {
   const { attachTimelineTip } = await load();

@@ -12,7 +12,7 @@ import { initKeybindActions, initKeybindSettings, initGlobalKeybindListener } fr
 import { initSteeringWheel, smoothSteeringTo, stopSteeringAnimation, resetSteeringWheel } from './scripts/ui/steeringWheel.js';
 import { formatTimeHMS, updateTimeDisplayNew, updateRecordingTime } from './scripts/ui/timeDisplay.js';
 import { 
-    exportState, initExportModule, setExportMarker, updateExportMarkers, recomputeMarkerPctsFromWallClock,
+    exportState, initExportModule, setExportMarker, updateExportMarkers, placeExportMarks,
     updateExportButtonState, openExportModal, closeExportModal, reopenExportModal,
     updateExportRangeDisplay, updateExportSizeEstimate, checkFFmpegAvailability,
     startExport, cancelExport, confirmCancelExport, clearExportMarkers, renderSharedClipsList
@@ -2635,14 +2635,24 @@ async function readFolderElectron(dirPath) {
     if (sortedDates.length > 0) {
         // (the day a link names, else the newest)
         const first = window.electronAPI.firstDay?.(sortedDates, day => window.sentryViewer.startsWithEvent(day)) || sortedDates[0];
-        dayFilter.value = first;
-        updateDayFilterMarker();
-        await loadDateContentElectron(first);
+        const link = new URLSearchParams(location.search);
+        await openFirstDay(link.has('date') || link.has('at') ? [first] : [first, ...sortedDates.filter(d => d !== first).slice(0, 9)], structure);
         if (folderStructure !== structure) return;
     }
     
     if (missed) notify(t('ui.notifications.someNotRead'), { type: 'warn' });
     else notify(t('ui.notifications.foundDatesWithClips', { count: sortedDates.length }), { type: 'success' });
+}
+
+// Open the first of these days that has camera clips: the newest can hold nothing
+// but an event without any (only its event.json or event.mp4)
+async function openFirstDay(days, structure) {
+    for (const [i, day] of days.entries()) {
+        dayFilter.value = day;
+        updateDayFilterMarker();
+        const found = await loadDateContentElectron(day, { more: i + 1 < days.length });
+        if (found !== false || folderStructure !== structure || dayFilter.value !== day) return;
+    }
 }
 
 // Scan RecentClips using Electron fs (into the structure of the read it is part of;
@@ -2850,7 +2860,8 @@ async function gatherFilesForDateElectron(date) {
                 path: entry.path,
                 webkitRelativePath: `${structure.root.name}/${folder.as}/${entry.name}`,
                 isElectronFile: true,
-                clockBack: entry.clockBack
+                clockBack: entry.clockBack,
+                lateS: entry.lateS
             });
         }
     });
@@ -2871,7 +2882,8 @@ async function gatherFilesForDateElectron(date) {
                 webkitRelativePath: `${structure.root.name}/${relPathPrefix}${entry.name}`,
                 isElectronFile: true,
                 isLooseClip: true,
-                clockBack: entry.clockBack
+                clockBack: entry.clockBack,
+                lateS: entry.lateS
             });
         };
         try {
@@ -2913,8 +2925,9 @@ function readsFailed() {
     return window.electronAPI?.readsFailed?.() || 0;
 }
 
-// Load date content using Electron fs
-async function loadDateContentElectron(date) {
+// Load date content using Electron fs. false: that day has no camera clips
+// (more: another day is tried then, so it is not told)
+async function loadDateContentElectron(date, { more = false } = {}) {
     const mine = ++dayLoadSeq;
     const failedBefore = readsFailed();
     if (!folderStructure?.dateHandles?.has(date)) {
@@ -2942,18 +2955,26 @@ async function loadDateContentElectron(date) {
     const missed = readsFailed() > failedBefore;
     if (files.length === 0) {
         if (missed) notify(t('ui.notifications.someNotRead'), { type: 'warn' });
-        else notify(t('ui.notifications.noClipsFoundForDate', { date: date }), { type: 'info' });
-        return;
+        else if (!more) notify(t('ui.notifications.noClipsFoundForDate', { date: date }), { type: 'info' });
+        return missed ? undefined : false;
     }
 
     // Build index with path information
     const built = await buildTeslaCamIndex(files, folderStructure?.root?.name);
     if (folderStructure !== structure || mine !== dayLoadSeq) return;
     if (!mergeIntoLibrary(built, date)) return;
-    reportIgnoredDashcamFiles(built);
+    // (an event without camera clips: only its event.json or event.mp4)
+    const none = built.groups?.length === 0;
+    if (!none) reportIgnoredDashcamFiles(built);
 
     // Update export button state after collection loads
     setTimeout(updateExportButtonState, 100);
+
+    if (none && !missed) {
+        const what = date === 'Unknown' ? folderStructure?.root?.name || date : formatDateDisplay(date);
+        if (!more) notify(t('ui.notifications.noClipsFoundForDate', { date: what }), { type: 'info' });
+        return false;
+    }
 
     if (missed) notify(t('ui.notifications.someNotRead'), { type: 'warn' });
     else notify(t('ui.notifications.loadedFilesForDate', { count: files.length, date: formatDateDisplay(date) }), { type: 'success' });
@@ -3397,6 +3418,8 @@ function mergeIntoLibrary(built, date) {
         updateDrivesTabVisibility();
         renderDriveList();
     }
+    // (the Moments list shows its times by the clips loaded: web/electronApiShim.js)
+    window.dispatchEvent(new Event('clipsLoaded'));
     return true;
 }
 
@@ -3769,6 +3792,7 @@ function selectDayCollection(dayKey, startAt = null, { play: playIt = null, keep
         const go = opened.starting;
         opened.starting = false;
         if (go) setTimeout(() => { if (state.collection.active === opened) playNative(); }, 100);
+        else skipEmptyStart(opened);
     };
     highlightSelectedClip();
     drawHours();
@@ -3809,6 +3833,8 @@ function selectDayCollection(dayKey, startAt = null, { play: playIt = null, keep
         if (i < numSegs) cum += nativeVideo.segmentDurations[i];
     }
     if (otherClips && !(keepMarks && webExport?.isOpen())) webExport?.reset();
+    // the timeline's own markers go to their frames in the clips shown now, or away
+    placeExportMarks();
     
     // Configure progress bar as percentage (0-100) for entire day with smooth stepping
     progressBar.min = 0;
@@ -3867,8 +3893,8 @@ function selectDayCollection(dayKey, startAt = null, { play: playIt = null, keep
         if (!dayDragHeld()) updateTimeDisplayNew(Math.floor(currentSec), Math.floor(totalSec));
 
         // Timeline length just changed — re-lock export markers to their frames.
-        // They're anchored to wall-clock (not %), so they survive this rebuild.
-        try { recomputeMarkerPctsFromWallClock(); } catch {}
+        // They're kept as clip + second (not %), so they survive this rebuild.
+        try { placeExportMarks(); } catch {}
 
         // Refresh event timeline marker with accurate durations
         updateEventTimelineMarker();
@@ -3955,6 +3981,19 @@ function selectDayCollection(dayKey, startAt = null, { play: playIt = null, keep
         console.error('Error in selectDayCollection:', err);
         notify(t('ui.notifications.errorSelectingDay', { error: formatError(err) }), { type: 'error' });
     }
+}
+
+// A clip opened paused at its start: past the empty green picture or two some
+// begin with (web/camSync.js), all cameras together
+async function skipEmptyStart(opened) {
+    const segIdx = nativeVideo.currentSegmentIdx;
+    const alive = () => state.collection.active === opened && nativeVideo.currentSegmentIdx === segIdx && !nativeVideo.playing;
+    try {
+        const { readyTogether, skipEmpty } = await import('/web/camSync.js');
+        const videos = [nativeVideo.master, ...scrubVideos()].filter(v => v?.getAttribute('src'));
+        await readyTogether(videos);
+        if (alive()) await skipEmpty(videos, { alive });
+    } catch { /* the clip stays at its start */ }
 }
 
 function updateCameraSelect(group) {
@@ -4169,8 +4208,10 @@ window.sentryViewer = {
     now() {
         const g = state.collection.active?.groups?.[nativeVideo.currentSegmentIdx];
         const m = nativeVideo.master;
-        return g?.timestampKey && m ? { clip: g.timestampKey, second: m.currentTime || 0 } : null;
+        return g?.timestampKey && m ? { clip: g.timestampKey, second: m.currentTime || 0, ...(g.lateS ? { lateS: g.lateS } : {}) } : null;
     },
+    // how many seconds before its name a clip of the day loaded starts (0: its name is right)
+    lateOf: (clipKey) => library.clipGroups.find(g => g.timestampKey === clipKey && g.lateS)?.lateS || 0,
     metric: () => useMetric,
     // for the Viewer conveniences (web/viewerExtras.js): the cameras shown,
     // the main one, and one frame (Tesla records 36 a second) back or forward
@@ -4247,7 +4288,7 @@ import('/web/scrub.js').then((m) => {
         const pick = targets.find(t => t.slot === 'main') || targets.find(t => /front/i.test(t.entry?.file?.path || '')) || targets[0];
         const src = pick?.entry?.file?.path;
         if (!src) return null;
-        const at = m.timeAfter(src, localSec);
+        const at = m.timeAfter(src, localSec, state.collection.active.groups?.[segIdx]?.lateS);
         const [hh, mm, ss] = (at || '').split('-').map(Number);
         const label = at ? `${hh % 12 || 12}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')} ${hh < 12 ? 'AM' : 'PM'}`
             : `${Math.floor(localSec / 60)}:${String(Math.floor(localSec % 60)).padStart(2, '0')}`;
@@ -4955,6 +4996,7 @@ async function exportPanel() {
             files: Object.fromEntries([...g.filesByCamera].map(([cam, entry]) => [cam, entry?.file?.path]).filter(([, p]) => p)),
             len: nativeVideo.segmentDurations?.[i],
             clockBack: g.clockBack,
+            lateS: g.lateS,
             cat: CLIP_KIND[g.tag] || g.tag
         })),
         position: () => ({ index: Math.max(0, nativeVideo.currentSegmentIdx), t: nativeVideo.master?.currentTime || 0 }),

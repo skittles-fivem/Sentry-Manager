@@ -500,6 +500,7 @@ text.tk-hot { fill: #ffb3c2; }
 .tk-cams i { font: 700 10.5px var(--mono); font-style: normal; padding: 2px 3px; border-radius: 2px; color: #7d739f; border: 1px solid rgba(255, 255, 255, 0.1); }
 .tk-cams i.on { color: #bff9ff; border-color: rgba(61, 240, 255, 0.5); }
 .tk-dur { font: 700 15px var(--mono); text-align: right; white-space: nowrap; }
+.tk-dur.none { font: 600 13px var(--sans); white-space: normal; color: var(--dim); } /* (an event without camera clips) */
 .tk-acts { display: flex; gap: 2px; justify-content: flex-end; }
 .tracks > .blank { display: block; padding: 30px; }
 .pl-foot { padding: 10px 14px; }
@@ -529,7 +530,7 @@ text.tk-hot { fill: #ffb3c2; }
   .track { grid-template-columns: 44px 46px 64px minmax(0, 1fr) auto auto; grid-template-areas: "sel play art t t t" "sel play art codec dur acts"; row-gap: 2px; contain-intrinsic-size: auto 110px; }
   .tk-n, .tk-cams { display: none; }
   .tk-sel { grid-area: sel; }
-  .tk-play { grid-area: play; }
+  .tk-play, .tk-noplay { grid-area: play; }
   .tk-art { grid-area: art; }
   .tk-t { grid-area: t; }
   .tk-codec { grid-area: codec; justify-self: start; }
@@ -546,7 +547,7 @@ text.tk-hot { fill: #ffb3c2; }
   .pl-head { grid-template-columns: 96px minmax(0, 1fr); gap: 12px; padding: 14px; }
   .pl-art { width: 96px; }
   .track { grid-template-columns: 46px minmax(0, 1fr) auto 44px; grid-template-areas: "play t t sel" "play dur codec codec" "acts acts acts acts"; gap: 4px 10px; padding: 8px 10px; contain-intrinsic-size: auto 150px; }
-  .tk-play { grid-area: play; align-self: start; }
+  .tk-play, .tk-noplay { grid-area: play; align-self: start; }
   .tk-t { grid-area: t; }
   .tk-sel { grid-area: sel; }
   .tk-dur { grid-area: dur; text-align: left; font-size: 14px; }

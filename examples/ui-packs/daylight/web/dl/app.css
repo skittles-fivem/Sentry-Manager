@@ -325,6 +325,7 @@ dialog.dlg.dlg-news { width: min(640px, calc(100vw - 24px)); }
 .rec-card { display: grid; grid-template-columns: 220px 1fr; gap: 18px; padding: 14px; align-items: start; }
 .rec-card.selected { outline: 3px solid var(--accent); outline-offset: -1px; }
 .rec-card .thumb { aspect-ratio: 16 / 9; border-radius: 12px; cursor: pointer; border: 0; padding: 0; width: 100%; }
+.rec-card div.thumb { cursor: default; }
 .rec-card .rc-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .rc-time { font-size: 20px; font-weight: 700; }
 .rc-sub { color: var(--muted); font-size: 15px; }
@@ -348,7 +349,7 @@ dialog.dlg.dlg-news { width: min(640px, calc(100vw - 24px)); }
 .cam video { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
 .cam .cam-label { position: absolute; left: 8px; top: 8px; padding: 3px 10px; border-radius: 999px; background: rgba(0,0,0,.6); font-size: 13px; font-weight: 650; pointer-events: none; }
 .cam .cam-note { position: absolute; inset: 0; display: grid; place-items: center; padding: 12px; text-align: center; color: #b9bec2; font-size: 14px; pointer-events: none; }
-.cam.missing { display: grid; place-items: center; color: #8a8f93; font-size: 14px; cursor: default; }
+.cam.missing { display: grid; place-items: center; grid-column: 1 / -1; aspect-ratio: auto; min-height: 180px; padding: 16px; text-align: center; color: #8a8f93; font-size: 14px; cursor: default; }
 .cam:focus-visible { outline: 3px solid #74d6cf; outline-offset: -3px; }
 .cams.focus { grid-template-columns: repeat(5, 1fr); grid-template-rows: auto auto; }
 .cams.focus .cam.big { grid-column: 1 / -1; aspect-ratio: 16 / 9; order: -1; }
@@ -403,7 +404,8 @@ dialog.dlg.dlg-news { width: min(640px, calc(100vw - 24px)); }
 .shortcuts { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px 18px; font-size: 15px; }
 .pick-list { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); }
 .pick { display: flex; gap: 12px; align-items: center; padding: 10px; text-align: left; cursor: pointer; font: inherit; color: inherit; border: 1px solid var(--border); }
-.pick:hover { box-shadow: var(--shadow-2); }
+a.pick:hover { box-shadow: var(--shadow-2); }
+div.pick { cursor: default; }
 .pick .thumb { width: 110px; flex: none; aspect-ratio: 16/9; border-radius: 10px; }
 
 /* ---------- wizard ---------- */

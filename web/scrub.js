@@ -246,10 +246,11 @@ const TIP_WIDTH = 176;
 
 // The time of day `off` seconds into a clip named by its start
 // (…_HH-MM-SS), as "HH-MM-SS" for an interface's own clock format, or null.
-export function timeAfter(key, off) {
+// lateS: how many seconds before its name the clip starts (the car names some late).
+export function timeAfter(key, off, lateS = 0) {
   const m = /(\d{2})-(\d{2})-(\d{2})(?:-[a-z_]+)?(?:\.mp4)?$/i.exec(String(key || ''));
   if (!m) return null;
-  const at = (Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Math.floor(Math.max(0, off))) % 86400;
+  const at = (86400 + Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Math.floor(Math.max(0, off)) - (Math.floor(Number(lateS)) || 0)) % 86400;
   const p2 = (n) => String(n).padStart(2, '0');
   return `${p2(Math.floor(at / 3600))}-${p2(Math.floor(at / 60) % 60)}-${p2(at % 60)}`;
 }

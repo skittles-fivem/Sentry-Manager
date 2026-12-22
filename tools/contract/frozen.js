@@ -63,6 +63,7 @@ const ACCEPTED = [
   ['GET /api/events', /^\.length$/, `${QUIET}: nothing comes by itself`, { answer: 'background (62 s)', now: 0 }],
   ['GET /api/events', /^topics\.length$/, `${QUIET}: 'notifications' comes with this action`, { answer: 'notifications read', now: 1 }],
   ['GET /api/events', /^topics\.length$/, `${QUIET}: 'notifications' comes with 'jobs'`, { answer: 'conversion', now: 2 }],
+  ['GET /api/vehicles/:id/recordings', /^body\.dayMinutes$/, 'dayMinutes is new (2026-12): the minutes with footage of the one day asked for, each once'],
   ['GET /api/ui-packs', /^body\.packs\[\d+\]\.bytes$/, 'the size of a built-in interface follows every change of its pages']
 ];
 /** Whether a difference `d` in the answer `label` of `route` is an accepted one. */

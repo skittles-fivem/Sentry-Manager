@@ -80,12 +80,20 @@
     const names = order.filter((g) => included.has(g)).map((g) => label(GROUPS, g));
     return names.length ? names.join(' → ') : '—';
   }
+  const nodeOf = (id) => (String(id).startsWith('node:') ? String(id).split('@')[0] : null);
+  /** A saved lane's device in words. `devices`: the server's list, or nothing when it could not be read. */
   function deviceName(id, devices) {
-    const d = (devices || []).find((x) => x && x.id === id);
+    const list = (devices || []).filter(Boolean);
+    const node = nodeOf(id);
+    // (a whole node's lane, saved before nodes listed their GPUs, is its default device's)
+    const d = list.find((x) => x.id === id) || (node === id ? list.find((x) => x.isDefault === true && nodeOf(x.id) === node) : null);
     if (d?.name) return d.name;
     if (id === 'cpu') return 'CPU';
-    if (String(id).startsWith('node:')) return `Node ${String(id).slice(5).split('@')[0]}`;
-    return String(id);
+    const short = String(id).replace(/^(node|pci):/, '').split('@')[0];
+    if (!devices) return `${node ? 'A node' : 'A GPU'}, its name not available right now (${short})`;
+    if (!node) return `A GPU not found on this server right now (${short})`;
+    const other = list.find((x) => nodeOf(x.id) === node);
+    return other ? `${other.nodeName || 'A node'}, a device not listed right now` : `A node no longer paired (${short})`;
   }
   function devicesWords(config, devices) {
     if (usesLanes(config)) {
@@ -258,6 +266,9 @@
     doc.head.append(style);
   }
 
+  // the device list asked again after it could not be read (ms): only a few times, each makes the server look
+  const DEVICE_RETRIES = [4000, 15000, 45000];
+
   const DEFAULT_CLASSES = { card: 'card', btn: 'btn', primary: 'btn primary', input: 'input', field: 'field', check: 'check', note: 'note', muted: 'muted' };
 
   /**
@@ -273,20 +284,50 @@
     const k = { ...DEFAULT_CLASSES, ...(opts.classes || {}) };
     const toast = opts.toast || (() => {});
     const confirmFn = opts.confirm || ((text) => Promise.resolve(window.confirm(text)));
-    let state = null; let cars = []; let devices = []; let replaceOk = false;
+    // (devices: null until the server's list was read)
+    let state = null; let cars = []; let devices = null; let replaceOk = false;
+    let devicesTimer = 0; let devicesTries = 0;
     // the devices answer and web/cpuLimits.js: how many CPU encodes run at once here
     let devicesAnswer = null; let cpuLine = null;
     let editing = opts.edit || null; let dead = false; let draft = null;
 
     async function load() {
       const [vs, st, caps, devs, limits] = await Promise.all([
-        vehicles(), send('getAuto'), send('getCapabilities').catch(() => ({})), send('devices').catch(() => ({})),
+        vehicles(), send('getAuto'), send('getCapabilities').catch(() => ({})), send('devices').catch(() => null),
         import('/web/cpuLimits.js').catch(() => null)
       ]);
       opts.scope?.check();
-      cars = vs; state = st; devices = devs?.devices || []; replaceOk = caps?.replacement === 'available';
-      devicesAnswer = devs && typeof devs === 'object' ? devs : null;
+      cars = vs; state = st; replaceOk = caps?.replacement === 'available';
       cpuLine = typeof limits?.cpuLimitLine === 'function' ? limits.cpuLimitLine : null;
+      if (devs) tookDevices(devs);
+      else if (!devicesTimer) { devicesTries = 0; retryDevices(); }
+    }
+    function tookDevices(devs) {
+      clearTimeout(devicesTimer);
+      devicesTimer = 0;
+      if (Array.isArray(devs.devices)) devices = devs.devices;
+      devicesAnswer = devs;
+    }
+    // The list could not be read: the last good one stays, and it is asked again a little later.
+    function retryDevices() {
+      if (dead || devicesTimer || devicesTries >= DEVICE_RETRIES.length) return;
+      devicesTimer = setTimeout(async () => {
+        devicesTimer = 0;
+        try {
+          opts.scope?.check();
+          const devs = await send('devices').catch(() => null);
+          opts.scope?.check();
+          if (dead) return;
+          if (!devs) { retryDevices(); return; }
+          const was = JSON.stringify(devices);
+          tookDevices(devs);
+          if (JSON.stringify(devices) === was) return;
+          // (an open editor is not drawn again: only its line of devices)
+          if (!editing) { draw(); return; }
+          const line = el.querySelector('[data-ve-devices]');
+          if (line && draft) line.textContent = devicesWords(draft, devices);
+        } catch (_) { /* this page was left */ }
+      }, DEVICE_RETRIES[devicesTries++]);
     }
 
     function card(v) {
@@ -354,7 +395,7 @@
               <button type="button" class="${k.btn}" data-ve-up="${g}"${i === 0 ? ' disabled' : ''} aria-label="Earlier">↑</button><button type="button" class="${k.btn}" data-ve-down="${g}"${i === 2 ? ' disabled' : ''} aria-label="Later">↓</button></li>`).join('')}</ol>
             <p class="ve-hint">Converted in this order.</p></fieldset>
           <fieldset><legend>Devices</legend>
-            ${lanes ? `<div data-ve-show="lanes"${sizeValue === 'smallest' ? ' hidden' : ''}><p>${esc(devicesWords(c, devices))}</p><p class="ve-hint">Which GPUs, CPU and nodes convert, and how many clips each converts at once, are set in the Encoder under Parallel conversions. Saving here keeps them.</p></div>` : ''}
+            ${lanes ? `<div data-ve-show="lanes"${sizeValue === 'smallest' ? ' hidden' : ''}><p data-ve-devices>${esc(devicesWords(c, devices))}</p><p class="ve-hint">Which GPUs, CPU and nodes convert, and how many clips each converts at once, are set in the Encoder under Parallel conversions. Saving here keeps them.</p></div>` : ''}
             <div data-ve-show="count"${lanes && sizeValue !== 'smallest' ? ' hidden' : ''}><label class="${k.field} ve-field"><span>Clips at once</span><input class="${k.input}" type="number" name="concurrency" min="1" max="64" inputmode="numeric" value="${Number(c.concurrency) || 1}"></label><p class="ve-hint" data-ve-show="notsmallest"${sizeValue === 'smallest' ? ' hidden' : ''}>On this server’s default device. To use several GPUs or nodes, set them in the Encoder under Parallel conversions.</p></div>
             <p class="ve-hint" data-ve-cpulimit role="status" hidden></p>
           </fieldset>
@@ -576,7 +617,7 @@
       ready,
       /** Fresh data (another tab saved); an open editor is left alone. */
       async refresh() { if (editing) return; await load(); draw(); },
-      destroy() { dead = true; }
+      destroy() { dead = true; clearTimeout(devicesTimer); }
     };
   }
 

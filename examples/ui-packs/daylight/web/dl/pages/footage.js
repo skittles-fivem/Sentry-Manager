@@ -367,16 +367,20 @@ async function renderDays(ctx, v) {
 function recCard(v, r, selecting, selected) {
   const cat = CATEGORY[r.category] || CATEGORY.Other;
   const hasThumb = r.thumbRel || r.frontRel;
+  // (an event the car saved without clips: nothing to play)
+  const none = r.clipCount === 0;
+  const picture = hasThumb ? `<img class="thumb-img" loading="lazy" alt="" src="${thumbUrl(v.id, r.id)}">` : icon('film');
   const time = r.end && r.end !== r.start ? `${niceTime(r.start)} – ${niceTime(r.end)}` : niceTime(r.start);
   return `<article class="card rec-card${selected ? ' selected' : ''}" data-id="${esc(r.id)}">
-    <button type="button" class="thumb" data-play aria-label="Play ${esc(cat.word)} at ${esc(time)}">${hasThumb ? `<img class="thumb-img" loading="lazy" alt="" src="${thumbUrl(v.id, r.id)}">` : icon('film')}<span class="thumb-badge">${footMinutes(r.minutes)}</span><span class="play-over">${icon('playOutline')}</span></button>
+    ${none ? `<div class="thumb">${picture}<span class="thumb-badge">No camera clips</span></div>`
+    : `<button type="button" class="thumb" data-play aria-label="Play ${esc(cat.word)} at ${esc(time)}">${picture}<span class="thumb-badge">${footMinutes(r.minutes)}</span><span class="play-over">${icon('playOutline')}</span></button>`}
     <div class="rc-body">
       <div class="row-between"><span class="rc-time">${esc(time)}</span>
         ${selecting ? `<label class="rc-select"><input type="checkbox" data-select${selected ? ' checked' : ''}> Select</label>` : ''}</div>
       <div class="row">${chip(cat.word, cat.tone)}${placeText(r) ? chip(placeText(r)) : ''}${r.can === true ? '<span class="chip chip-can" title="CAN Bridge data for this footage (car data in the Viewer)">CAN</span>' : ''}${r.protected ? chip('Protected', 'good', 'lock') : ''}${encodedChip(r.encoded)}</div>
       <p class="rc-sub">${r.eventAt ? `Event at ${esc(niceTime(r.eventAt))} · ` : ''}${plural(r.cameras.length, 'camera')} · ${bytes(r.bytes)}</p>
       <div class="rc-actions">
-        <button class="btn btn-primary btn-sm" type="button" data-play>${icon('play')} Play</button>
+        ${none ? '' : `<button class="btn btn-primary btn-sm" type="button" data-play>${icon('play')} Play</button>`}
         <button class="btn btn-sm" type="button" data-protect="${r.protected ? 'off' : 'on'}">${icon(r.protected ? 'unlock' : 'lock')} ${r.protected ? 'Unprotect' : 'Protect'}</button>
         ${r.protected ? '' : `<button class="btn btn-ghost btn-sm" type="button" data-trash>${icon('trash')} Move to Recycle Bin</button>`}
       </div>
@@ -402,6 +406,7 @@ async function renderDay(ctx, v, day) {
   const { view } = ctx;
   addHoursCss();
   let recs = [];
+  let dayMinutes; // the day's minutes with footage, each once (recordings share some)
   let byHour = null; // the day by the hour (GET …/hours), null in the view by recording
   let selecting = false;
   let gap = null; // footage of the day that looks only partly archived
@@ -419,6 +424,7 @@ async function renderDay(ctx, v, day) {
     ]);
     if (mine !== asked) return; // (the other view was pressed meanwhile: that answer counts)
     recs = out.recordings;
+    dayMinutes = out.dayMinutes;
     byHour = hours;
     if (byHour) { selecting = false; selected.clear(); } // (also when another tab chose the hours: nothing stays selected out of sight)
     gap = (gaps?.days || []).find((x) => x.day === day) || null;
@@ -432,11 +438,13 @@ async function renderDay(ctx, v, day) {
   const draw = () => {
     const sorted = [...recs].sort((a, b) => String(a.startKey).localeCompare(String(b.startKey)));
     const totalBytes = recs.reduce((n, r) => n + r.bytes, 0);
-    const minutes = recs.reduce((n, r) => n + r.minutes, 0);
+    // (a server from before dayMinutes: the recordings' own, added up)
+    const minutes = dayMinutes ?? recs.reduce((n, r) => n + r.minutes, 0);
     const watch = (hour, more = '') => `#/viewer/${enc(v.id)}?day=${enc(day)}&hour=${String(hour).padStart(2, '0')}${more}`;
     const hours = byHour?.hours || [];
     // (a drive that began the day before is in the hours, and not in the day's recordings)
     const any = recs.length > 0 || hours.length > 0;
+    const plays = hours.length > 0 || recs.some((r) => r.clipCount !== 0);
     const summary = byHour ? `${plural(hours.length, 'hour')} with footage · ${footMinutes(byHour.minutes)} · ${bytes(byHour.bytes)}` : `${plural(recs.length, 'recording')} · ${footMinutes(minutes)} of video · ${bytes(totalBytes)}`;
     const list = hours.length ? hoursHtml(hours, { latestFirst: false, vehicleId: v.id, h24: clockPref.h24, bytes, play: (h) => watch(h), export: (h) => watch(h, '&export=1'), tag: (t) => HOUR_TAG[t.kind]?.(t) || chip(t.text) })
       : byHour ? emptyState({ art: 'film', title: 'No hours to show', text: 'The recordings of this day have no clips with a time in their name.', action: '<button class="btn btn-soft" type="button" data-dh-view="recordings">Show the recordings</button>' })
@@ -446,7 +454,7 @@ async function renderDay(ctx, v, day) {
       <div class="day-hero"><div><p class="eyebrow">${esc(v.name)}</p><h1>${esc(dayTitle(day, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }))}</h1>
         <p class="lede muted">${summary}${view$.category !== 'all' ? ` · ${esc(CATS.find((c) => c[0] === view$.category)?.[1])} only` : ''}${view$.onlyProtected === 'nostar' ? ' · protected without a star' : view$.onlyProtected ? ' · protected only' : ''}${view$.onlyProtected ? ' <button class="btn btn-ghost btn-sm" type="button" id="show-all">Show all</button>' : ''}</p></div>
         <div class="head-actions row">
-          ${any ? `<a class="btn btn-primary" href="#/viewer/${enc(v.id)}?day=${enc(day)}">${icon('play')} Play this day</a>` : ''}
+          ${plays ? `<a class="btn btn-primary" href="#/viewer/${enc(v.id)}?day=${enc(day)}">${icon('play')} Play this day</a>` : ''}
           ${recs.length && !byHour ? `<button class="btn" type="button" id="select-mode" aria-pressed="${selecting}">${icon('select')} ${selecting ? 'Done selecting' : 'Select'}</button>` : ''}
         </div></div>
       ${archiveNote(gap)}

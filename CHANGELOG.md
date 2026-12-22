@@ -6,6 +6,28 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): The right time on every clip
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### Improved
+
+- Policies shows helper servers and GPUs by name. If the names cannot be read it says so and tries again by itself, and a device that is no longer paired is named as such. Your saved settings are not changed.
+- A clip opened paused no longer stands on the plain green picture some Tesla clips begin with: it moves on by up to half a second.
+
+### Fixed
+
+- The car names some clips up to a minute later than they start. Where the clips around it prove this, the Viewer's clock, timeline, clip list, moments and Export panel now show when the clip was really recorded. Older days are corrected too, and your files are not changed.
+- The clock drawn into an exported video, its file name and its title use the corrected time as well. Exports made earlier keep the clock they were made with.
+- Clips the car named late no longer leave a false gap in the hour bars, and their minutes are no longer reported as missing footage.
+- Car data from a CAN Bridge is lined up with the real start of a clip the car named late. Clips worked out earlier are corrected when you open them.
+- A day's footage time counts each minute once, also when it is kept in Recent and in a Sentry or Saved event, and minutes after midnight count for their own day. A day can no longer show more than 24 hours.
+- Horizon: when the browser does not allow full screen and the Viewer fills the window instead, the car-data boxes keep off the camera buttons where there is room.
+- When a clip has no video from the camera you made large, the Viewer shows one it does have. Your choice is kept and comes back with the next clip that has it.
+- An event without camera clips says "No camera clips" and no longer offers Play, and the Viewer looks for the newest recording that has clips.
+- Recording cards no longer show a plain green picture when another moment or clip gives a better one. Pictures made earlier are checked once more when they are next shown.
+- Original and Sentry Viewer: start and end marks for an export stay on the frame you set them on, also where the names of two clips overlap.
+
 ## Build 193: Lighter, safer, and fewer surprises
 
 _December 22, 2026_

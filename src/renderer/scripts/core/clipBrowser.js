@@ -351,6 +351,15 @@ export function parseTimestampKeyToEpochMs(timestampKey) {
 }
 
 /**
+ * When a clip starts, in epoch ms: the time of its name, less the seconds the car named it
+ * late (lateS, told by the server); null without a time.
+ */
+export function groupStartMs(group) {
+    const ms = parseTimestampKeyToEpochMs(group?.timestampKey);
+    return ms === null ? null : ms - (group.lateS || 0) * 1000;
+}
+
+/**
  * Show delete confirmation modal (Step 1)
  * day: only that day's recordings of the folder are deleted (see deletionDay)
  */

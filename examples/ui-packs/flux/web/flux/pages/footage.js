@@ -448,13 +448,14 @@ export default {
     }
 
     // ---------- table ----------
+    const noClips = (r) => r.clipCount === 0; // an event with only its event files: nothing to play or convert
     const encOf = (r) => (r.encoded?.clips ? r.encoded.encoded / r.encoded.clips : 0);
     const sortVal = (r, key) => (key === 'enc' ? encOf(r) : key === 'cameras' ? r.cameras.length : key === 'protected' ? (r.protected ? 1 : 0) : r[key] ?? '');
     function filtered() {
       const q = f.text.trim().toLowerCase();
       let list = recs.filter((r) => {
         if (f.conv === 'yes' && !(r.encoded?.encoded > 0)) return false;
-        if (f.conv === 'no' && r.encoded?.encoded > 0 && r.encoded.encoded === r.encoded.clips) return false;
+        if (f.conv === 'no' && (noClips(r) || (r.encoded?.encoded > 0 && r.encoded.encoded === r.encoded.clips))) return false;
         if (!q) return true;
         return `${r.start} ${r.end} ${r.folder} ${r.category} ${placeText(r)} ${r.eventId || ''} ${r.cameras.join(' ')} ${r.id}`.toLowerCase().includes(q);
       });
@@ -513,14 +514,14 @@ export default {
           <td class="thumbc">${r.thumbRel || r.frontRel ? `<img loading="lazy" alt="" src="/api/vehicles/${encodeURIComponent(v.id)}/recordings/${encodeURIComponent(r.id)}/thumbnail">` : ''}</td>
           <td class="mono nowrap">${esc(r.start ? wallDay(r.start) : r.day)}<div class="faint small">${r.end && r.end !== r.start ? `→ ${esc(wall(r.end))}` : ''}${r.eventAt ? ` · event ${esc(wall(r.eventAt))}` : ''}</div></td>
           <td><span class="cat ${esc(cat)}">${esc(cat)}</span>${r.can === true ? ` <span class="cat can" title="CAN Bridge data for this footage (car data in the Viewer)">CAN</span>` : ''}${placeText(r) ? `<div class="faint small">${esc(placeText(r))}</div>` : ''}</td>
-          <td class="r num">${trackLength(r.minutes * 60)}</td>
+          <td class="r num">${noClips(r) ? '<span class="no-clips">No camera clips</span>' : trackLength(r.minutes * 60)}</td>
           <td>${camsCell(r)}</td>
           <td class="r num">${r.fileCount}</td>
           <td class="r num">${bytes(r.bytes)}</td>
           <td class="nowrap">${codecCell(r)}</td>
           <td>${r.protected ? `<span class="prot" title="Protected">${icon('lock', 'ico xs')}</span>` : ''}</td>
           <td class="r nowrap acts">
-            <button class="btn sm icon" type="button" data-act="play" aria-label="Play ${esc(r.start)}" title="Play (Enter)">${icon('play')}</button>
+            ${noClips(r) ? '' : `<button class="btn sm icon" type="button" data-act="play" aria-label="Play ${esc(r.start)}" title="Play (Enter)">${icon('play')}</button>`}
             <button class="btn sm icon" type="button" data-act="protect" aria-label="${r.protected ? 'Unprotect' : 'Protect'} ${esc(r.start)}" title="${r.protected ? 'Unprotect' : 'Protect'} (p)">${icon(r.protected ? 'unlock' : 'lock')}</button>
             <button class="btn sm icon" type="button" data-act="trash" aria-label="Move ${esc(r.start)} to the Recycle Bin" title="Move to the Recycle Bin (Delete)"${r.protected ? ' disabled' : ''}>${icon('bin')}</button>
             <button class="btn sm icon" type="button" data-act="inspect" aria-label="Inspect ${esc(r.start)}" title="Raw JSON (i)">${icon('code')}</button>
@@ -639,7 +640,9 @@ export default {
 
     // ---------- actions ----------
     function play(r) {
-      if (r) go(`#/viewer?rec=${encodeURIComponent(r.id)}`);
+      if (!r) return;
+      if (noClips(r)) { toast('This event has no camera clips. Only its event files are here.'); return; }
+      go(`#/viewer?rec=${encodeURIComponent(r.id)}`);
     }
     async function protect(ids, on) {
       if (!ids.length) return;
@@ -702,7 +705,7 @@ export default {
             <dt>protected</dt><dd>${detail.protected ? 'yes' : 'no'}</dd><dt>folder</dt><dd class="mono small wrap">${esc(detail.folderPath)}</dd>
             ${ev ? `<dt>event</dt><dd>${esc([humanize(ev.reason), ev.city, ev.street].filter(Boolean).join(' · '))}${ev.est_lat ? `<div class="mono small">${esc(ev.est_lat)}, ${esc(ev.est_lon)}</div>` : ''}</dd>` : ''}
           </dl>
-          <div class="row-actions"><button class="btn primary" type="button" data-i-play>${icon('play')}Play</button><button class="btn" type="button" data-i-prot>${icon(detail.protected ? 'unlock' : 'lock')}${detail.protected ? 'Unprotect' : 'Protect'}</button><button class="btn danger" type="button" data-i-trash${detail.protected ? ' disabled' : ''}>${icon('bin')}Move to Bin</button></div>
+          <div class="row-actions">${noClips(detail) ? '' : `<button class="btn primary" type="button" data-i-play>${icon('play')}Play</button>`}<button class="btn" type="button" data-i-prot>${icon(detail.protected ? 'unlock' : 'lock')}${detail.protected ? 'Unprotect' : 'Protect'}</button><button class="btn danger" type="button" data-i-trash${detail.protected ? ' disabled' : ''}>${icon('bin')}Move to Bin</button></div>
         </div>
         <div data-panel="files" hidden><div class="tscroll"><table class="dtable"><thead><tr><th>file</th><th>codec</th><th class="r">size</th><th></th></tr></thead><tbody>
           ${detail.files.map((x) => `<tr><td class="mono small wrap">${esc(x.rel.split('/').pop())}</td><td>${'codec' in x ? (x.codec ? `<span class="tag ${x.codec === 'h264' ? 'plain' : 'enc'}">${esc(CODEC[x.codec] || x.codec)}</span>` : '<span class="faint">checking</span>') : '<span class="faint">asset</span>'}</td><td class="r num">${bytes(x.size)}</td><td class="r"><a class="btn sm" href="/api/media?path=${encodeURIComponent(x.path)}" download>${icon('download')}<span class="sr-only">Download ${esc(x.rel)}</span></a></td></tr>`).join('')}
@@ -715,7 +718,7 @@ export default {
           d.body.querySelectorAll('[data-panel]').forEach((p) => { p.hidden = p.dataset.panel !== t.dataset.tab; });
         };
       });
-      d.body.querySelector('[data-i-play]').onclick = () => { d.close(); play(r); };
+      d.body.querySelector('[data-i-play]')?.addEventListener('click', () => { d.close(); play(detail); });
       d.body.querySelector('[data-i-prot]').onclick = () => { d.close(); protect([r.id], !detail.protected); };
       d.body.querySelector('[data-i-trash]').onclick = () => { d.close(); trash([r.id]); };
       d.body.querySelector('[data-copy]').onclick = async () => {

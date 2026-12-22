@@ -116,15 +116,16 @@ const hourTag = (t) => `<span class="chip ${HOUR_CHIP[t.kind] || ''}"${t.kind ==
 
 function card(v, r, selected, open) {
   const range = r.end && r.end !== r.start ? `${timeOf(r.start)}–${timeOf(r.end)}` : timeOf(r.start);
+  const none = r.clipCount === 0; // an event with only its event files: nothing to play
   return `<article class="rec${selected ? ' sel' : ''}" data-id="${esc(r.id)}">
-    <button class="rec-pic" type="button" data-play aria-label="Play ${esc(r.category)} recording at ${esc(range)}">
+    ${none ? '<div class="rec-pic none">' : `<button class="rec-pic" type="button" data-play aria-label="Play ${esc(r.category)} recording at ${esc(range)}">`}
       ${r.thumbRel || r.frontRel ? `<img class="thumb-img" loading="lazy" alt="" src="${thumb(v, r.id)}">` : ''}
       <span class="tags"><span class="chip ${CAT_CHIP[r.category] || ''}">${esc(r.category)}</span>${placeText(r) ? `<span class="chip">${esc(placeText(r))}</span>` : ''}${r.can === true ? `<span class="chip can" title="${esc(CAN_TITLE)}">CAN</span>` : ''}${r.protected ? `<span class="chip green">${icon('lock')}Protected</span>` : ''}${encodedChip(r)}</span>
-      <span class="play-orb">${icon('play')}</span>
-    </button>
+      ${none ? '</div>' : `<span class="play-orb">${icon('play')}</span>
+    </button>`}
     <div class="rec-body">
       <div class="rec-time">${esc(range)}</div>
-      <div class="rec-meta"><span>${footMinutes(r.minutes)}</span><span>${plural(r.cameras.length, 'camera')}</span><span>${plural(r.fileCount, 'file')}</span><span>${esc(bytes(r.bytes))}</span>${r.eventAt ? `<span>event ${esc(timeOf(r.eventAt))}</span>` : ''}</div>
+      <div class="rec-meta">${none ? '<span>No camera clips</span>' : `<span>${footMinutes(r.minutes)}</span><span>${plural(r.cameras.length, 'camera')}</span>`}<span>${plural(r.fileCount, 'file')}</span><span>${esc(bytes(r.bytes))}</span>${r.eventAt ? `<span>event ${esc(timeOf(r.eventAt))}</span>` : ''}</div>
       <div class="rec-acts">
         <label class="check"><input type="checkbox" data-pick${selected ? ' checked' : ''}> Select</label>
         <button class="btn sm" type="button" data-protect="${r.protected ? 'off' : 'on'}">${icon(r.protected ? 'unlock' : 'lock')}${r.protected ? 'Unprotect' : 'Protect'}</button>
@@ -309,8 +310,9 @@ export default {
       const hourly = shown === 'hours';
       const d = days.find((x) => x.day === chosen);
       const sel = recs.filter((r) => selected.has(r.id));
+      const plays = hourly ? byHour.length > 0 : recs.some((r) => r.clipCount !== 0);
       const html = `<div class="day-head"><div><p class="muted small">${d ? `${plural(d.recordings, 'recording')} · ${footMinutes(d.minutes)} · ${esc(bytes(d.bytes))}` : ''}</p><h2>${esc(dayTitle(chosen))}</h2></div>
-        <div class="row"><a class="btn primary" href="#/viewer/${encodeURIComponent(v.id)}/day/${encodeURIComponent(chosen)}">${icon('play')} Play day</a>
+        <div class="row">${plays ? `<a class="btn primary" href="#/viewer/${encodeURIComponent(v.id)}/day/${encodeURIComponent(chosen)}">${icon('play')} Play day</a>` : ''}
           ${hourly ? '' : `<button class="btn" type="button" data-select-all>${icon('select')} Select all</button>`}
           <button class="btn" type="button" data-trash-day="day">${icon('trash')} Delete this day</button>
           <button class="btn" type="button" data-trash-day="through">Delete through this date</button></div></div>

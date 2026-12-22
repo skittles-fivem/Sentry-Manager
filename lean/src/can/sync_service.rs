@@ -5,7 +5,7 @@
 
 use super::ctx::{CanCtx, Car, Scan};
 use super::json::{self, n};
-use super::sync::{clip_duration, estimate_clip, solve_drive, telemetry_frames, DriveClip, Estimate, Series, SEARCH_MS, SYNC_FORMAT};
+use super::sync::{clip_duration, estimate_clip, solve_drive_late, telemetry_frames, DriveClip, Estimate, Frame, Series, SEARCH_MS, SYNC_FORMAT};
 use indexmap::IndexMap;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -18,6 +18,18 @@ struct Front {
     rel: String,
     real: PathBuf,
     start: f64,
+}
+
+/// A clip of a drive as `solve_recording` worked it out.
+struct Solved {
+    real: PathBuf,
+    /// its name's time, and the time its estimate counts from (its real start when named late)
+    start: f64,
+    from: f64,
+    late: Option<u32>,
+    stamp: String,
+    dur: f64,
+    failed: bool,
 }
 
 /// A recording with front clips, as `indexed` looks for the ones a log runs over.
@@ -96,6 +108,15 @@ fn stamp_of(p: &Path) -> Option<String> {
     Some(format!("{}/{}", st.len(), json::num_str(json::round(super::util::mtime_ms(&st)))))
 }
 
+fn late_ms(late: Option<u32>) -> f64 {
+    late.map_or(0.0, |l| l as f64 * 1000.0)
+}
+
+/// The late seconds a stored clip was worked out with (none in one from before they were known).
+fn late_in(e: &Value) -> Option<u32> {
+    e.get("late").and_then(|x| x.as_u64()).map(|x| x as u32)
+}
+
 fn relative(root: &Path, p: &Path) -> Option<String> {
     let r = p.strip_prefix(root).ok()?;
     let s = r.to_string_lossy().into_owned();
@@ -154,15 +175,49 @@ impl CanSync {
         Some((rec.id.clone(), Self::fronts_of(v, &rec.clip_rels, &Self::cams(&scan))))
     }
 
-    fn estimate(&self, keys: &[String], real: &Path, start: f64) -> Estimate {
-        let (frames, failed) = match self.ctx.telemetry(real) {
+    /// a clip's frames, and whether its file did not answer
+    fn frames_of(&self, real: &Path) -> (Vec<Frame>, bool) {
+        match self.ctx.telemetry(real) {
             Ok(body) => (telemetry_frames(&body), false),
             Err(_) => (Vec::new(), true),
-        };
-        let d = clip_duration(&frames);
+        }
+    }
+
+    fn estimate(&self, keys: &[String], real: &Path, start: f64) -> Estimate {
+        let (frames, failed) = self.frames_of(real);
+        self.estimate_at(keys, &frames, failed, start)
+    }
+
+    /// estimate for a clip that may be named late: around its real start (`late` seconds before
+    /// `named`), and around its name only when nothing matches there and the match at the name is
+    /// clearly good. Also the time the result's offset counts from.
+    fn estimate_late(&self, keys: &[String], real: &Path, named: f64, late: Option<u32>) -> (f64, Estimate) {
+        let (frames, failed) = self.frames_of(real);
+        let at = named - late_ms(late);
+        let e = self.estimate_at(keys, &frames, failed, at);
+        if late.is_some() && !frames.is_empty() && !e.matched() {
+            let old = self.estimate_at(keys, &frames, failed, named);
+            if old.clearly_good() {
+                return (named, old);
+            }
+        }
+        (at, e)
+    }
+
+    /// How late the clip `rel` is named (whole seconds), when the server knows it is.
+    fn late_of(&self, v: &Car, rel: &str) -> Option<u32> {
+        self.ctx.lates(&v.id, &[rel]).into_iter().next().flatten()
+    }
+    /// The same in ms for a clip's file; 0 when it is not late.
+    pub fn late_ms_of(&self, v: &Car, real: &Path) -> f64 {
+        late_ms(Self::rel_of(v, real).and_then(|rel| self.late_of(v, &rel)))
+    }
+
+    fn estimate_at(&self, keys: &[String], frames: &[Frame], failed: bool, start: f64) -> Estimate {
+        let d = clip_duration(frames);
         let dur = if d == 0.0 || d.is_nan() { 60_000.0 } else { d };
         let s = if frames.is_empty() { IndexMap::new() } else { (self.series)(keys, start - SEARCH_MS - 2000.0, start + dur + SEARCH_MS + 2000.0) };
-        let mut e = estimate_clip(&frames, &s, start);
+        let mut e = estimate_clip(frames, &s, start);
         e.failed = failed;
         e
     }
@@ -224,9 +279,10 @@ impl CanSync {
             _ => front.to_string_lossy().into_owned(),
         };
         let tag = Self::keys_tag(keys);
+        let late = rel.as_ref().and_then(|r| self.late_of(v, r));
         let had = self.with_store(&key, |d| d["clips"].get(&at).cloned());
         if let Some(h) = had {
-            if h.get("stamp").and_then(|x| x.as_str()) == Some(stamp.as_str()) && h.get("keys").and_then(|x| x.as_str()) == Some(tag.as_str()) && h.get("start").and_then(|x| x.as_f64()) == Some(start) {
+            if h.get("stamp").and_then(|x| x.as_str()) == Some(stamp.as_str()) && h.get("keys").and_then(|x| x.as_str()) == Some(tag.as_str()) && h.get("start").and_then(|x| x.as_f64()) == Some(start) && late_in(&h) == late {
                 if !json::truthy(h.get("drive")) {
                     if let Some(r) = &rel {
                         self.queue(v, r);
@@ -235,12 +291,16 @@ impl CanSync {
                 return h.get("sync").cloned();
             }
         }
-        let est = self.estimate(keys, &front, start);
+        let (from, est) = self.estimate_late(keys, &front, start, late);
+        let sync = est.result.clone().shifted(from - start).to_json();
         if est.failed {
-            return Some(est.result.to_json());
+            return Some(sync);
         }
         let rec = rel.as_ref().and_then(|r| self.recording_of(v, r)).map(|x| x.0);
-        let entry = json!({ "stamp": stamp, "keys": tag, "start": n(start), "end": n(start + if est.dur != 0.0 { est.dur } else { 60_000.0 }), "rec": rec, "drive": !est.has_can, "sync": est.result.to_json() });
+        let mut entry = json!({ "stamp": stamp, "keys": tag, "start": n(start), "end": n(from + if est.dur != 0.0 { est.dur } else { 60_000.0 }), "rec": rec, "drive": !est.has_can, "sync": sync.clone() });
+        if let Some(l) = late {
+            entry["late"] = json!(l);
+        }
         self.with_store(&key, |d| d["clips"].as_object_mut().unwrap().insert(at.clone(), entry));
         self.save(&key);
         if est.has_can {
@@ -248,7 +308,7 @@ impl CanSync {
                 self.queue(v, r);
             }
         }
-        Some(est.result.to_json())
+        Some(sync)
     }
 
     fn queue(self: &Arc<Self>, v: &Car, rel: &str) {
@@ -320,32 +380,38 @@ impl CanSync {
             c.start = self.start_for(&v, &keys, name, Some(&c.real)).unwrap_or(c.start);
         }
         fronts.sort_by(|a, b| a.start.total_cmp(&b.start));
-        let mut meta: Vec<(PathBuf, f64, String)> = Vec::new();
+        let rels: Vec<&str> = fronts.iter().map(|c| c.rel.as_str()).collect();
+        let lates = self.ctx.lates(vid, &rels);
+        let mut meta: Vec<Solved> = Vec::new();
         let mut dc: Vec<DriveClip> = Vec::new();
-        for c in fronts {
+        for (c, late) in fronts.iter().zip(lates) {
             while !(self.idle)() {
                 std::thread::sleep(std::time::Duration::from_secs(2));
             }
             let Some(stamp) = stamp_of(&c.real) else { continue };
-            let est = self.estimate(&keys, &c.real, c.start);
-            meta.push((c.real.clone(), c.start, stamp));
-            dc.push(DriveClip { start: c.start, est });
+            let (from, est) = self.estimate_late(&keys, &c.real, c.start, late);
+            meta.push(Solved { real: c.real.clone(), start: c.start, from, late, stamp, dur: if est.dur != 0.0 { est.dur } else { 60_000.0 }, failed: est.failed });
+            dc.push(DriveClip { start: from, est });
             if self.pause_ms > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(self.pause_ms));
             }
-            let _ = &c.rel;
         }
-        let results = solve_drive(&dc);
+        let is_late: Vec<bool> = meta.iter().map(|m| m.late.is_some()).collect();
+        // (each offset counted from the clip's name again)
+        let results: Vec<_> = solve_drive_late(dc, &is_late).into_iter().zip(&meta).map(|(r, m)| r.shifted(m.from - m.start)).collect();
         let key = Self::store_key(&keys);
         let tag = Self::keys_tag(&keys);
         self.with_store(&key, |d| {
             let m = d["clips"].as_object_mut().unwrap();
-            for (k, (real, start, stamp)) in meta.iter().enumerate() {
-                if dc[k].est.failed {
+            for (c, r) in meta.iter().zip(&results) {
+                if c.failed {
                     continue;
                 }
-                let dur = if dc[k].est.dur != 0.0 { dc[k].est.dur } else { 60_000.0 };
-                m.insert(real.to_string_lossy().into_owned(), json!({ "stamp": stamp, "keys": tag, "start": n(*start), "end": n(start + dur), "rec": rec_id, "drive": true, "sync": results[k].to_json() }));
+                let mut entry = json!({ "stamp": c.stamp, "keys": tag, "start": n(c.start), "end": n(c.from + c.dur), "rec": rec_id, "drive": true, "sync": r.to_json() });
+                if let Some(l) = c.late {
+                    entry["late"] = json!(l);
+                }
+                m.insert(c.real.to_string_lossy().into_owned(), entry);
             }
         });
         self.save(&key);
@@ -416,7 +482,7 @@ impl CanSync {
             let mut lone: Vec<String> = Vec::new();
             for (real, e) in m.iter() {
                 let end = e.get("end").and_then(|x| x.as_f64()).unwrap_or(f64::NAN);
-                let start = e.get("start").and_then(|x| x.as_f64()).unwrap_or(f64::NAN);
+                let start = e.get("start").and_then(|x| x.as_f64()).unwrap_or(f64::NAN) - late_ms(late_in(e));
                 if end >= from - 60_000.0 && start <= to + 60_000.0 {
                     match e.get("rec").and_then(|r| r.as_str()).filter(|r| !r.is_empty()) {
                         Some(r) => recs.push(r.to_string()),
@@ -607,5 +673,155 @@ mod pass_tests {
         // any other hour has one time
         assert_eq!(start(Some(utc(7)), "2026-11-01_03-30-00-front.mp4"), Some(utc(9)));
         assert_eq!(start(None, "notes.txt"), None);
+    }
+}
+
+#[cfg(test)]
+mod late_tests {
+    use super::super::ctx::{FootFile, Rec};
+    use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    const KEY: &str = "abcdef123456";
+    /// named 25 s late; the next clip follows it
+    const LATE: &str = "RecentClips/2026-03-02/2026-03-02_13-00-51-front.mp4";
+    const NEXT: &str = "RecentClips/2026-03-02/2026-03-02_13-01-26-front.mp4";
+
+    /// The car's speed (km/h) at a UTC time.
+    fn speed(ms: f64) -> f64 {
+        let s = (ms / 1000.0) % 100_000.0;
+        60.0 + 14.0 * (s / 7.0).sin() + 10.0 * (s / 2.3).sin() + 8.0 * (s / 4.1).sin()
+    }
+    fn named(rel: &str) -> f64 {
+        super::super::prune::start_of(&car(Path::new("/none")), rel.rsplit('/').next().unwrap()).unwrap()
+    }
+    fn car(root: &Path) -> Car {
+        Car { id: "car1".into(), name: "Car".into(), timezone: String::new(), root: Some(root.to_path_buf()), studio_root: None, car: None }
+    }
+
+    struct Drive {
+        root: PathBuf,
+        /// what the server knows of LATE, and where its footage really starts
+        late: Mutex<Option<u32>>,
+        starts: f64,
+        reads: AtomicUsize,
+    }
+    impl CanCtx for Drive {
+        fn data_dir(&self) -> PathBuf {
+            self.root.clone()
+        }
+        fn setting(&self, _: &str) -> Result<Option<Value>, String> {
+            Ok(None)
+        }
+        fn set_setting(&self, _: &str, _: Value) -> Result<(), String> {
+            Ok(())
+        }
+        fn vehicles(&self) -> Vec<Car> {
+            vec![car(&self.root)]
+        }
+        fn scan_of(&self, _: &str) -> Option<Scan> {
+            let files = [LATE, NEXT].iter().map(|r| FootFile { rel: r.to_string(), kind: "clip".into(), camera: Some("front".into()) }).collect();
+            Some(Scan { scanned: true, files, recordings: vec![Rec { id: "drive".into(), clip_rels: vec![LATE.into(), NEXT.into()], start_key: None }], ..Default::default() })
+        }
+        fn lates(&self, _: &str, rels: &[&str]) -> Vec<Option<u32>> {
+            let late = *self.late.lock().unwrap();
+            rels.iter().map(|r| late.filter(|_| *r == LATE)).collect()
+        }
+        fn rescan(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn announce(&self, _: &str) {}
+        fn audit(&self, _: &str, _: &str) {}
+        fn log(&self, _: &str, _: &str) {}
+        fn telemetry(&self, real: &Path) -> Result<Value, String> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let start = if real.ends_with(LATE) { self.starts } else { named(NEXT) + 400.0 };
+            let frames: Vec<Value> = (0..1200)
+                .map(|i| {
+                    let t = i as f64 * 50.0;
+                    let mut b = vec![0x25u8];
+                    b.extend_from_slice(&((speed(start + t) / 3.6) as f32).to_le_bytes());
+                    json!([t, super::super::trust::base64(&b)])
+                })
+                .collect();
+            Ok(json!({ "frames": frames }))
+        }
+    }
+
+    /// The two clips on disk, LATE's footage starting at `starts`, and CAN data of the whole hour.
+    fn drive(late: Option<u32>, starts: f64) -> (Arc<CanSync>, Arc<Drive>) {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!("can-sync-late-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let _ = std::fs::remove_dir_all(&root);
+        for rel in [LATE, NEXT] {
+            std::fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(root.join(rel), rel).unwrap();
+        }
+        let ctx = Arc::new(Drive { root: root.clone(), late: Mutex::new(late), starts, reads: AtomicUsize::new(0) });
+        let series: SeriesFn = Box::new(|_, from, to| {
+            let pts: Vec<(f64, f64)> = ((from / 100.0).ceil() as i64..=(to / 100.0).floor() as i64).map(|i| i as f64 * 100.0).map(|t| (t, speed(t))).collect();
+            IndexMap::from([("DI_vehicleSpeed".to_string(), pts)])
+        });
+        let mut sync = CanSync::new(root.join("can-index"), ctx.clone(), series, Box::new(|_| vec![KEY.to_string()]));
+        sync.pause_ms = 0;
+        (Arc::new(sync), ctx)
+    }
+    fn ask(sync: &Arc<CanSync>, ctx: &Drive, rel: &str) -> f64 {
+        let got = sync.for_clip(&car(&ctx.root), &[KEY.to_string()], &ctx.root.join(rel), named(rel)).unwrap();
+        got["offsetMs"].as_f64().unwrap()
+    }
+    fn kept(sync: &CanSync, ctx: &Drive, rel: &str) -> Value {
+        sync.with_store(KEY, |d| d["clips"][&*ctx.root.join(rel).to_string_lossy()].clone())
+    }
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 30.0
+    }
+
+    #[test]
+    fn a_late_clip_is_matched_at_its_real_start_and_an_old_entry_is_made_again_once() {
+        let real = named(LATE) - 24_600.0;
+        // before: nothing within 10 s of the name
+        let (sync, ctx) = drive(None, real);
+        assert_eq!(ask(&sync, &ctx, LATE), 0.0);
+        sync.settled();
+        assert!(kept(&sync, &ctx, LATE).get("late").is_none());
+        let next = kept(&sync, &ctx, NEXT);
+        assert!(near(next["sync"]["offsetMs"].as_f64().unwrap(), 400.0));
+        // the server learns it is late: asked again, found, and kept
+        *ctx.late.lock().unwrap() = Some(25);
+        assert!(near(ask(&sync, &ctx, LATE), -24_600.0));
+        sync.settled();
+        let e = kept(&sync, &ctx, LATE);
+        assert_eq!((e["late"].as_u64(), e["start"].as_f64(), e["drive"].as_bool()), (Some(25), Some(named(LATE)), Some(true)));
+        assert!(near(e["sync"]["offsetMs"].as_f64().unwrap(), -24_600.0));
+        // the clip beside it is as it was
+        assert_eq!(kept(&sync, &ctx, NEXT), next);
+        let reads = ctx.reads.load(Ordering::SeqCst);
+        assert!(near(ask(&sync, &ctx, LATE), -24_600.0));
+        ask(&sync, &ctx, NEXT);
+        sync.settled();
+        assert_eq!(ctx.reads.load(Ordering::SeqCst), reads, "made again once");
+        let _ = std::fs::remove_dir_all(&ctx.root);
+    }
+
+    #[test]
+    fn a_clear_match_at_the_name_stays_when_the_real_start_has_none() {
+        let (sync, ctx) = drive(Some(25), named(LATE) + 400.0);
+        assert!(near(ask(&sync, &ctx, LATE), 400.0));
+        sync.settled();
+        assert!(near(ask(&sync, &ctx, LATE), 400.0));
+        sync.settled();
+        assert_eq!(ctx.reads.load(Ordering::SeqCst), 3, "one alone, two with the drive");
+        assert_eq!(kept(&sync, &ctx, LATE)["late"], json!(25));
+        let _ = std::fs::remove_dir_all(&ctx.root);
+    }
+
+    #[test]
+    fn without_a_match_a_late_clip_stands_at_its_real_start() {
+        // (neither the name nor 25 s before it is within 10 s of the footage's CAN data)
+        let (sync, ctx) = drive(Some(25), named(LATE) + 17_000.0);
+        assert_eq!(ask(&sync, &ctx, LATE), -25_000.0);
+        sync.settled();
+        let _ = std::fs::remove_dir_all(&ctx.root);
     }
 }

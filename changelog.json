@@ -2,6 +2,24 @@
   "about": "What changed in each published build of Sentry Manager, newest first. CHANGELOG.md is made from this file (node tools/changelog/changelog.js write), the app's What's new reads it, and each GitHub Release takes its notes from it. The waiting entry is \"build\": \"next\": the Image workflow gives it its run number when it publishes from main. Types: new, improved, fixed, security. docs/updates.md says how to add an entry.",
   "builds": [
     {
+      "build": "next",
+      "title": "The right time on every clip",
+      "changes": [
+        { "type": "improved", "text": "Policies shows helper servers and GPUs by name. If the names cannot be read it says so and tries again by itself, and a device that is no longer paired is named as such. Your saved settings are not changed." },
+        { "type": "improved", "text": "A clip opened paused no longer stands on the plain green picture some Tesla clips begin with: it moves on by up to half a second." },
+        { "type": "fixed", "text": "The car names some clips up to a minute later than they start. Where the clips around it prove this, the Viewer's clock, timeline, clip list, moments and Export panel now show when the clip was really recorded. Older days are corrected too, and your files are not changed." },
+        { "type": "fixed", "text": "The clock drawn into an exported video, its file name and its title use the corrected time as well. Exports made earlier keep the clock they were made with." },
+        { "type": "fixed", "text": "Clips the car named late no longer leave a false gap in the hour bars, and their minutes are no longer reported as missing footage." },
+        { "type": "fixed", "text": "Car data from a CAN Bridge is lined up with the real start of a clip the car named late. Clips worked out earlier are corrected when you open them." },
+        { "type": "fixed", "text": "A day's footage time counts each minute once, also when it is kept in Recent and in a Sentry or Saved event, and minutes after midnight count for their own day. A day can no longer show more than 24 hours." },
+        { "type": "fixed", "text": "Horizon: when the browser does not allow full screen and the Viewer fills the window instead, the car-data boxes keep off the camera buttons where there is room." },
+        { "type": "fixed", "text": "When a clip has no video from the camera you made large, the Viewer shows one it does have. Your choice is kept and comes back with the next clip that has it." },
+        { "type": "fixed", "text": "An event without camera clips says \"No camera clips\" and no longer offers Play, and the Viewer looks for the newest recording that has clips." },
+        { "type": "fixed", "text": "Recording cards no longer show a plain green picture when another moment or clip gives a better one. Pictures made earlier are checked once more when they are next shown." },
+        { "type": "fixed", "text": "Original and Sentry Viewer: start and end marks for an export stay on the frame you set them on, also where the names of two clips overlap." }
+      ]
+    },
+    {
       "build": 193,
       "date": "2026-12-22",
       "commit": "d34f884a05e8a9e9f0b850bd8bf0d390faa4d199",

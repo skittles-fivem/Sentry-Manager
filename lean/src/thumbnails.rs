@@ -10,9 +10,11 @@
 //!
 //! A frame that is practically black (a garage, the camera waking up) is no picture: later moments
 //! of the clip are tried, and what is still black is kept as the clip's best under a name of its
-//! own (`.dark.jpg`), so it is not made again and the caller can look at another clip. Pictures
-//! cached before this was looked at are looked at the first time they are asked for. What a look
-//! found is kept beside the pictures (`looked-at.txt`), so each is looked at once, not once a start.
+//! own (`.dark.jpg`), so it is not made again and the caller can look at another clip. An empty
+//! picture (the camera gave none: one flat green, or nothing at all) counts as the blackest there
+//! is. Pictures cached before this was looked at are looked at the first time they are asked for.
+//! What a look found is kept beside the pictures (`looked-at-2.txt`), so each is looked at once,
+//! not once a start.
 
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
@@ -157,14 +159,18 @@ pub fn prune(dir: &Path, keep: usize) {
 }
 
 /// Later moments of a clip (seconds) tried when its picture is practically black
-const LATER: [&str; 2] = ["20", "40"];
+const LATER: [&str; 4] = ["3", "8", "20", "40"];
+/// Moments tried after those while there are only empty pictures (a clip of a second or two)
+const SOONER: [&str; 3] = ["2", "0.5", "0.2"];
 /// None of them is started once the clip's pictures took this long
 const LATER_TIME: Duration = Duration::from_secs(15);
 /// A clip that gave no picture is not tried again for this long
 const FAILED_FOR: Duration = Duration::from_secs(120);
 /// A 320-wide JPEG of at least this many bytes shows something: it is not looked at
 const PLAINLY_LIT: u64 = 12_000;
-/// What a picture is measured at: this many grey pixels (32 x 18)
+/// Nor is a thumb.png of Tesla's of at least this many (one flat colour takes a few thousand)
+const PLAINLY_SHOWN: u64 = 40_000;
+/// What a picture is measured at: this many pixels (32 x 18), red, green and blue
 const MEASURED: usize = 32 * 18;
 
 /// How much light is in a picture: `dark`: practically black, nothing to see; `sum`: to find the
@@ -179,9 +185,18 @@ struct Light {
 
 const LIT: Light = Light { dark: false, sum: u32::MAX, measured: false };
 
+impl Light {
+    /// Looked at, and nothing at all in it: any other picture is better
+    fn empty(&self) -> bool {
+        self.dark && self.measured && self.sum == 0
+    }
+}
+
 /// What looks at pictures found, in their folder: a line "<picture> dark|lit <sum>" each, the last
 /// one of a picture counts. (Not a *.jpg: `prune` leaves it alone.)
-const LOOKED_AT: &str = "looked-at.txt";
+const LOOKED_AT: &str = "looked-at-2.txt";
+/// The list before empty pictures were told apart: not read, so that all are looked at once more
+const LOOKED_AT_BEFORE: &str = "looked-at.txt";
 
 fn looked_at_line(name: &str, light: &Light) -> String {
     format!("{name} {} {}\n", if light.dark { "dark" } else { "lit" }, light.sum)
@@ -199,13 +214,35 @@ fn looked_at(line: &str) -> Option<(&str, Light)> {
     parts.next().is_none().then_some((name, Light { dark, sum, measured: true }))
 }
 
-/// The light of a picture's grey pixels: dark when 95 of 100 are nearly black (a street at night
-/// has its lamps and lit road; a closed garage has not).
-fn light_in(grey: &[u8]) -> Light {
-    let mut by: Vec<u8> = grey.to_vec();
+/// The green of a pixel that may be of an empty camera picture: no red, no blue. All zeros in the
+/// video come out as (0, 77..84, 0) or (0, 135, 0), as the colours are converted.
+fn empty_green(p: &[u8]) -> Option<u8> {
+    (p[0] <= 20 && p[2] <= 20 && (50..=170).contains(&p[1])).then_some(p[1])
+}
+
+/// The light of a picture's pixels (red, green, blue): dark when 95 of 100 are nearly black (a
+/// street at night has its lamps and lit road; a closed garage has not). The one even green of an
+/// empty camera picture is no light; 95 of 100 of it: nothing at all.
+fn light_in(rgb: &[u8]) -> Light {
+    let mut greens: Vec<u8> = rgb.chunks_exact(3).filter_map(empty_green).collect();
+    greens.sort_unstable();
+    let even = greens.get(greens.len() / 2).copied().unwrap_or(0);
+    let mut by: Vec<u8> = Vec::with_capacity(rgb.len() / 3);
+    let mut empty = 0;
+    for p in rgb.chunks_exact(3) {
+        if empty_green(p).is_some_and(|g| g.abs_diff(even) <= 12) {
+            empty += 1;
+            by.push(0);
+        } else {
+            by.push(((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000) as u8);
+        }
+    }
+    if empty * 100 >= by.len() * 95 {
+        return Light { dark: true, sum: 0, measured: true };
+    }
     by.sort_unstable();
     let high = by.get(by.len() * 95 / 100).copied().unwrap_or(0);
-    Light { dark: high < 28, sum: grey.iter().map(|g| *g as u32).sum(), measured: true }
+    Light { dark: high < 28, sum: by.iter().map(|g| *g as u32).sum(), measured: true }
 }
 
 /// A clip's picture; `dark`: how much light is in it when it is practically black (only the best
@@ -230,6 +267,8 @@ pub struct Thumbnails {
     seen: Mutex<Option<HashMap<PathBuf, Light>>>,
     /// clips that gave no picture (by their cache file), and when
     failed: Mutex<HashMap<PathBuf, Instant>>,
+    /// Tesla's own small pictures looked at (by `key`): whether they are empty
+    teslas: Mutex<HashMap<String, bool>>,
 }
 
 /// Run a command without a shell; its exit code, -1 when it could not start or ran too long (proc.js run).
@@ -261,7 +300,7 @@ impl Thumbnails {
 
     /// Runs take their place in `slots` (shared with the clip strips in the server).
     pub fn with_slots(dir: PathBuf, ffmpeg: String, slots: Arc<Slots>) -> Thumbnails {
-        Thumbnails { dir, written: Default::default(), keep: KEPT, ffmpeg, busy: Mutex::new(HashSet::new()), changed: Condvar::new(), slots, seen: Mutex::default(), failed: Mutex::default() }
+        Thumbnails { dir, written: Default::default(), keep: KEPT, ffmpeg, busy: Mutex::new(HashSet::new()), changed: Condvar::new(), slots, seen: Mutex::default(), failed: Mutex::default(), teslas: Mutex::default() }
     }
 
     /// The cache file of a clip as it is now: sha1 of "real path|size|floor(mtimeMs)", as thumbnails.js names it.
@@ -293,6 +332,7 @@ impl Thumbnails {
     /// What LOOKED_AT has of the pictures still there; written again without the rest when it has more.
     fn looked_at_before(&self) -> HashMap<PathBuf, Light> {
         let list = self.dir.join(LOOKED_AT);
+        let _ = std::fs::remove_file(self.dir.join(LOOKED_AT_BEFORE));
         let (Ok(kept), Ok(entries)) = (std::fs::read(&list), std::fs::read_dir(&self.dir)) else { return HashMap::new() };
         let there: HashSet<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         let text = String::from_utf8_lossy(&kept);
@@ -344,11 +384,46 @@ impl Thumbnails {
             return LIT;
         }
         // (named as a work file: one left behind is pruned as they are)
-        let raw = PathBuf::from(format!("{}.{}.grey.tmp.jpg", jpg.to_string_lossy(), std::process::id()));
-        let code = run(&self.ffmpeg, &light_args(&jpg.to_string_lossy(), &raw.to_string_lossy()));
-        let grey = if code == 0 { std::fs::read(&raw).unwrap_or_default() } else { Vec::new() };
-        let _ = std::fs::remove_file(&raw);
-        if grey.len() == MEASURED { light_in(&grey) } else { LIT }
+        let raw = PathBuf::from(format!("{}.{}.rgb.tmp.jpg", jpg.to_string_lossy(), std::process::id()));
+        self.measure(jpg, &raw).unwrap_or(LIT)
+    }
+
+    /// The light of a picture file, by way of the work file `raw`; None when it cannot be told.
+    fn measure(&self, picture: &Path, raw: &Path) -> Option<Light> {
+        let code = run(&self.ffmpeg, &light_args(&picture.to_string_lossy(), &raw.to_string_lossy()));
+        let rgb = if code == 0 { std::fs::read(raw).unwrap_or_default() } else { Vec::new() };
+        let _ = std::fs::remove_file(raw);
+        (rgb.len() == MEASURED * 3).then(|| light_in(&rgb))
+    }
+
+    /// Whether Tesla's own picture (its thumb.png, by its checked real path) is empty; false when
+    /// that cannot be told. Only a small one is looked at, once a start.
+    pub fn is_empty(&self, real: &Path) -> bool {
+        use std::io::Read;
+        static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let Ok(md) = std::fs::metadata(real) else { return false };
+        let mut head = [0u8; 4];
+        if md.len() >= PLAINLY_SHOWN || std::fs::File::open(real).and_then(|mut f| f.read_exact(&mut head)).is_err() || head != *b"\x89PNG" {
+            return false;
+        }
+        let key = Self::key(real, &md);
+        if let Some(empty) = self.teslas.lock().unwrap().get(&key).copied() {
+            return empty;
+        }
+        let Some(_place) = self.slots.take_until(Instant::now() + WAIT_FOR_PLACE) else { return false };
+        if std::fs::create_dir_all(&self.dir).is_err() {
+            return false;
+        }
+        // (two requests may look at the same one at once: a work file each)
+        let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let raw = self.dir.join(format!("{key}.{}.{n}.rgb.tmp.jpg", std::process::id()));
+        let Some(light) = self.measure(real, &raw) else { return false };
+        let mut teslas = self.teslas.lock().unwrap();
+        if teslas.len() >= self.keep {
+            teslas.clear();
+        }
+        teslas.insert(key, light.empty());
+        light.empty()
     }
 
     /// for_clip, and whether the picture is practically black.
@@ -398,7 +473,8 @@ impl Thumbnails {
         made
     }
 
-    /// Look at the picture there is, or make one; a black one is made again from later in the clip.
+    /// Look at the picture there is, or make one; a black one is made again from other moments of
+    /// the clip.
     fn make(&self, real: &Path, out: &Path, dark: &Path) -> Result<Option<Picture>, String> {
         // the best so far, practically black: where it is, its light
         let mut best: Option<Light> = None;
@@ -412,7 +488,11 @@ impl Thumbnails {
             best = Some(light);
         } else if has_bytes(dark) {
             let light = self.light_of(dark);
-            return Ok(Some(self.see(dark, Light { dark: true, sum: if light.dark { light.sum } else { 0 }, measured: light.measured })));
+            if !light.empty() {
+                return Ok(Some(self.see(dark, Light { dark: true, sum: if light.dark { light.sum } else { 0 }, measured: light.measured })));
+            }
+            // (an empty one, kept before those were told apart: the clip is tried once more)
+            best = Some(light);
         }
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let tmp = PathBuf::from(format!("{}.{}.tmp.jpg", out.to_string_lossy(), std::process::id()));
@@ -424,6 +504,7 @@ impl Thumbnails {
         };
         let began = Instant::now();
         let mut lit = None;
+        let mut in_time = true;
         if best.is_none() {
             // very short clip: the first frame instead
             if !picture(Some("1")) && !picture(None) {
@@ -439,9 +520,23 @@ impl Thumbnails {
             }
         }
         if lit.is_none() {
-            for at in LATER {
-                if began.elapsed() > LATER_TIME || !picture(Some(at)) {
+            let mut ended = false;
+            for (i, at) in LATER.into_iter().chain(SOONER).enumerate() {
+                let sooner = i >= LATER.len();
+                if began.elapsed() > LATER_TIME {
+                    in_time = false;
                     break;
+                }
+                if sooner && !best.is_some_and(|b| b.empty()) {
+                    break;
+                }
+                // (the clip ends before one moment: so it does before those later still)
+                if ended && !sooner {
+                    continue;
+                }
+                if !picture(Some(at)) {
+                    ended = true;
+                    continue;
                 }
                 let light = self.light_of(&tmp);
                 if !light.dark {
@@ -462,7 +557,9 @@ impl Thumbnails {
             }
             None => {
                 let _ = std::fs::remove_file(&tmp);
-                self.see(dark, best.unwrap_or(Light { dark: true, sum: 0, measured: false }))
+                let best = best.unwrap_or(Light { dark: true, sum: 0, measured: false });
+                // (an empty one with moments left to try, on a slow share: they are after the next start)
+                self.see(dark, Light { measured: best.measured && (in_time || !best.empty()), ..best })
             }
         };
         if self.written.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % PRUNE_EVERY == 0 {
@@ -472,9 +569,9 @@ impl Thumbnails {
     }
 }
 
-/// The ffmpeg arguments that write a picture's light: MEASURED grey pixels, a byte each.
+/// The ffmpeg arguments that write a picture's light: MEASURED pixels, three bytes each.
 fn light_args<'a>(jpg: &'a str, to: &'a str) -> Vec<&'a str> {
-    vec!["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-filter_threads", "1", "-threads", "1", "-protocol_whitelist", "file", "-i", jpg, "-frames:v", "1", "-vf", "scale=32:18:flags=area", "-pix_fmt", "gray", "-f", "rawvideo", to]
+    vec!["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-filter_threads", "1", "-threads", "1", "-protocol_whitelist", "file", "-i", jpg, "-frames:v", "1", "-vf", "scale=32:18:flags=area", "-pix_fmt", "rgb24", "-f", "rawvideo", to]
 }
 
 /// The ffmpeg arguments of a card picture: the frame at `seek` seconds or the first one, 320 wide.
@@ -518,13 +615,24 @@ pub(crate) mod fake {
     /// bytes and its light ("K" or "W"), and reads that light back as grey pixels. Each frame made
     /// is a line of `log`, each look at a picture one of `log`.looks.
     pub fn ffmpeg_dark(dir: &Path, log: &Path, lit: &str) -> String {
+        ffmpeg_frames(dir, log, lit, "K", "")
+    }
+
+    /// ffmpeg_dark, but each frame other than the one at `lit` seconds is `other` ("K" black, "E"
+    /// an empty camera picture), and there is none at the moments in `missing` ("8 20").
+    pub fn ffmpeg_frames(dir: &Path, log: &Path, lit: &str, other: &str, missing: &str) -> String {
         let body = r#"for a; do last=$a; done
 case " $* " in
 *' rawvideo '*)
   echo look >> 'LOG.looks'
   while [ "$1" != -i ]; do shift; done
+  if grep -q E "$2"; then
+    i=0
+    while [ $i -lt 576 ]; do printf '\000\207\000'; i=$((i+1)); done > "$last"
+    exit 0
+  fi
   if grep -q W "$2"; then c='\310'; else c='\002'; fi
-  head -c 576 /dev/zero | tr '\000' "$c" > "$last"
+  head -c 1728 /dev/zero | tr '\000' "$c" > "$last"
   ;;
 *)
   at=0
@@ -533,13 +641,14 @@ case " $* " in
     shift
   done
   echo "$at" >> 'LOG'
-  l=K
+  case ' MISSING ' in *" $at "*) exit 0;; esac
+  l=OTHER
   if [ "$at" = 'LIT' ]; then l=W; fi
   printf '\377\330%s' "$l" > "$last"
   ;;
 esac
 "#;
-        script(&dir.join("ffmpeg"), &body.replace("LOG", &log.to_string_lossy()).replace("LIT", lit))
+        script(&dir.join("ffmpeg"), &body.replace("MISSING", missing).replace("OTHER", other).replace("LIT", lit).replace("LOG", &log.to_string_lossy()))
     }
 
     /// An ffmpeg that makes black pictures and cannot look at one.
@@ -632,7 +741,7 @@ mod tests {
         let dark = start(&ffmpeg).picture(&night).unwrap().unwrap();
         assert!(lit.dark.is_none() && dark.dark.is_some());
         let made = (frames(&log).len(), looks());
-        assert_eq!(made, (5, 5));
+        assert_eq!(made, (9, 9));
         let list = dir.join("cache").join(LOOKED_AT);
         let same = |t: &Thumbnails| assert_eq!((t.picture(&clip).unwrap().unwrap(), t.picture(&night).unwrap().unwrap()), (lit.clone(), dark.clone()));
         same(&start(&ffmpeg));
@@ -686,7 +795,7 @@ mod tests {
         let t = Thumbnails::new(dir.join("cache"), ffmpeg.clone(), 1);
         let out = t.dir.join(format!("{}.jpg", Thumbnails::key(&clip, &std::fs::metadata(&clip).unwrap())));
         assert_eq!(t.picture(&clip).unwrap(), Some(Picture { file: out.clone(), dark: None }));
-        assert_eq!(frames(&log), ["1", "20"]);
+        assert_eq!(frames(&log), ["1", "3", "8", "20"]);
         // as an older version cached it: black, and no list of what was looked at; replaced when it
         // is asked for
         std::fs::write(&out, b"\xff\xd8K").unwrap();
@@ -695,7 +804,7 @@ mod tests {
         assert_eq!(t.picture(&clip).unwrap(), Some(Picture { file: out.clone(), dark: None }));
         assert_eq!(std::fs::read(&out).unwrap(), b"\xff\xd8W");
         assert_eq!(t.for_clip(&clip).unwrap(), Some(out));
-        assert_eq!(frames(&log), ["1", "20", "20"], "one look, not one a request");
+        assert_eq!(frames(&log), ["1", "3", "8", "20", "3", "8", "20"], "one look, not one a request");
         assert_eq!(pictures(&t.dir), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -710,7 +819,7 @@ mod tests {
                 let p = t.picture(&clip).unwrap().unwrap();
                 assert!(p.file.to_string_lossy().ends_with(".dark.jpg") && p.dark.is_some(), "{p:?}");
             }
-            assert_eq!(frames(&log), ["1", "20", "40"], "start {start}");
+            assert_eq!(frames(&log), ["1", "3", "8", "20", "40"], "start {start}");
             assert_eq!(pictures(&t.dir), 1);
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -718,13 +827,118 @@ mod tests {
 
     #[test]
     fn practically_black_is_not_a_street_at_night() {
-        let mut p = vec![3u8; MEASURED];
-        assert!(light_in(&p).dark);
+        let mut p = vec![3u8; MEASURED * 3];
+        assert!(light_in(&p).dark && !light_in(&p).empty());
         // (a lamp or two, a screen: still nothing to see)
-        p[..12].fill(255);
+        p[..12 * 3].fill(255);
         assert!(light_in(&p).dark);
-        p[..60].fill(90);
+        p[..60 * 3].fill(90);
         assert!(!light_in(&p).dark);
+    }
+
+    /// A picture of one colour, as it is measured.
+    fn flat(colour: [u8; 3]) -> Vec<u8> {
+        colour.repeat(MEASURED)
+    }
+
+    #[test]
+    fn an_empty_camera_picture_is_the_worst_dark_one() {
+        let black = light_in(&flat([2, 2, 2]));
+        for colour in [[0, 84, 0], [0, 135, 0], [0, 77, 0], [0, 0, 0], [3, 133, 5]] {
+            let l = light_in(&flat(colour));
+            assert!(l.empty() && l.sum < black.sum, "{colour:?} {l:?}");
+        }
+        // (a little noise in it, as a JPEG leaves; a few pixels of something else)
+        let mut p = flat([0, 84, 0]);
+        for (i, v) in p.iter_mut().enumerate() {
+            *v += (i % 5) as u8;
+        }
+        p[..20 * 3].fill(200);
+        assert!(light_in(&p).empty());
+        // half of it empty and the rest black: dark, but better than none
+        let mut p = flat([0, 135, 0]);
+        p[..MEASURED * 3 / 2].fill(4);
+        let l = light_in(&p);
+        assert!(l.dark && !l.empty());
+    }
+
+    #[test]
+    fn a_green_scene_is_not_an_empty_picture() {
+        // a meadow, a green wall in light, one all green but not even
+        for colour in [[70, 120, 50], [30, 135, 30], [0, 220, 0]] {
+            assert!(!light_in(&flat(colour)).dark, "{colour:?}");
+        }
+        let uneven: Vec<u8> = (0..MEASURED).flat_map(|i| [0, 60 + (i % 100) as u8, 0]).collect();
+        assert!(!light_in(&uneven).dark);
+    }
+
+    #[test]
+    fn an_empty_picture_gives_way_to_another_moment_also_in_a_short_clip() {
+        // the clip's length in moments that are not there; where it shows something; what is tried
+        let cases: [(&str, &str, &[&str]); 3] = [
+            ("", "3", &["1", "3"]),
+            ("3 8 20 40", "2", &["1", "3", "2"]),
+            ("1 2 3 8 20 40", "0.5", &["1", "0", "3", "2", "0.5"]),
+        ];
+        for (i, (missing, lit, tried)) in cases.into_iter().enumerate() {
+            let (dir, clip, log) = dark_dir(&format!("empty-{i}"));
+            let t = Thumbnails::new(dir.join("cache"), fake::ffmpeg_frames(&dir, &log, lit, "E", missing), 1);
+            let p = t.picture(&clip).unwrap().unwrap();
+            assert_eq!((p.dark, std::fs::read(&p.file).unwrap()), (None, b"\xff\xd8W".to_vec()), "{missing}");
+            assert_eq!(frames(&log), tried);
+            assert_eq!(pictures(&t.dir), 1);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn empty_pictures_an_older_version_kept_are_tried_once_more_by_themselves() {
+        // kept as lit, or as a dark one
+        for ext in [".jpg", ".dark.jpg"] {
+            for lit in ["8", "never"] {
+                let (dir, clip, log) = dark_dir(&format!("empty-kept{ext}-{lit}"));
+                let ffmpeg = fake::ffmpeg_frames(&dir, &log, lit, "E", "");
+                let key = Thumbnails::key(&clip, &std::fs::metadata(&clip).unwrap());
+                let cache = dir.join("cache");
+                std::fs::write(cache.join(format!("{key}{ext}")), b"\xff\xd8E").unwrap();
+                std::fs::write(cache.join(LOOKED_AT_BEFORE), format!("{key}{ext} lit 50000\n")).unwrap();
+                let p = Thumbnails::new(cache.clone(), ffmpeg.clone(), 1).picture(&clip).unwrap().unwrap();
+                assert_eq!(p.dark, if lit == "8" { None } else { Some(0) }, "{ext} {lit}");
+                assert_eq!(pictures(&cache), 1);
+                assert!(!cache.join(LOOKED_AT_BEFORE).exists());
+                let made = frames(&log);
+                assert_eq!(made, if lit == "8" { vec!["3", "8"] } else { vec!["3", "8", "20", "40", "2", "0.5", "0.2"] });
+                // once, not at every start
+                assert_eq!(Thumbnails::new(cache, ffmpeg, 1).picture(&clip).unwrap().unwrap(), p);
+                assert_eq!(frames(&log), made);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn teslas_own_picture_is_looked_at_once_when_it_is_small() {
+        let (dir, _, log) = dark_dir("tesla");
+        let t = Thumbnails::new(dir.join("cache"), fake::ffmpeg_dark(&dir, &log, "never"), 1);
+        let looks = || frames(&PathBuf::from(format!("{}.looks", log.display()))).len();
+        let png = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let (empty, street, night) = (png("empty.png", b"\x89PNG E"), png("street.png", b"\x89PNG W"), png("night.png", b"\x89PNG K"));
+        for _ in 0..2 {
+            assert!(t.is_empty(&empty));
+            assert!(!t.is_empty(&street) && !t.is_empty(&night), "a dark one is still Tesla's picture");
+        }
+        assert_eq!(looks(), 3);
+        // a large one shows something, and one that is no PNG cannot be told
+        let mut large = b"\x89PNG E".to_vec();
+        large.resize(PLAINLY_SHOWN as usize, 0);
+        assert!(!t.is_empty(&png("large.png", &large)) && !t.is_empty(&png("other.png", b"E")) && !t.is_empty(&dir.join("none.png")));
+        assert_eq!(looks(), 3);
+        assert_eq!(pictures(&t.dir), 0, "no work file is left");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

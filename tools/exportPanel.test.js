@@ -244,6 +244,34 @@ test('a time of day finds its clip, past midnight, in a gap and in the hour that
   assert.deepEqual(marksAt(evening, h(22), true), { marks: [{ index: 0, t: 0 }], exact: false });
 });
 
+test('a clip the car named late has its time worked back, and the hole its name left is no gap', async (t) => {
+  const { marksAt, follows, moved, outside } = await load('web/exportPanel.js');
+  const h = (a, b = 0, c = 0) => a * 3600 + b * 60 + c;
+  const clips = (late) => [{ ...at('2026-11-03_12-59-21'), len: 59 }, { ...at('2026-11-03_13-00-51'), ...(late ? { lateS: 25 } : {}) }, at('2026-11-03_13-01-26')];
+  const [named, day] = [clips(false), clips(true)];
+  assert.deepEqual([follows(named, 0), follows(day, 0), follows(day, 1)], [false, true, true]);
+  assert.deepEqual(moved(day, { index: 0, t: 50 }, 30), { index: 1, t: 21 }, 'on into it');
+  assert.deepEqual(marksAt(named, h(13, 0, 30)).exact, false);
+  assert.deepEqual(marksAt(day, h(13, 0, 30)), { marks: [{ index: 1, t: 4 }], exact: true });
+  assert.deepEqual(marksAt(day, h(13, 1, 30)), { marks: [{ index: 2, t: 4 }], exact: true });
+  assert.deepEqual(marksAt([{ ...at('2026-11-04_00-00-20'), lateS: 30 }], h(23, 59, 55)), { marks: [{ index: 0, t: 5 }], exact: true }, 'back over midnight');
+  assert.equal(outside(day.slice(1), h(13, 0, 30)), null);
+  // a real hole before a late clip is still one
+  assert.equal(follows([at('2026-11-03_12-50-00'), day[1]], 0), false);
+  // the panel: the same times; what is sent stays the name and the second
+  const page = await panelOn(t, (method) => (method === 'POST' ? exported('done') : { exports: [] }), { clips: day });
+  const { panel, $, click } = await page.open();
+  await panel.openWith({ index: 0, t: 0 }, { index: 1, t: 4 });
+  assert.match($('end').textContent, /^1:00:30 PM · 2026-11-03/);
+  assert.equal($('end-time').value, '1:00:30 PM');
+  assert.match($('list').innerHTML, /1:00:26 PM/);
+  assert.doesNotMatch($('sum').innerHTML, /gap/);
+  await click('go');
+  const sent = page.asked.filter(([method]) => method === 'POST').at(-1)[2].clips;
+  assert.deepEqual(sent.map((c) => [c.key, c.from, c.to]), [['2026-11-03_12-59-21', 0, 59], ['2026-11-03_13-00-51', 0, 4]]);
+  panel.destroy();
+});
+
 test('a typed time outside the footage that is open is not called a time without footage', async (t) => {
   const { outside } = await load('web/exportPanel.js');
   const h = (a, b = 0) => a * 3600 + b * 60;

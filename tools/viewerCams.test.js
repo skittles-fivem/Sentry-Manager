@@ -116,9 +116,10 @@ test('flux: a damaged front clip is not skipped while another camera has the min
   assert.equal(p.seen.skips, 1);
 });
 
-test('aurora: one camera large loads that one and the leading one; all of them again on the way back', () => {
+test('aurora: one camera large loads that one and the leading one; all of them again on the way back', async () => {
   const vids = Object.fromEntries(CAMS.map((c) => [c, new Video()]));
   const env = {
+    ...await camSync(), showLarge: none,
     CAMS, vids, NAMES: {}, opts: { speed: 1 }, dead: false, durations: [60], clips: [{ key: 'a', cams: files('a') }], media: String,
     camEl: () => ({ classList: { add: none, remove: none } }), note: none, scrubPos: null, scrubber: { warm: none, show: none, release: none },
     ahead: { follow: none, clear: none }, readyTogether: async () => {}, title: none, loadTelemetry: none, paint: none, play: none, fin: Number.isFinite

@@ -128,3 +128,72 @@ test('removing leftover settings asks in its own words and keeps what was typed 
     assert.match(src, /confirm: \(text, \{ title = 'Replace originals\?', ok = 'Replace originals' \} = \{\}\) =>/, f);
   }
 });
+
+test('the devices of saved settings are named, a whole node by its default device', () => {
+  const { devicesWords } = require('../web/vehicleEncoding.js');
+  const words = (device, devices) => devicesWords({ profileId: 'balanced', lanes: [{ device, concurrency: 2 }] }, devices);
+  const list = [
+    { id: 'cpu', kind: 'cpu', name: 'CPU (software encoder)' }, { id: 'pci:0000:01:00.0', kind: 'dri', name: 'Arc A770' },
+    { id: 'node:n1@pci:0000:02:00.0', kind: 'node', nodeId: 'n1', nodeName: 'Garage', name: 'Garage · CPU', isDefault: false },
+    { id: 'node:n1@pci:0000:03:00.0', kind: 'node', nodeId: 'n1', nodeName: 'Garage', name: 'Garage · RTX 4070', isDefault: true, online: false }
+  ];
+  assert.equal(words('pci:0000:01:00.0', list), 'Arc A770: 2 at once');
+  assert.equal(words('node:n1', list), 'Garage · RTX 4070: 2 at once');
+  assert.equal(words('node:n1@pci:0000:09:00.0', list), 'Garage, a device not listed right now: 2 at once');
+  assert.equal(words('node:n2', list), 'A node no longer paired (n2): 2 at once');
+  assert.equal(words('pci:0000:c5:00.0', list), 'A GPU not found on this server right now (0000:c5:00.0): 2 at once');
+  // a list that could not be read says nothing about the node
+  assert.equal(words('node:n1@cpu', null), 'A node, its name not available right now (n1): 2 at once');
+  assert.equal(words('pci:0000:c5:00.0', undefined), 'A GPU, its name not available right now (0000:c5:00.0): 2 at once');
+  assert.equal(words('cpu', null), 'CPU: 2 at once');
+});
+
+test('a device list that could not be read is asked again a few times, and never replaces a good one', async (t) => {
+  const was = { fetch: globalThis.fetch, setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout };
+  t.after(() => Object.assign(globalThis, was));
+  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
+  const later = [];
+  globalThis.setTimeout = (fn, ms) => { later.push({ fn, ms }); return later.length; };
+  globalThis.clearTimeout = () => {};
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ vehicles: [{ ...CARS[0], name: 'Car' }] }) });
+  const config = { sourceRoot: '/footage/tesla/TeslaCam', codec: 'h265', profileId: 'balanced', outputMode: 'replace', includedGroups: ['SavedClips'], lanes: [{ device: 'node:n1', concurrency: 2 }] };
+  const el = { ownerDocument: { getElementById: () => ({}) }, innerHTML: '', contains: () => true, addEventListener() {}, querySelector: () => null };
+  let good = false;
+  let asked = 0;
+  const sent = [];
+  const invoke = async (name) => {
+    sent.push(name);
+    if (name === 'getAuto') return { settings: { configs: [config] }, saved: [] };
+    if (name !== 'devices') return {};
+    asked += 1;
+    if (!good) throw new Error('OPERATION_FAILED');
+    return { devices: [{ id: 'node:n1@cpu', nodeId: 'n1', nodeName: 'Garage', name: 'Garage · CPU', isDefault: true }] };
+  };
+  const mount = () => require('../web/vehicleEncoding.js').mount(el, { scope: { invoke, check() {} } });
+  const next = async () => { later.shift().fn(); await settle(); };
+  let view = mount();
+  await view.ready;
+  assert.match(el.innerHTML, /name not available right now \(n1\)/);
+  assert.equal(later.length, 1);
+  await next();
+  assert.equal(later.length, 1, 'once more');
+  good = true;
+  await next();
+  assert.match(el.innerHTML, /Garage · CPU: 2 at once/);
+  assert.equal(later.length, 0);
+  // it fails again: the names stay
+  good = false;
+  await view.refresh();
+  assert.match(el.innerHTML, /Garage · CPU: 2 at once/);
+  // and it is not asked for ever, nor after the page was left
+  asked = 0;
+  while (later.length && asked < 20) await next();
+  assert.equal(asked, 3);
+  view = mount();
+  await view.ready;
+  view.destroy();
+  asked = 0;
+  while (later.length) await next();
+  assert.ok(asked <= 1);
+  assert.ok(sent.every((n) => ['getAuto', 'getCapabilities', 'devices'].includes(n)), 'the saved settings are not touched');
+});

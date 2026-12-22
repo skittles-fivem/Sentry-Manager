@@ -171,7 +171,8 @@ function computeSeiAndTimestamp(currentCumSec) {
 
     const group = depsRef?.getState?.()?.collection?.active?.groups?.[segIdx];
     const segTimestampMs = parseTimestampKeyMs(group?.timestampKey);
-    const absTimestampMs = segTimestampMs ? segTimestampMs + Math.round(localSec * 1000) : null;
+    // (less the seconds the car named this clip late)
+    const absTimestampMs = segTimestampMs ? segTimestampMs - (group.lateS || 0) * 1000 + Math.round(localSec * 1000) : null;
 
     return { sei, absTimestampMs };
 }

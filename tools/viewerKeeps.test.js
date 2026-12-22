@@ -71,7 +71,7 @@ function extras({ where, saved = null, playing = false, videos = null, at = null
   const win = element({ matchMedia: () => ({ matches: false }) });
   const stage = element();
   const { attachViewerExtras } = run(read('web/viewerExtras.js'), 'attachViewerExtras', {
-    timeAfter: () => at, window: win, performance: time.Date,
+    timeAfter: typeof at === 'function' ? at : () => at, window: win, performance: time.Date,
     document: { getElementById: () => ({}), createElement: () => element(), body },
     getComputedStyle: () => ({ overflow: 'hidden', position: 'relative' }),
     localStorage: { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) },
@@ -402,4 +402,36 @@ test('playing on waits for a share that is away, and does not skip its clips', a
 test('export lengths never say 60 minutes or 60 seconds', () => {
   const { len } = run(between(read('web/exportPanel.js'), 'export function len', 'const lenOf'), 'len', {});
   assert.deepEqual([59.6, 119.7, 3599.6, 7180, 7199.9, 7200, 12, 95].map(len), ['1 min 0 s', '2 min 0 s', '1 h 0 min', '2 h 0 min', '2 h 0 min', '2 h 0 min', '12 s', '1 min 35 s']);
+});
+
+test('a clip the car named late: the moments, the stars and the offer to pick up say when it was', async () => {
+  const timeAfter = (key, t, lateS = 0) => `08-00-${String(t - lateS).padStart(2, '0')}`;
+  const v = extras({ where: () => NEW, saved: { ...OLD, lateS: 25 }, at: timeAfter });
+  v.time.run(3000);
+  assert.match(v.offers()[0].firstChild.textContent, /, 8:00:15 AM\?$/);
+  // a spot kept before this was known
+  const old = extras({ where: () => NEW, saved: OLD, at: timeAfter });
+  old.time.run(3000);
+  assert.match(old.offers()[0].firstChild.textContent, /, 8:00:40 AM\?$/);
+  const root = element();
+  const late = '2026-12-18_08-00-00';
+  const { createMoments } = run(read('web/moments.js'), 'createMoments', {
+    timeAfter, footMinutes: String,
+    document: { getElementById: () => ({}), createElement: () => root },
+    fetch: async (url) => ({
+      ok: true,
+      json: async () => (url.startsWith('/api/stars')
+        ? { stars: [{ id: 's', vehicle: 'car', day: '2026-12-18', clip: late, second: 40 }] }
+        : { clips: 2, indexed: 2, moments: [{ kind: 'brake', value: 5, clip: late, second: 30 }, { kind: 'brake', value: 5, clip: '2026-12-18_08-01-00', second: 30 }] })
+    }),
+    AbortSignal: { timeout: () => undefined }, setTimeout: () => 0, clearTimeout: () => {}
+  });
+  const m = createMoments(element(), { lateOf: (key) => (key === late ? 25 : 0) });
+  await m.load('car', '2026-12-18');
+  await settle();
+  const html = root.querySelector('.sentry-moments-list').innerHTML;
+  assert.match(html, /8:00:05 AM/);
+  assert.match(html, /8:00:30 AM/, 'a clip with a right name');
+  assert.match(root.querySelector('.sentry-moments-starlist').innerHTML, /8:00:15 AM/);
+  assert.match(read('web/viewerMap.js'), /timeAfter\(x\.clip, x\.second, opts\.lateOf\?\.\(x\.clip, x\) \|\| 0\)/);
 });

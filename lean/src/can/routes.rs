@@ -852,6 +852,13 @@ impl Can {
         self.sync.for_clip(v, keys, &real, start).unwrap_or(Value::Null)
     }
 
+    /// The clip's first frame on the CAN logs' clock: its sync's offset from its name; without a
+    /// sync, its name's time less what it is named late.
+    fn first_frame(&self, v: &Car, p: &str, named: f64, sync: &Value) -> f64 {
+        let off = sync.get("offsetMs").and_then(|x| x.as_f64()).unwrap_or_else(|| -self.sync.late_ms_of(v, std::path::Path::new(p)));
+        json::round((named + off) * 10.0) / 10.0
+    }
+
     /// The routes this area answers; None for any other.
     pub fn handle(self: &Arc<Self>, req: &Req) -> Option<Res> {
         let path = req.path.split('?').next().unwrap_or("");
@@ -952,7 +959,7 @@ impl Can {
             return Ok(ok(json!({ "start": n(named), "series": {} })));
         }
         let sync = self.sync_of(&v, &keys, p, named);
-        let start = json::round((named + sync.get("offsetMs").and_then(|x| x.as_f64()).unwrap_or(0.0)) * 10.0) / 10.0;
+        let start = self.first_frame(&v, p, named, &sync);
         let series_json = |s: &indexmap::IndexMap<String, Vec<(f64, f64)>>| Value::Object(s.iter().map(|(k, p)| (k.clone(), Value::Array(p.iter().map(|x| json!([n(x.0), n(x.1)])).collect()))).collect());
         if !every {
             let set: HashSet<String> = names.into_iter().collect();
@@ -1037,7 +1044,7 @@ impl Can {
         let p = q(req, "path").unwrap_or("");
         let (v, keys, named) = self.clip_of(p)?;
         let sync = if keys.is_empty() { Value::Null } else { self.sync_of(&v, &keys, p, named) };
-        let start = json::round((named + sync.get("offsetMs").and_then(|x| x.as_f64()).unwrap_or(0.0)) * 10.0) / 10.0;
+        let start = self.first_frame(&v, p, named, &sync);
         let ms = |x: Option<&str>, d: f64| match x {
             Some(t) if !t.is_empty() => {
                 let v = json::str_number(t);
@@ -1114,10 +1121,11 @@ impl Can {
         let _ = watch.join();
         let mut out = r.map_err(|e| he(e.status, e.message))?;
         let stamps = self.stamps_of(&v);
+        let late = self.ctx.late_by_stamp(&v.id);
         let add = |m: &mut Value| {
             if let Some(at) = m.get("at").and_then(|a| a.as_f64()).filter(|a| a.is_finite()) {
                 m["localTime"] = json!(search::local_time(at, &zone));
-                m["footage"] = search::footage_at(stamps.as_deref().map(|x| x.as_slice()), at, &zone);
+                m["footage"] = search::footage_at(stamps.as_deref().map(|x| x.as_slice()), at, &zone, &*late);
             }
         };
         for list in ["matches", "appeared", "stopped"] {

@@ -73,6 +73,8 @@ async function followIndex(b, start) {
 const CAT_TONE = { Recent: 'cyan', Sentry: 'org', Saved: 'grn', Other: '' };
 const thumbUrl = (vid, rid) => `/api/vehicles/${encodeURIComponent(vid)}/recordings/${encodeURIComponent(rid)}/thumbnail`;
 const dur = (min) => trackLength(Math.floor(min) * 60);
+/** Whether there is something to play: an event can hold only its own files, without a camera clip. */
+const hasClips = (r) => r.clipCount !== 0;
 // an hour row's tags, as the tracks have theirs
 const HOUR_TONE = { sentry: 'org', saved: 'grn', can: 'can', encoded: 'mag' };
 
@@ -271,7 +273,9 @@ export default {
     function drawHead() {
       const d = (days.days || []).find((x) => x.day === f.day);
       const b = recs.reduce((n, r) => n + r.bytes, 0);
-      const mins = recs.reduce((n, r) => n + (r.minutes || 0), 0);
+      // (a day's minutes from the server: a minute in Recent and in an event counts once)
+      const mins = f.day && typeof meta.dayMinutes === 'number' ? meta.dayMinutes : recs.reduce((n, r) => n + (r.minutes || 0), 0);
+      const first = recs.find(hasClips); // the newest that can be played
       $('#ft-head').innerHTML = `
         <div class="pl-art" aria-hidden="true">${d?.thumbId ? `<img alt="" src="${thumbUrl(v.id, d.thumbId)}">` : ico('horizon', 'i big')}</div>
         <div class="pl-info">
@@ -281,12 +285,12 @@ export default {
           ${d?.archive ? `<p class="note small gap-note${d.archive.state === 'partial' ? ' org' : d.archive.state === 'waiting' || d.archive.state === 'car' ? ' slate' : ''}">${h(d.archive.summary)}${d.archive.state === 'partial' ? ` ${h(d.archive.advice || ARCHIVE_ADVICE)}` : ''}</p>` : ''}
           ${carFilesNote(d?.carFiles)}
           <div class="row">
-            <button class="btn go" type="button" id="ft-playall"${recs.length || hoursHere()?.length ? '' : ' disabled'}>${ico('play')}${f.day ? 'Play day' : 'Play newest day'}</button>
+            <button class="btn go" type="button" id="ft-playall"${first || hoursHere()?.length ? '' : ' disabled'}>${ico('play')}${f.day ? 'Play day' : 'Play newest day'}</button>
             ${f.day ? `<button class="btn danger" type="button" id="ft-delday">${ico('bin')}Move day to Bin</button><button class="btn danger" type="button" id="ft-delthru">${ico('bin')}This day and older</button>` : ''}
           </div>
         </div>`;
       $('#ft-playall').onclick = () => {
-        const day = f.day || recs[0]?.day || days.dates?.[0];
+        const day = f.day || first?.day || days.dates?.[0];
         if (day) go(`#/viewer?day=${encodeURIComponent(day)}`);
       };
       $('#ft-delday')?.addEventListener('click', () => trashDays(f.day, false));
@@ -366,6 +370,7 @@ export default {
       const q = f.q.trim().toLowerCase();
       return recs.filter((r) => {
         if (f.conv === 'yes' && !(r.encoded?.encoded > 0)) return false;
+        if (f.conv === 'no' && !hasClips(r)) return false; // (nothing to convert)
         if (f.conv === 'no' && r.encoded?.clips && r.encoded.encoded === r.encoded.clips) return false;
         if (!q) return true;
         return `${r.start} ${r.end} ${r.folder} ${r.category} ${placeText(r)} ${r.eventId || ''} ${r.cameras.map((c) => CAM_NAME[c] || c).join(' ')}`.toLowerCase().includes(q);
@@ -426,13 +431,13 @@ export default {
         return `<li class="track${sel ? ' sel' : ''}${i === f.cur ? ' cur' : ''}" data-id="${h(r.id)}" data-i="${i}">
           <label class="tk-sel chk"><input type="checkbox" aria-label="Select ${h(r.start)}"${sel ? ' checked' : ''}></label>
           <span class="tk-n num" aria-hidden="true">${String(i + 1).padStart(2, '0')}</span>
-          <button class="tk-play" type="button" data-act="play" aria-label="Play ${h(r.start)}">${ico('play')}</button>
+          ${hasClips(r) ? `<button class="tk-play" type="button" data-act="play" aria-label="Play ${h(r.start)}">${ico('play')}</button>` : '<span class="tk-noplay" aria-hidden="true"></span>'}
           <span class="tk-art" aria-hidden="true">${r.thumbRel || r.frontRel ? `<img loading="lazy" alt="" src="${thumbUrl(v.id, r.id)}">` : ''}</span>
           <span class="tk-t"><b class="num">${h(wall(r.start))}<span class="faint"> – ${h(wall(r.end || r.start))}</span></b>
             <span class="tk-sub small">${pill(r.category, CAT_TONE[r.category] || '')}${placeText(r) ? pill(placeText(r), '') : ''}${r.can === true ? '<span class="pill can" title="CAN Bridge data for this footage (car data in the Viewer)">CAN</span>' : ''}<span class="dim">${h(f.day ? '' : `${dayName(r.day)} · `)}${h(words(r.type || ''))}${h(ev)}</span>${r.protected ? `<span class="lock" title="Protected">${ico('lock')}<span class="sr-only">Protected</span></span>` : ''}</span></span>
           <span class="tk-cams" aria-label="Cameras: ${h(r.cameras.map((c) => CAM_NAME[c] || c).join(', '))}">${CAMS.map((c) => `<i class="${have.has(c) ? 'on' : ''}">${CAM_TAG[c]}</i>`).join('')}</span>
           <span class="tk-codec">${codec(r)}</span>
-          <span class="tk-dur num">${dur(r.minutes)}<span class="faint small"> · ${size(r.bytes)}</span></span>
+          <span class="tk-dur num${hasClips(r) ? '' : ' none'}">${hasClips(r) ? dur(r.minutes) : 'No camera clips'}<span class="faint small"> · ${size(r.bytes)}</span></span>
           <span class="tk-acts">
             <button class="btn icon ghost" type="button" data-act="protect" aria-label="${r.protected ? 'Unprotect' : 'Protect'} ${h(r.start)}">${ico(r.protected ? 'unlock' : 'lock')}</button>
             <button class="btn icon ghost" type="button" data-act="trash" aria-label="Move ${h(r.start)} to the Recycle Bin"${r.protected ? ' disabled' : ''}>${ico('bin')}</button>
@@ -502,7 +507,7 @@ export default {
     });
 
     // ---------- actions ----------
-    const play = (r) => r && go(`#/viewer?rec=${encodeURIComponent(r.id)}`);
+    const play = (r) => r && hasClips(r) && go(`#/viewer?rec=${encodeURIComponent(r.id)}`);
     async function protect(ids, on) {
       if (!ids.length) return;
       await act(null, async () => {
@@ -570,13 +575,13 @@ export default {
             <dt>Size</dt><dd class="num">${size(d.bytes)} · ${count(d.fileCount, 'file')} · ${count(d.clipCount, 'clip')}</dd>
             <dt>Converted</dt><dd class="num">${d.encoded?.encoded ?? 0} of ${d.encoded?.clips ?? 0} clips ${h((d.encoded?.codecs || []).map((c) => CODEC_NAME[c] || c).join(', '))}</dd>
             <dt>Protected</dt><dd>${d.protected ? 'yes' : 'no'}</dd><dt>Folder</dt><dd class="mono small">${h(d.folderPath)}</dd></dl></div>
-        <div class="row"><button class="btn go" type="button" value="play" data-i="play">${ico('play')}Play</button><button class="btn" type="button" data-i="protect">${ico(d.protected ? 'unlock' : 'lock')}${d.protected ? 'Unprotect' : 'Protect'}</button><button class="btn danger" type="button" data-i="trash"${d.protected ? ' disabled' : ''}>${ico('bin')}Move to Bin</button></div>
+        <div class="row">${hasClips(d) ? `<button class="btn go" type="button" value="play" data-i="play">${ico('play')}Play</button>` : ''}<button class="btn" type="button" data-i="protect">${ico(d.protected ? 'unlock' : 'lock')}${d.protected ? 'Unprotect' : 'Protect'}</button><button class="btn danger" type="button" data-i="trash"${d.protected ? ' disabled' : ''}>${ico('bin')}Move to Bin</button></div>
         <h3 class="sub-h">Files</h3>
         <div class="tblwrap"><table class="tbl stack"><thead><tr><th>File</th><th>Codec</th><th class="r">Size</th><th class="r">Download</th></tr></thead><tbody>
           ${d.files.map((x) => `<tr><td data-label="File" class="mono small wrap-any">${h(x.rel.split('/').pop())}</td><td data-label="Codec">${'codec' in x ? (x.codec ? pill(CODEC_NAME[x.codec] || x.codec, x.codec === 'h264' ? '' : 'mag') : '<span class="faint">checking</span>') : '<span class="faint">asset</span>'}</td><td data-label="Size" class="r num">${size(x.size)}</td><td class="r"><a class="btn icon ghost" href="/api/media?path=${encodeURIComponent(x.path)}" download aria-label="Download ${h(x.rel.split('/').pop())}">${ico('download')}</a></td></tr>`).join('')}
         </tbody></table></div>`, {
         onOpen(form, dlg) {
-          form.querySelector('[data-i="play"]').onclick = () => { dlg.close(); play(r); };
+          form.querySelector('[data-i="play"]')?.addEventListener('click', () => { dlg.close(); play(r); });
           form.querySelector('[data-i="protect"]').onclick = () => { dlg.close(); protect([r.id], !d.protected); };
           form.querySelector('[data-i="trash"]').onclick = () => { dlg.close(); trash([r.id]); };
         }
@@ -602,7 +607,8 @@ export default {
       const r = row(f.cur);
       r?.classList.add('cur');
       r?.scrollIntoView({ block: 'nearest' });
-      r?.querySelector('.tk-play')?.focus({ preventScroll: true });
+      // (a row without Play takes the focus on its Details)
+      (r?.querySelector('.tk-play') || r?.querySelector('[data-act="info"]'))?.focus({ preventScroll: true });
     }
     return {
       unmount() { alive = false; offHours(); usb.destroy(); },

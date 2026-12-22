@@ -19,7 +19,9 @@
 // map list every clip recorded near that spot (any day, any vehicle; from
 // the speed index's GPS points, /api/places/near), and picking one calls
 // onPlaceClip({ vehicle, day, clip, second, path }) so the pack opens it.
-// `clock("HH-MM-SS")` formats the times as the pack does.
+// `clock("HH-MM-SS")` formats the times as the pack does, and
+// `lateOf(clip, result)` says how many seconds a clip it knows began before
+// its name (the car names some late).
 //
 // Marks (Settings > Places): `setMarks([{ id, kind: 'place' | 'sugg' |
 // 'draft', lat, lon, label, draggable }], { onPick, onDrag })` draws labelled
@@ -528,7 +530,7 @@ function buildViewerMap(container, opts = {}) {
     }
     const ol = document.createElement('ol');
     ol.innerHTML = list.map((x, i) => {
-      const at = timeAfter(x.clip, x.second);
+      const at = timeAfter(x.clip, x.second, opts.lateOf?.(x.clip, x) || 0);
       return `<li><button type="button" data-i="${i}"><b>${esc(dayText(x.day))}</b> ${esc(at ? clock(at) : x.clip)}<span>${vehiclesShown ? `${esc(x.vehicleName)} · ` : ''}${x.metres} m</span></button></li>`;
     }).join('');
     ol.addEventListener('click', (e) => {

@@ -631,9 +631,11 @@
             if (window.sentryViewer?.lacks?.(m.clip)) openAt({ day: shown, clip: m.clip, second: m.second });
           },
           now: () => window.sentryViewer?.now?.() || null,
+          lateOf: (clip) => window.sentryViewer?.lateOf?.(clip) || 0,
           openAt
         });
-        window.addEventListener('timeFormatChanged', () => { if (shown) moments.refresh(); });
+        // (clipsLoaded: how late a clip is named is known once its day is loaded)
+        for (const type of ['timeFormatChanged', 'clipsLoaded']) window.addEventListener(type, () => { if (shown) moments.refresh(); });
         const follow = () => {
           // (the server lists moments under the day a recording began)
           const day = window.sentryViewer?.firstDay?.() || document.getElementById('dayFilter')?.value;

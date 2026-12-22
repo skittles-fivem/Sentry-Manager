@@ -10,6 +10,7 @@
 //! clip-thumbnails/, drive-data/.
 
 pub mod archive_gap;
+pub mod clip_starts;
 pub mod clock_back;
 pub mod ctx;
 pub mod drive_data;
@@ -49,6 +50,8 @@ pub struct Viewer {
     pub drive_data: Arc<drive_data::DriveData>,
     pub spots: places::EventSpots,
     pub archive: Arc<archive_gap::ArchiveGap>,
+    /// the clips the car named later than they start
+    pub clip_starts: Arc<clip_starts::ClipStarts>,
     /// CAN Bridge GPS for place tags and drive ends (the CAN index's minute files)
     pub can_gps: recording_place::CanGps,
 }
@@ -111,9 +114,10 @@ impl Viewer {
         let strips = studio::ClipStrips::new(data.join("clip-thumbnails"), ctx.ffmpeg(), ctx.ffprobe().unwrap_or_else(|| "ffprobe".into()), crate::thumbnails::server_slots());
         let drive_data = drive_data::DriveData::new(data.join("drive-data"), ctx.clone());
         let _ = std::fs::create_dir_all(data.join("converted"));
-        let archive = archive_gap::ArchiveGap::new(ctx.clone(), speed_index.clone());
+        let clip_starts = clip_starts::ClipStarts::new(ctx.clone(), speed_index.clone());
+        let archive = archive_gap::ArchiveGap::new(ctx.clone(), speed_index.clone(), clip_starts.clone());
         let can_gps = recording_place::CanGps::new(data.join("can-index"));
-        Arc::new(Viewer { ctx, resources, limits, pace, speed_index, telemetry, scrub, prepare, strips, drive_data, spots: places::EventSpots::default(), archive, can_gps })
+        Arc::new(Viewer { ctx, resources, limits, pace, speed_index, telemetry, scrub, prepare, strips, drive_data, spots: places::EventSpots::default(), archive, clip_starts, can_gps })
     }
 
     /// Start the background work and make this the server's viewer: the pace's clock,

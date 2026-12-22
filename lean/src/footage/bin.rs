@@ -598,6 +598,8 @@ fn thumbnail_of(app: &App, item: &BinItem) -> Option<(&'static str, PathBuf)> {
     let lower = |f: &BinFile| f.rel.to_lowercase();
     let thumbs = item.files.iter().filter(|f| lower(f) == "thumb.png" || lower(f).ends_with("/thumb.png"));
     let fronts = item.files.iter().filter(|f| lower(f).ends_with("-front.mp4"));
+    // Tesla's picture when it shows nothing (thumbnails.rs): sent only when there is no clip
+    let mut nothing = None;
     for f in thumbs.chain(fronts) {
         if f.pending || !f.bin_rel.starts_with(&format!("{BIN_DIR}/{}/", item.id)) {
             continue;
@@ -610,9 +612,15 @@ fn thumbnail_of(app: &App, item: &BinItem) -> Option<(&'static str, PathBuf)> {
         if !std::fs::metadata(&abs).is_ok_and(|m| m.is_file() && m.len() > 0) {
             continue;
         }
-        return Some((if lower(f).ends_with("thumb.png") { "image" } else { "clip" }, abs));
+        if !lower(f).ends_with("thumb.png") {
+            return Some(("clip", abs));
+        }
+        if !app.thumbnails.is_empty(&abs) {
+            return Some(("image", abs));
+        }
+        nothing = nothing.or(Some(("image", abs)));
     }
-    None
+    nothing
 }
 
 /// The items, newest first. One whose date cannot be when it was moved here (the server's clock was

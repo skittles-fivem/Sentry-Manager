@@ -9,8 +9,8 @@ import { createScrubber, attachTimelineTip, timeAfter } from '/web/scrub.js';
 import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
-import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, shareAway, whenBack, whenSeen } from '/web/camSync.js';
-import { inOrder, clipOrder, indexOfKey, eventsOf, wholeDay, missingText } from '/web/playlist.js';
+import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, shareAway, whenBack, whenSeen, biggest, skipEmpty } from '/web/camSync.js';
+import { inOrder, clipOrder, indexOfKey, eventsOf, wholeDay, missingText, lateOf } from '/web/playlist.js';
 import { addHoursCss, readHour, hourOf, hourLabel, hourButtonsHtml, wireHours, clipsOfHour, recordingsOf, sameMoment } from '/web/dayHours.js';
 import '/web/units.js';
 
@@ -38,9 +38,17 @@ function clipsOf(d) {
     by.get(m[1]).bytes[m[2].toLowerCase()] = f.size;
     by.get(m[1]).codecs[m[2].toLowerCase()] = f.codec || null;
     if (f.clockBack) by.get(m[1]).clockBack = true;
+    if (f.lateS) by.get(m[1]).lateS = f.lateS;
   }
   return [...by.values()].sort(clipOrder);
 }
+
+// The car names some clips up to a minute late (lateS, told by the server): the times shown
+// count from when the clip really began. Its key stays the name.
+/** When the clip began (ms, as its `at`). */
+const beganAt = (c) => c.at - (c.lateS || 0) * 1000;
+/** The time of day t seconds into the clip. */
+const clockOf = (c, t = 0) => { const at = timeAfter(c.key, t, c.lateS); return at ? wall(at) : wall(c.key); };
 
 export default {
   async mount(el, { params, go, status }) {
@@ -148,6 +156,7 @@ export default {
     const map = createViewerMap($('#vw-map'), {
       dark: true, colors: { manual: '#3df0ff', autopilot: '#5dffb0' },
       clock: (hms) => wall(hms),
+      lateOf: (key, x) => lateAt(key, x),
       // search by place: a clip found there opens at that moment
       onPlaceClip: (x) => {
         if (x.vehicle !== v.id) pickCar(x.vehicle);
@@ -162,7 +171,7 @@ export default {
     const ahead = clipAhead();
     const xp = createExportPanel({
       vehicleId: () => v.id,
-      clips: () => st.clips.map((c) => ({ key: c.key, files: c.files, len: lenOf(c), cat: c.cat, clockBack: c.clockBack })),
+      clips: () => st.clips.map((c) => ({ key: c.key, files: c.files, len: lenOf(c), cat: c.cat, clockBack: c.clockBack, lateS: c.lateS })),
       position: () => ({ index: st.i, t: master()?.currentTime || 0 }),
       units: () => (st.units === 'mph' ? 'mph' : 'kmh'),
       toast,
@@ -182,6 +191,7 @@ export default {
     const moments = createMoments($('#vw-moments'), {
       clock: (hms) => wall(hms),
       speedUnit: () => (st.units === 'mph' ? 'mph' : 'kmh'),
+      lateOf: (key, x) => lateAt(key, x),
       onPick: (m) => {
         const i = indexOfKey(st.clips, m.clip);
         const t = Math.max(0, m.second - 3);
@@ -196,7 +206,7 @@ export default {
     const extras = attachViewerExtras({
       carData: true, // the car-data bar: Horizon is the only interface with it
       stage: $('#vw-stage'), videos: () => active(), main: () => master(), buttons: $('#vw-export').parentElement, step,
-      where: () => { const c = st.clips[st.i]; const m = master(); return c && m ? { vehicle: v.id, day: c.key.slice(0, 10), clip: c.key, second: m.currentTime } : null; },
+      where: () => { const c = st.clips[st.i]; const m = master(); return c && m ? { vehicle: v.id, day: c.key.slice(0, 10), clip: c.key, second: m.currentTime, lateS: c.lateS } : null; },
       resumeTo: (pos) => go(`#/viewer?day=${encodeURIComponent(pos.day)}&at=${encodeURIComponent(`${pos.clip}~${pos.second}`)}&autoplay=0`),
       clock: (hms) => wall(hms),
       offerResume: !params.get('at') && !params.get('rec') && !params.get('day')
@@ -219,10 +229,14 @@ export default {
     const known = new Map();
     const keep = (c) => {
       const id = `${c.key}${c.clockBack ? ' again' : ''}`;
-      const what = JSON.stringify([c.files, c.rec, c.cat, c.eventAt, c.events, c.keys]);
+      const what = JSON.stringify([c.files, c.rec, c.cat, c.eventAt, c.events, c.keys, c.lateS]);
       if (known.get(id)?.what !== what) known.set(id, { c, what });
       return known.get(id).c;
     };
+    /** How many seconds before its name the clip key began, for one of this list or read earlier on this page (x: a find, perhaps another car's). */
+    const lateAt = (key, x) => (x?.vehicle && x.vehicle !== v.id ? 0 : lateOf(st.clips, key) || known.get(key)?.c.lateS || 0);
+    /** When a recording began, as a time of day. */
+    const recClock = (r) => { const late = lateAt(r.startKey); return late ? clockOf({ key: r.startKey, lateS: late }) : wall(r.start); };
     const hoursUrl = () => `/api/vehicles/${encodeURIComponent(v.id)}/hours?date=${encodeURIComponent(openDay)}`;
     /** The open day's clips of one hour, or all of them (with the end of a drive past midnight, not the start of one from the night before). */
     async function dayClips(at) {
@@ -254,12 +268,13 @@ export default {
         day = d.day;
         list = (await api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings?date=${encodeURIComponent(d.day)}&limit=500`)).recordings;
         st.clips = inOrder(clipsOf(d));
-        $('#vw-title').textContent = `${d.category} · ${wall(d.start)}`;
+        $('#vw-title').textContent = `${d.category} · ${recClock(d)}`;
         $('#vw-sub').textContent = `${dayName(d.day, true)}${d.event ? ` · ${[words(d.event.reason), d.event.city, d.event.street].filter(Boolean).join(' · ')}` : ''}`;
       } else {
         if (!day) {
-          const latest = await api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings?limit=1`);
-          day = latest.recordings[0]?.day || latest.dates?.[0];
+          // (the newest with clips: an event can hold only its own files)
+          const latest = await api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings?limit=60`);
+          day = (latest.recordings.find((r) => r.clipCount !== 0) || latest.recordings[0])?.day || latest.dates?.[0];
         }
         if (!day) return { list: [], recId: null, day: null };
         openDay = day;
@@ -272,7 +287,7 @@ export default {
     }
     function drawPick({ list, recId, day }) {
       const sel = $('#vw-pick');
-      sel.innerHTML = `${day ? `<option value="day:${h(day)}"${recId ? '' : ' selected'}>${h(spanName())} · ${h(dayName(day))}</option>` : ''}${list.slice().sort((a, b) => String(a.startKey).localeCompare(String(b.startKey))).map((r) => `<option value="${h(r.id)}"${r.id === recId ? ' selected' : ''}>${r.day && r.day !== day ? `${h(dayName(r.day))} ` : ''}${h(wall(r.start))} · ${h(r.category)}${r.eventAt ? ' · event' : ''}</option>`).join('')}`;
+      sel.innerHTML = `${day ? `<option value="day:${h(day)}"${recId ? '' : ' selected'}>${h(spanName())} · ${h(dayName(day))}</option>` : ''}${list.slice().sort((a, b) => String(a.startKey).localeCompare(String(b.startKey))).map((r) => `<option value="${h(r.id)}"${r.id === recId ? ' selected' : ''}>${r.day && r.day !== day ? `${h(dayName(r.day))} ` : ''}${h(recClock(r))} · ${h(r.category)}${r.eventAt ? ' · event' : ''}</option>`).join('')}`;
       sel.onchange = () => go(sel.value.startsWith('day:') ? `#/viewer?day=${encodeURIComponent(sel.value.slice(4))}` : `#/viewer?rec=${encodeURIComponent(sel.value)}`);
     }
 
@@ -295,12 +310,13 @@ export default {
       denseBar();
       $('#vw-tlc').innerHTML = st.clips.map((c, i) => {
         let mark = '';
-        for (const ev of eventsOf(c)) if (c.at && ev >= c.at && ev < c.at + lenOf(c) * 1000 + 30000) mark += `<i class="tl-ev" style="left:${Math.min(100, ((ev - c.at) / 1000 / lenOf(c)) * 100).toFixed(1)}%"></i>`;
+        const from = beganAt(c);
+        for (const ev of eventsOf(c)) if (c.at && ev >= from && ev < from + lenOf(c) * 1000 + 30000) mark += `<i class="tl-ev" style="left:${Math.min(100, ((ev - from) / 1000 / lenOf(c)) * 100).toFixed(1)}%"></i>`;
         return `<span class="tl-c c-${h(c.cat)}${i === st.i ? ' on' : ''}" style="width:${((lenOf(c) / T) * 100).toFixed(3)}%">${mark}</span>`;
       }).join('');
       drawSpeed();
       drawRange();
-      $('#vw-clips').innerHTML = st.clips.map((c, i) => `<li><button type="button" class="clipbtn${i === st.i ? ' on' : ''}" data-clip="${i}"${i === st.i ? ' aria-current="true"' : ''}><span class="num faint">${String(i + 1).padStart(2, '0')}</span><b class="num">${h(wall(c.key))}</b><span class="pill ${c.cat === 'Sentry' ? 'org' : c.cat === 'Saved' ? 'grn' : 'cyan'}">${h(c.cat)}</span><span class="num faint small">${ok(c.len) ? mmss(c.len) : ''} · ${Object.keys(c.files).length} cams</span></button></li>`).join('');
+      $('#vw-clips').innerHTML = st.clips.map((c, i) => `<li><button type="button" class="clipbtn${i === st.i ? ' on' : ''}" data-clip="${i}"${i === st.i ? ' aria-current="true"' : ''}><span class="num faint">${String(i + 1).padStart(2, '0')}</span><b class="num">${h(clockOf(c))}</b><span class="pill ${c.cat === 'Sentry' ? 'org' : c.cat === 'Saved' ? 'grn' : 'cyan'}">${h(c.cat)}</span><span class="num faint small">${ok(c.len) ? mmss(c.len) : ''} · ${Object.keys(c.files).length} cams</span></button></li>`).join('');
     }
     // ---------- speed over the whole timeline ----------
     // one speed a second per clip (m/s, null where there is none) from the
@@ -403,7 +419,7 @@ export default {
       $('#vw-tl').setAttribute('aria-valuetext', `${mmss(pos)} of ${mmss(T)}`);
       const c = st.clips[i];
       // the time of day first (what the export panel speaks in), then the place in the clip
-      const clock = c?.at ? wall(new Date(c.at + t * 1000).toISOString().slice(11, 19)) : '';
+      const clock = c?.at ? clockOf(c, t) : '';
       $('#vw-time').textContent = `${clock ? `${clock} · ` : ''}${mmss(t)} / ${mmss(lenOf(c))} · clip ${i + 1}/${st.clips.length}`;
       if (clock) $('#h-clock').textContent = clock;
       followList();
@@ -486,10 +502,8 @@ export default {
         const d = lenOf(c);
         if (sec < acc + d || k === st.clips.length - 1) {
           const off = Math.max(0, Math.min(d - 0.05, sec - acc));
-          const at = timeAfter(c.key, off);
-          const label = at ? wall(at) : mmss(off);
-          const src = c.files[st.main] || c.files.front || Object.values(c.files)[0];
-          return src ? { src, t: off, label } : null;
+          const src = c.files[biggest(c.files, st.main, CAMS)];
+          return src ? { src, t: off, label: clockOf(c, off) } : null;
         }
         acc += d;
       }
@@ -528,7 +542,7 @@ export default {
     function skip(c, why) {
       if (st.i >= st.clips.length - 1 || skipped >= MAX_SKIPS) return false;
       skipped++;
-      toast(`Skipped the clip at ${wall(c.key)}: ${why}`, 'bad');
+      toast(`Skipped the clip at ${clockOf(c)}: ${why}`, 'bad');
       open(st.i + 1, 0, true);
       return true;
     }
@@ -543,6 +557,17 @@ export default {
     function followNext(m) {
       const next = st.clips[st.i + 1];
       ahead.follow(m, () => (next ? CAMS.map((k) => next.files[k] && `/api/media?path=${encodeURIComponent(next.files[k])}`) : []));
+    }
+    /** The camera shown large: the chosen one, or while this clip has no file of it another it has. */
+    const large = () => biggest(st.clips[st.i]?.files, st.main, CAMS);
+    function showMain() {
+      const c = large();
+      for (const k of CAMS) {
+        tiles[k].fig.classList.toggle('main', k === c);
+        $(`[data-pick="${k}"]`).setAttribute('aria-pressed', String(k === c));
+      }
+      stage.setAttribute('data-main', c);
+      $('#h-cam').textContent = tiles[c].fig.querySelector('figcaption span').textContent;
     }
     // (a negative `at` counts from the clip's end)
     async function open(i, at = 0, autoplay = false) {
@@ -574,6 +599,7 @@ export default {
           video.load();
         }
       }
+      showMain();
       drawClips();
       // scrub previews of this clip and its neighbours, ready before a drag
       scrubber.warm([c, st.clips[i + 1], st.clips[i - 1]].flatMap((x) => (x ? Object.values(x.files) : [])));
@@ -640,7 +666,13 @@ export default {
       followNext(m);
       if (!autoplay) {
         setPlaying(false);
-        readyTogether(active()).then(() => { if (mine === loadSeq) ahead.clear(); });
+        readyTogether(active()).then(async () => {
+          if (mine !== loadSeq) return;
+          ahead.clear();
+          // (opened at its start: past the empty green picture some clips begin with)
+          await skipEmpty([master(), ...active()], { alive: () => alive && mine === loadSeq });
+          if (alive && mine === loadSeq) frame();
+        });
         return;
       }
       // every camera ready first, so they start as one
@@ -833,10 +865,8 @@ export default {
     function setMain(c) {
       st.main = c;
       local.set('vw.main', c);
-      stage.dataset.main = c;
-      CAMS.forEach((k) => tiles[k].fig.classList.toggle('main', k === c));
-      el.querySelectorAll('[data-pick]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.pick === c)));
-      $('#h-cam').textContent = CAM_NAME[c];
+      showMain();
+      if (large() !== c) toast(`This clip has no ${CAM_NAME[c]} video. That camera shows large in the clips that have it.`);
       if (st.grid) setGrid(false);
       // the clock follows the new main camera
       const m = master();
@@ -868,7 +898,7 @@ export default {
       const b = e.target.closest('.cam-swap');
       if (!b) return;
       const c = b.closest('.cam').dataset.cam;
-      if (c === st.main && !st.grid) toggle(); else setMain(c);
+      if (c === large() && !st.grid) toggle(); else setMain(c);
     });
     el.querySelector('.camrow').addEventListener('click', (e) => {
       const b = e.target.closest('[data-pick]');
@@ -922,7 +952,8 @@ export default {
       markHour(hour);
     }
     function sayNone() {
-      say(openDay && hour !== null && hoursNow?.hours?.length ? `<b>No footage from ${h(spanName())}.</b><span>Pick another hour below, or Whole day.</span>`
+      say(params.get('rec') ? '<b>This event has no camera clips.</b><span>Only its event files are here.</span>'
+        : openDay && hour !== null && hoursNow?.hours?.length ? `<b>No footage from ${h(spanName())}.</b><span>Pick another hour below, or Whole day.</span>`
         : '<b>No clips to play yet.</b><span>Footage shows up here once the car has recorded some.</span>');
     }
     // One hour of the day, or all of it (null). The moment on screen stays when it is in there,
@@ -954,6 +985,7 @@ export default {
       scrub = false;
       scrubTo = null;
       drawSpan(got);
+      moments.refresh(); // (more clips are known now: their times can be corrected)
       drawPick({ list: dayList(), recId: null, day: openDay });
       history.replaceState(null, '', `#/viewer?${new URLSearchParams({ day: openDay, ...(hour === null ? {} : { hour: String(hour).padStart(2, '0') }) })}`);
       // (marks set in an open panel go along with their clips)
@@ -983,11 +1015,6 @@ export default {
       stage.classList.toggle('hw3', !hw4);
       for (const k of CAMS) tiles[k].fig.hidden = !shown.includes(k);
       el.querySelectorAll('[data-pick]').forEach((b) => { b.hidden = !shown.includes(b.dataset.pick); });
-      if (!shown.includes(st.main)) {
-        const grid = st.grid;
-        setMain('front');
-        if (grid) setGrid(true);
-      }
     }
 
     // ---------- start ----------
@@ -1012,8 +1039,8 @@ export default {
       let off = 0;
       const ev = st.clips.find((c) => c.eventAt);
       if (info.recId && ev) {
-        const k = st.clips.findIndex((c) => c.at && ev.eventAt >= c.at && ev.eventAt < c.at + 60000);
-        if (k >= 0) { start = k; off = Math.max(0, (ev.eventAt - st.clips[k].at) / 1000 - 5); }
+        const k = st.clips.findIndex((c) => c.at && ev.eventAt >= beganAt(c) && ev.eventAt < beganAt(c) + 60000);
+        if (k >= 0) { start = k; off = Math.max(0, (ev.eventAt - beganAt(st.clips[k])) / 1000 - 5); }
       }
       // a link to a moment (search by place, Find moments): at=<clip>~<second>
       const [atClip, atSec] = String(params.get('at') || '').split('~');

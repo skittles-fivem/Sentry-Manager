@@ -13,7 +13,7 @@ import { createScrubber, attachTimelineTip } from '/web/scrub.js';
 import { createMoments } from '/web/moments.js';
 import { attachViewerExtras, savedPosition } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
-import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, shareAway, whenBack, whenSeen } from '/web/camSync.js';
+import { syncTo, pastEnd, readyTogether, skipEmpty, biggest, clipAhead, fileAnswers, shareAway, whenBack, whenSeen } from '/web/camSync.js';
 import { clipOrder, inOrder, wholeDay, missingText } from '/web/playlist.js';
 import { addHoursCss, hourLabel, hourOf, readHour, inHour, clipsOfHour, sameMoment, recordingsOf, hourButtonsHtml, wireHours } from '/web/dayHours.js';
 import { pedalScale } from '/web/pedalScale.js';
@@ -43,6 +43,8 @@ function segmentsOf(files) {
     const k = f.clockBack ? `${ts} again` : ts;
     if (!map.has(k)) map.set(k, { ts, cams: {}, ...(f.clockBack ? { clockBack: true } : {}) });
     map.get(k).cams[m[5].toLowerCase()] = f.path;
+    // (named that many seconds later than it starts: only the times shown go by it, see startOf)
+    if (f.lateS) map.get(k).lateS = f.lateS;
   }
   return [...map.values()].sort(clipOrder);
 }
@@ -68,10 +70,10 @@ function recordingsAt(playlist, clip) {
   return [...within.filter((r) => !r.eventId), ...within.filter((r) => r.eventId)];
 }
 
-/** The recording to play on with after playlist[pos], played up to the clip `last`: one with nothing later in it is skipped. */
+/** The recording to play on with after playlist[pos], played up to the clip `last`: one with nothing later in it, or no clips, is skipped. */
 function nextToPlay(playlist, pos, last) {
   const t = stampSeconds(last);
-  return playlist.slice(pos + 1).find((r) => stampSeconds(r.end) > t + TWIN_S) || null;
+  return playlist.slice(pos + 1).find((r) => r.clipCount !== 0 && stampSeconds(r.end) > t + TWIN_S) || null;
 }
 
 /** The first clip later than `last`, the one already played (the last clip when none is). */
@@ -110,6 +112,9 @@ function withEarlier(list, answer, day) {
   return [...early, ...list];
 }
 
+/** When a clip really started, as its ts: the car names some up to a minute late. */
+const startOf = (s) => (s.lateS ? new Date((stampSeconds(s.ts) - s.lateS) * 1000).toISOString().slice(0, 19).replace('T', ' ') : s.ts);
+
 function clockAt(ts, seconds) {
   const [d, t] = ts.split(' ');
   const [h, m, s] = t.split(':').map(Number);
@@ -144,7 +149,7 @@ async function chooser(ctx, v) {
     byDay.get(r.day).push(r);
   }
   const last = store.get('lastWatched', null);
-  const resume = last && last.vehicle === v.id && data.recordings.find((r) => r.id === last.rec);
+  const resume = last && last.vehicle === v.id && data.recordings.find((r) => r.id === last.rec && r.clipCount !== 0);
   // the exact second, when this browser has it (web/viewerExtras.js)
   const exact = savedPosition(v.id);
   const resumeHref = exact ? `#/viewer/${enc(v.id)}?day=${enc(exact.day)}&at=${enc(`${exact.clip}~${exact.second}`)}` : resume ? `#/viewer/${enc(v.id)}/${enc(resume.id)}?day=${enc(resume.day)}` : '';
@@ -154,12 +159,14 @@ async function chooser(ctx, v) {
     ${resume ? `<div class="card row-between" style="margin-bottom:22px"><div><p class="eyebrow">Pick up where you left off</p><h3>${esc((CATEGORY[resume.category] || CATEGORY.Other).word)} · ${esc(dayShort(resume.day))}, ${esc(niceTime(resume.start))}</h3></div>
       <a class="btn btn-primary" href="${resumeHref}">${icon('play')} Continue</a></div>` : ''}
     ${data.recordings.length ? [...byDay].map(([d, list]) => `<section class="section" style="margin-top:20px"><div class="section-head"><h2>${esc(dayTitle(d))}</h2>
-        <a class="btn btn-ghost btn-sm" href="#/viewer/${enc(v.id)}?day=${enc(d)}">${icon('play')} Play the whole day</a></div>
+        ${list.some((r) => r.clipCount !== 0) ? `<a class="btn btn-ghost btn-sm" href="#/viewer/${enc(v.id)}?day=${enc(d)}">${icon('play')} Play the whole day</a>` : ''}</div>
         <div class="pick-list">${[...list].sort((a, b) => String(a.startKey).localeCompare(String(b.startKey))).map((r) => {
           const cat = CATEGORY[r.category] || CATEGORY.Other;
-          return `<a class="card pick" href="#/viewer/${enc(v.id)}/${enc(r.id)}?day=${enc(d)}">
+          // (an event the car saved without clips: listed, with nothing to play)
+          const none = r.clipCount === 0;
+          return `${none ? '<div class="card pick">' : `<a class="card pick" href="#/viewer/${enc(v.id)}/${enc(r.id)}?day=${enc(d)}">`}
             <span class="thumb">${r.thumbRel || r.frontRel ? `<img class="thumb-img" loading="lazy" alt="" src="${thumbUrl(v.id, r.id)}">` : icon('film')}</span>
-            <span><b>${esc(niceTime(r.start))}</b><br>${chip(cat.word, cat.tone)} <span class="muted small">${footMinutes(r.minutes)}</span></span></a>`;
+            <span><b>${esc(niceTime(r.start))}</b><br>${chip(cat.word, cat.tone)} <span class="muted small">${none ? 'No camera clips' : footMinutes(r.minutes)}</span></span>${none ? '</div>' : '</a>'}`;
         }).join('')}</div></section>`).join('')
       : emptyState({ art: 'film', title: 'Nothing to watch yet', text: `Once ${esc(v.name)} records something, you can watch it here.`, action: '<a class="btn btn-soft" href="#/footage">Go to Footage</a>' })}
   </div>`;
@@ -225,7 +232,7 @@ async function player(ctx, v, day, recId) {
       return;
     }
   }
-  const rid = hour !== null ? segs[0].rec : recId || (atClip && recordingsAt(playlist, atClip)[0]?.id) || playlist[0]?.id;
+  const rid = hour !== null ? segs[0].rec : recId || (atClip && recordingsAt(playlist, atClip)[0]?.id) || (playlist.find((r) => r.clipCount !== 0) || playlist[0])?.id;
   if (!rid) {
     view.innerHTML = `<div class="page">${emptyState({ art: 'film', title: 'Nothing recorded that day', action: `<a class="btn btn-soft" href="#/viewer/${enc(v.id)}">Choose something else</a>` })}</div>`;
     return;
@@ -270,6 +277,8 @@ async function player(ctx, v, day, recId) {
   const prevHref = hour === null ? recHref(prevRec) : nearHour(hours.filter((h) => h < hour).pop());
   const nextHref = hour === null ? recHref(nextRec) : nearHour(hours.find((h) => h > hour));
   const unit = hour === null ? 'recording' : 'hour';
+  // (a recording is named by its first clip, which may be named late)
+  const begins = segs.length && digits(segs[0].ts) === digits(rec.start) ? startOf(segs[0]) : rec.start;
   view.innerHTML = `<div class="page viewer-page">
     <div class="row-between" style="margin-bottom:14px">
       <a class="back-link" style="margin:0" href="#/footage/${enc(theDay)}?vehicle=${enc(v.id)}">${icon('back')} ${esc(dayShort(theDay))}</a>
@@ -277,18 +286,18 @@ async function player(ctx, v, day, recId) {
         <a class="btn btn-sm${prevHref ? '' : ' hide-off'}" ${prevHref ? `href="${prevHref}"` : 'aria-disabled="true"'} id="prev-rec">${icon('back')} <span class="hide-phone">Earlier</span><span class="sr-only">Earlier ${unit}</span></a>
         <a class="btn btn-sm" ${nextHref ? `href="${nextHref}"` : 'aria-disabled="true"'} id="next-rec"><span class="hide-phone">Later</span><span class="sr-only">Later ${unit}</span> ${icon('next')}</a>
       </div></div>
-    <div class="viewer-title"><h1 style="font-size:clamp(22px,3vw,30px)">${hour === null ? `${esc(cat.word)} · ${esc(niceTime(rec.start))}` : esc(hourLabel(hour, clockPref.h24))}</h1>
+    <div class="viewer-title"><h1 style="font-size:clamp(22px,3vw,30px)">${hour === null ? `${esc(cat.word)} · ${esc(niceTime(begins))}` : esc(hourLabel(hour, clockPref.h24))}</h1>
       <p class="muted">${esc(dayTitle(rec.day))} · ${esc(v.name)}${hour !== null ? ` · ${plural(segs.length, 'clip')}` : playlist.length > 1 ? ` · ${pos + 1} of ${playlist.length} on ${rec.day === theDay ? 'that day' : esc(dayShort(theDay))}` : ''}</p></div>
     ${hourRow}
     <section class="player" id="player" aria-label="Video player">
       <div class="cams" id="cams">${present.map((c) => `<button type="button" class="cam" data-cam="${c}" aria-label="${CAM_WORD[c]} camera. Tap to make it big" aria-pressed="false">
           <video muted playsinline preload="auto" disablepictureinpicture></video><span class="cam-label">${CAM_WORD[c]}</span><span class="cam-note" hidden></span></button>`).join('')}
-        ${present.length ? '' : '<div class="cam missing">This recording has no video clips.</div>'}</div>
+        ${present.length ? '' : `<div class="cam missing">${rec.eventId || rec.event ? 'This event has no camera clips. Only its event files are here.' : 'This recording has no camera clips.'}</div>`}</div>
       <div class="controls">
         <input type="range" class="scrub" id="scrub" min="0" max="60" step="0.05" value="0" aria-label="Position in this clip">
         <div class="ctl-row">
           <button type="button" class="ctl-btn" id="prev-seg" aria-label="Previous clip">${icon('prevClip')}</button>
-          <button type="button" class="ctl-btn play" id="play" aria-label="Play">${icon('play')}</button>
+          <button type="button" class="ctl-btn play" id="play" aria-label="Play"${present.length ? '' : ' disabled'}>${icon('play')}</button>
           <button type="button" class="ctl-btn" id="next-seg" aria-label="Next clip">${icon('nextClip')}</button>
           <span class="ctl-time" id="time" aria-live="off"><b>—</b><br>0:00 / 0:00</span>
           <span class="spacer"></span>
@@ -298,7 +307,7 @@ async function player(ctx, v, day, recId) {
           <button type="button" class="ctl-btn ctl-export" id="export" aria-label="Export a video">${icon('download')}<span class="hide-phone">Export</span></button>
           <button type="button" class="ctl-btn" id="full" aria-label="Full screen">${icon('expand')}</button>
         </div>
-        ${segs.length > 1 ? `<div class="clip-dots" role="group" aria-label="Clips in this ${unit}">${segs.map((s, i) => `<button type="button" class="clip-dot" data-seg="${i}" aria-label="Clip ${i + 1}, ${esc(niceTime(s.ts))}">${esc(wall(s.ts, false))}</button>`).join('')}</div>` : ''}
+        ${segs.length > 1 ? `<div class="clip-dots" role="group" aria-label="Clips in this ${unit}">${segs.map((s, i) => `<button type="button" class="clip-dot" data-seg="${i}" aria-label="Clip ${i + 1}, ${esc(niceTime(startOf(s)))}">${esc(wall(startOf(s), false))}</button>`).join('')}</div>` : ''}
       </div>
     </section>
     <div class="dash" id="dash" aria-label="Driving data"></div>
@@ -334,9 +343,12 @@ async function player(ctx, v, day, recId) {
   // yourself, Daylight's violet for Autopilot
   const darkLook = () => document.documentElement.dataset.theme === 'dark'
     || (!document.documentElement.dataset.theme && matchMedia('(prefers-color-scheme: dark)').matches);
+  // how late a clip of this playlist is named, for the times of moments and places (0 when it is not in it)
+  const lateOf = (clip, x) => (x?.vehicle && x.vehicle !== v.id ? 0 : segs[segOf(clip)]?.lateS || 0);
   const map = present.length ? createViewerMap($('#vw-map'), {
     dark: darkLook(), colors: { manual: '#0d8f8f', autopilot: '#7b6ae0' },
     clock: (hms) => wall(hms),
+    lateOf,
     // search by place: a clip found there opens at that moment
     onPlaceClip: (x) => { setVehicle(x.vehicle); go(`#/viewer/${enc(x.vehicle)}?day=${enc(x.day)}&at=${enc(`${x.clip}~${x.second}`)}`); }
   }) : null;
@@ -346,6 +358,7 @@ async function player(ctx, v, day, recId) {
   const moments = createMoments($('#vw-moments'), {
     clock: (hms) => wall(hms),
     speedUnit: () => (st.units === 'mph' ? 'mph' : 'kmh'),
+    lateOf,
     onPick: (m) => {
       const i = segOf(m.clip);
       if (i >= 0) { load(i, st.playing, Math.max(0, m.second - 3)); return; }
@@ -386,7 +399,7 @@ async function player(ctx, v, day, recId) {
   let marks = null; // its start and end by clip, to take along to another hour
   const xp = createExportPanel({
     vehicleId: () => v.id,
-    clips: () => segs.map((s, i) => ({ key: s.ts, files: s.cams, len: i === st.seg && master()?.duration > 0 ? master().duration : 60, cat: s.cat || rec.category, clockBack: s.clockBack })),
+    clips: () => segs.map((s, i) => ({ key: s.ts, files: s.cams, len: i === st.seg && master()?.duration > 0 ? master().duration : 60, cat: s.cat || rec.category, clockBack: s.clockBack, lateS: s.lateS })),
     position: () => ({ index: st.seg, t: master()?.currentTime || 0 }),
     units: () => (st.units === 'mph' ? 'mph' : 'kmh'),
     onRange: (r) => { marks = r && [r.start, r.end].map((p) => ({ clip: segs[p.index], t: p.t })); },
@@ -520,6 +533,7 @@ async function player(ctx, v, day, recId) {
     view.querySelectorAll('.clip-dot').forEach((b, i) => { b.classList.toggle('on', i === st.seg); b.setAttribute('aria-pressed', String(i === st.seg)); });
     $('#prev-seg').disabled = st.seg === 0 && !prevHref;
     $('#next-seg').disabled = st.seg === segs.length - 1 && !nextHref;
+    showBig();
     loadTelemetry();
     // a picture at once: the first second's preview until the videos show theirs
     scrubber.show([...videos].map(([c, video]) => ({ video, src: seg().cams[c] })), 0);
@@ -531,10 +545,12 @@ async function player(ctx, v, day, recId) {
     readyTogether(shown).then(() => {
       if (mine !== loadSeq) return;
       ahead.clear();
-      if (pauses !== pausedBefore) return;
       // (asked now: the front camera may have failed meanwhile, and another leads)
       const m = master();
-      if (m && autoplay && !m.error) playAll();
+      if (!m || m.error) return;
+      if (autoplay && pauses === pausedBefore) playAll();
+      // (it stays paused at its start: past the green pictures of a camera that had none yet)
+      else if (!st.playing && pendingSeek === null) skipEmpty([m, ...shown], { alive: () => mine === loadSeq && !st.scrubbing });
     });
     seekWhenReady();
     updateTime();
@@ -658,18 +674,26 @@ async function player(ctx, v, day, recId) {
     for (const vid of videos.values()) vid.playbackRate = r;
     $('#rate').value = String(r);
   }
+  // the camera shown large: the chosen one, or another in a clip without a file of it
+  const bigNow = () => (st.focus ? biggest(seg()?.cams, st.focus, present) : null);
+  function showBig() {
+    const now = bigNow();
+    $('#cams').classList.toggle('focus', tiles.has(now));
+    for (const [c, t] of tiles) {
+      const big = c === now;
+      t.classList.toggle('big', big);
+      t.setAttribute('aria-pressed', String(big));
+      t.setAttribute('aria-label', `${CAM_WORD[c]} camera. ${big || c === st.focus ? 'Tap to show all cameras' : 'Tap to make it big'}`);
+    }
+  }
   function setFocus(cam) {
     st.focus = cam && st.focus !== cam ? cam : null;
     bigCam = st.focus && { vehicle: v.id, day: theDay, cam: st.focus };
-    $('#cams').classList.toggle('focus', Boolean(st.focus));
-    for (const [c, t] of tiles) {
-      const big = c === st.focus;
-      t.classList.toggle('big', big);
-      t.setAttribute('aria-pressed', String(big));
-      t.setAttribute('aria-label', `${CAM_WORD[c]} camera. ${big ? 'Tap to show all cameras' : 'Tap to make it big'}`);
-    }
+    showBig();
     addCams();
   }
+  // a camera's tile or its key: large, or all of them again when it is the large one
+  const pickCam = (c) => setFocus(c === bigNow() ? null : c);
   function updateTime() {
     const m = master();
     const t = pendingSeek > 0 ? pendingSeek : m?.currentTime || 0;
@@ -681,7 +705,7 @@ async function player(ctx, v, day, recId) {
       scrub.value = String(t);
     }
     scrub.setAttribute('aria-valuetext', `${clockOf(t * 1000)} of ${clockOf(d * 1000)}`);
-    $('#time').innerHTML = `<b>${esc(seg() ? clockAt(seg().ts, t) : '—')}</b><br>${clockOf(t * 1000)} / ${clockOf(d * 1000)}${segs.length > 1 ? ` · clip ${st.seg + 1} of ${segs.length}` : ''}`;
+    $('#time').innerHTML = `<b>${esc(seg() ? clockAt(startOf(seg()), t) : '—')}</b><br>${clockOf(t * 1000)} / ${clockOf(d * 1000)}${segs.length > 1 ? ` · clip ${st.seg + 1} of ${segs.length}` : ''}`;
     if (st.tele.length) drawDash(at(st.tele, t * 1000));
     map?.setPosition(st.tele.length ? at(st.tele, t * 1000) : null);
   }
@@ -762,7 +786,7 @@ async function player(ctx, v, day, recId) {
       // while playing, a clip no camera can play is skipped (see advance)
       if ((st.playing || st.wantPlay) && skipped < MAX_SKIPS) {
         skipped++;
-        toast(`Skipped the clip at ${niceTime(seg().ts)}: it can’t be played.`);
+        toast(`Skipped the clip at ${niceTime(startOf(seg()))}: it can’t be played.`);
         advance();
       }
     });
@@ -801,18 +825,18 @@ async function player(ctx, v, day, recId) {
     const r = scrub.getBoundingClientRect();
     const t = Math.max(0, Math.min(1, (x - r.left) / r.width)) * (Number(scrub.max) || 60);
     const src = s.cams[st.focus] || s.cams.front || Object.values(s.cams)[0];
-    return src ? { src, t, label: clockAt(s.ts, t) } : null;
+    return src ? { src, t, label: clockAt(startOf(s), t) } : null;
   });
   ctx.cleanup(() => tip.destroy());
   view.querySelectorAll('.clip-dot').forEach((b) => { b.onclick = () => load(Number(b.dataset.seg), st.playing); });
-  for (const [c, t] of tiles) t.addEventListener('click', () => setFocus(c));
+  for (const [c, t] of tiles) t.addEventListener('click', () => pickCam(c));
   $('#full').onclick = () => {
     const p = view;
     if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
     else if (p.requestFullscreen) p.requestFullscreen().catch(() => toast('Full screen isn’t available here.'));
     else {
       // iPhone Safari: only a video can go full screen
-      const m = videos.get(st.focus || masterCam());
+      const m = videos.get(bigNow() || masterCam());
       if (m?.webkitEnterFullscreen) m.webkitEnterFullscreen();
     }
   };
@@ -884,7 +908,7 @@ async function player(ctx, v, day, recId) {
     else if (k === ']') changeSeg(1);
     else if (k === 'p' || k === 'P') { if (prevHref) go(prevHref); }
     else if (k === 'n' || k === 'N') { if (nextHref) go(nextHref); }
-    else if (KEY_CAM[k] && tiles.has(KEY_CAM[k])) setFocus(st.focus === KEY_CAM[k] ? null : KEY_CAM[k]);
+    else if (KEY_CAM[k] && tiles.has(KEY_CAM[k])) pickCam(KEY_CAM[k]);
     else if (k === '0' || k === 'g' || k === 'G' || (k === 'Escape' && st.focus)) setFocus(null);
     else if (k === '+' || k === '=') setRate(SPEEDS[Math.min(SPEEDS.length - 1, SPEEDS.indexOf(st.rate) + 1)]);
     else if (k === '-' || k === '_') setRate(SPEEDS[Math.max(0, SPEEDS.indexOf(st.rate) - 1)]);
@@ -913,7 +937,7 @@ async function player(ctx, v, day, recId) {
     stage: $('#cams'), videos: () => shown(), main: () => master(), buttons: $('#full').parentElement,
     // one frame (Tesla records 36 a second); step() moves by seconds
     step: (dir) => { pauseAll(); step(dir / 36); },
-    where: () => { const s = seg(); const m = master(); return s && m ? { vehicle: v.id, day: theDay, clip: s.ts.replace(' ', '_').replace(/:/g, '-'), second: m.currentTime } : null; },
+    where: () => { const s = seg(); const m = master(); return s && m ? { vehicle: v.id, day: theDay, clip: s.ts.replace(' ', '_').replace(/:/g, '-'), second: m.currentTime, lateS: s.lateS } : null; },
     clock: (hms) => wall(hms),
     offerResume: false
   });
@@ -928,7 +952,10 @@ async function player(ctx, v, day, recId) {
   ctx.cleanup(() => slots.destroy());
   const atSeg = atClip ? segOf(atClip) : -1;
   if (atSeg >= 0) st.seg = atSeg;
-  if (bigCam?.vehicle === v.id && bigCam.day === theDay && tiles.has(bigCam.cam)) setFocus(bigCam.cam);
+  if (bigCam?.vehicle === v.id && bigCam.day === theDay) {
+    if (tiles.has(bigCam.cam)) setFocus(bigCam.cam);
+    else st.focus = bigCam.cam; // (this recording has no file of it: load() shows another one large)
+  }
   // (from an hour button: the very moment, without the run-up a found moment gets)
   const same = from?.clip ? sameMoment(segs, from.clip, from.t) : null;
   if (same) st.seg = same.index;

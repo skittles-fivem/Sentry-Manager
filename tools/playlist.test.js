@@ -318,3 +318,21 @@ test('a recording of the day that fails once is asked again; one that keeps fail
   await assert.rejects(day({ fails: { a: 9, b: 9, c: 9 } }), /no/);
   assert.match(missingText(1, 3), /^1 of 3 recordings could not be loaded/);
 });
+
+test('how late a clip is named stays with the copy that plays', async () => {
+  const { inOrder, lateOf } = await load();
+  const at = Date.UTC(2026, 11, 12, 20, 9, 30);
+  const late = { ...clip(9, 'recent', 4), lateS: 25 };
+  for (const order of [0, 1]) {
+    // the Recent copy plays under the saved one's name and event
+    let two = [late, clip(9, 'saved', 2, at)];
+    let [c] = inOrder(order ? two.reverse() : two);
+    assert.deepEqual([c.rec, c.files.front, c.lateS], ['saved', 'recent/9-front', 25]);
+    // the saved copy plays: not late
+    two = [{ ...late, files: { front: 'recent/9-front' } }, clip(9, 'saved', 4, at)];
+    [c] = inOrder(order ? two.reverse() : two);
+    assert.deepEqual([c.files.front, 'lateS' in c], ['saved/9-front', false]);
+  }
+  const all = inOrder([clip(8, 'recent'), late]);
+  assert.deepEqual([lateOf(all, late.key), lateOf(all, all[0].key), lateOf(all, 'elsewhere')], [25, 0, 0]);
+});

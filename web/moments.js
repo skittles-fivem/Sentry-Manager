@@ -7,7 +7,8 @@
 //     speedUnit: () => 'mph',      // or 'kmh'
 //     onPick: ({ clip, second, path }) => …,   // play this moment of the day shown
 //     now: () => ({ clip, second }),          // where the playhead is (Star this moment)
-//     openAt: ({ vehicle, day, clip, second }) => …  // a starred moment of another day
+//     openAt: ({ vehicle, day, clip, second }) => …, // a starred moment of another day
+//     lateOf: (clip, moment) => …  // seconds that clip began before its name (0: not known)
 //   });
 //
 // Above the list, the day in numbers (distance, time driving, top speed);
@@ -85,7 +86,7 @@ const defaultClock = (hms) => {
   return `${h % 12 || 12}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`;
 };
 
-export function createMoments(container, { clock = defaultClock, speedUnit = () => 'mph', onPick = () => {}, now = null, openAt = null } = {}) {
+export function createMoments(container, { clock = defaultClock, speedUnit = () => 'mph', onPick = () => {}, now = null, openAt = null, lateOf = null } = {}) {
   addCss();
   const root = document.createElement('div');
   root.className = 'sentry-moments';
@@ -130,7 +131,7 @@ export function createMoments(container, { clock = defaultClock, speedUnit = () 
   const distance = (m) => (speedUnit() === 'kmh' ? `${(m / 1000).toFixed(m < 10000 ? 1 : 0)} km` : `${(m / 1609.344).toFixed(m < 16093 ? 1 : 0)} mi`);
   const duration = (sec) => footMinutes(Math.max(1, Math.round(sec / 60)));
   const dayText = (d) => { try { return new Date(`${d}T12:00:00`).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }); } catch { return d; } };
-  const timeOf = (x) => { const at = timeAfter(x.clip, x.second); return at ? clock(at) : x.clip; };
+  const timeOf = (x) => { const at = timeAfter(x.clip, x.second, lateOf?.(x.clip, x) || 0); return at ? clock(at) : x.clip; };
   const send = (method, url, body) => fetch(url, { method, credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'sentry-six-manager' }, body: body ? JSON.stringify(body) : undefined })
     .then(async (r) => { const d = await r.json().catch(() => ({})); if (!r.ok) throw new Error(d.error || 'That did not work.'); return d; });
 

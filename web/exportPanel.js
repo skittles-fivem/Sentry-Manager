@@ -9,7 +9,7 @@
 //
 //   const xp = createExportPanel({
 //     vehicleId: () => id,
-//     clips: () => [{ key, files: { front: path, ... }, len, cat, clockBack }],  // playing order
+//     clips: () => [{ key, files: { front: path, ... }, len, cat, clockBack, lateS }],  // playing order (lateS: whole seconds the clip starts before its name)
 //     position: () => ({ index, t }),   // the clip on screen and seconds into it
 //     units: () => 'mph' | 'kmh',
 //     seek: ({ index, t }) => ...,      // optional: show that moment (paused); adds "Go to"
@@ -91,10 +91,13 @@ function keyOf(k) {
   const m = /(\d{4}-\d{2}-\d{2})[ _T](\d{2})[:-](\d{2})[:-](\d{2})/.exec(String(k || ''));
   return m ? `${m[1]}_${m[2]}-${m[3]}-${m[4]}` : null;
 }
-function wall(key, sec, h24) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})$/.exec(key || '');
+/** How many whole seconds before its name a clip starts (the car names some up to a minute late); 0 for the others. */
+const lateOf = (c) => (fin(c?.lateS) && c.lateS > 0 ? c.lateS : 0);
+/** The date and time of day `sec` seconds into a clip. */
+function wall(clip, sec, h24) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})$/.exec(clip?.key || '');
   if (!m) return '';
-  const t = new Date(Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]) + Math.floor(sec) * 1000);
+  const t = new Date(Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]) + (Math.floor(sec) - lateOf(clip)) * 1000);
   const two = (n) => String(n).padStart(2, '0');
   const h = t.getUTCHours();
   const clock = h24 ? `${two(h)}:${two(t.getUTCMinutes())}:${two(t.getUTCSeconds())}` : `${h % 12 || 12}:${two(t.getUTCMinutes())}:${two(t.getUTCSeconds())} ${h < 12 ? 'AM' : 'PM'}`;
@@ -184,6 +187,10 @@ function keyMs(key) {
   const m = /^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})$/.exec(keyOf(key) || '');
   return m ? Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : NaN;
 }
+/** When a clip starts (ms, as keyMs): its name, or before it when that is late. */
+const startMs = (c) => keyMs(c.key) - lateOf(c) * 1000;
+// the start worked out for a late clip can be some seconds off: so much before it is no gap
+const LATE_GAP_MS = 10000;
 /**
  * Whether clip i+1 carries straight on from clip i (starts within a few
  * seconds of its end), not after a gap in the footage. Unknown times count
@@ -194,8 +201,8 @@ export function follows(clips, i) {
   const b = clips[i + 1];
   if (!a || !b) return false;
   // (an hour passed that the names do not show where the clocks went back between the two)
-  const gap = keyMs(b.key) - keyMs(a.key) - lenOf(a) * 1000 + (b.clockBack && !a.clockBack ? 3600000 : 0);
-  return !Number.isFinite(gap) || gap <= 5000;
+  const gap = startMs(b) - startMs(a) - lenOf(a) * 1000 + (b.clockBack && !a.clockBack ? 3600000 : 0);
+  return !Number.isFinite(gap) || gap <= (lateOf(b) ? LATE_GAP_MS : 5000);
 }
 
 /**
@@ -239,7 +246,7 @@ export function marksAt(clips, seconds, past = false) {
   const found = new Map(); // the day and the pass it is in -> its mark
   let near = null;
   const days = new Set();
-  const at = clips.map((c) => keyMs(c.key));
+  const at = clips.map(startMs);
   for (const ms of at) if (Number.isFinite(ms)) days.add(Math.floor(ms / DAY_MS));
   // (a drive's last clip can run over midnight with no clip named for the day after; the nearest
   // footage is looked for only on the days that have clips, and for an end, past: true, also there)
@@ -272,7 +279,7 @@ export function outside(clips, seconds) {
   let first = null;
   let last = null;
   clips.forEach((c, index) => {
-    const ms = keyMs(c.key);
+    const ms = startMs(c);
     if (!Number.isFinite(ms)) return;
     const to = ms + lenOf(c) * 1000;
     if (!first || ms < first.ms) first = { ms, index };
@@ -406,7 +413,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
   function label(p, all) {
     const c = all[p.index];
     if (!c) return '—';
-    const w = wall(c.key, p.t, h24);
+    const w = wall(c, p.t, h24);
     return `${w.clock} · ${w.date}`;
   }
   // ---------- a start or an end typed as a time of day ----------
@@ -418,7 +425,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     $('note').hidden = !text;
     if (!other) choice = null;
   }
-  const clockOf = (p, all) => wall(all[p.index].key, p.t, h24).clock;
+  const clockOf = (p, all) => wall(all[p.index], p.t, h24).clock;
   /** Put a typed mark in place, the other end kept sensible; what there is to say about it. */
   function putTyped(which, p, all) {
     const before = (a, b) => a.index < b.index || (a.index === b.index && a.t < b.t);
@@ -491,8 +498,8 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
   /** Which of two or more moments of the same clock time is used. */
   function twiceText({ marks, at }, all) {
     const m = marks[at];
-    const days = new Set(marks.map((x) => wall(all[x.index].key, x.t, h24).date));
-    if (days.size === marks.length) return `This time is here on ${marks.length} days: the one on ${wall(all[m.index].key, m.t, h24).date} is used.`;
+    const days = new Set(marks.map((x) => wall(all[x.index], x.t, h24).date));
+    if (days.size === marks.length) return `This time is here on ${marks.length} days: the one on ${wall(all[m.index], m.t, h24).date} is used.`;
     return `The clocks went back, so this time is here ${marks.length === 2 ? 'twice' : `${marks.length} times`}: the ${['first', 'second', 'third'][at] || `${at + 1}th`} is used.`;
   }
   function useOther() {
@@ -551,8 +558,8 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     for (let k = 0; k + 1 < parts.length; k++) {
       const a = parts[k];
       if (!follows(all, a.i)) {
-        const w1 = wall(a.clip.key, a.to, h24);
-        const w2 = wall(parts[k + 1].clip.key, parts[k + 1].from, h24);
+        const w1 = wall(a.clip, a.to, h24);
+        const w2 = wall(parts[k + 1].clip, parts[k + 1].from, h24);
         gaps.push(`${w1.clock} → ${w2.date === w1.date ? '' : `${w2.date} `}${w2.clock}`);
       }
     }
@@ -561,7 +568,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
       : 'Set a start and an end to see the clips it covers.';
     $('list').hidden = !parts.length;
     $('list').innerHTML = parts.map((p, k) => {
-      const w = wall(p.clip.key, 0, h24);
+      const w = wall(p.clip, 0, h24);
       const cams = CAMS.filter((c) => p.clip.files?.[c]).length;
       const whole = p.from < 0.5 && p.to >= lenOf(p.clip) - 0.5;
       return `<li><span class="n">${k + 1}</span><span><span class="t">${esc(w.clock)}</span> ${p.clip.cat ? `· ${esc(p.clip.cat)} ` : ''}· ${cams} camera${cams === 1 ? '' : 's'}</span><span class="p">${whole ? 'whole clip' : `${mmss(p.from)}–${mmss(p.to)}`}</span></li>`;

@@ -1216,6 +1216,29 @@ impl SpeedIndex {
         per.iter().filter_map(|(rel, (s, m, st))| (st.is_some() && now_of(files.as_ref(), rel) == Some((*s, *m))).then(|| (rel.clone(), st.clone().unwrap()))).collect()
     }
 
+    /// How often what is kept of a day changed: with the same file list, what was worked out from
+    /// the day's entries holds while this stays the same.
+    pub(super) fn version(&self, vid: &str, d: &str, files: &Files) -> u64 {
+        self.carry_over(vid, Some(files));
+        self.inner.lock().unwrap().ver.get(&key_of(vid, d)).copied().unwrap_or(0)
+    }
+
+    /// The measured length in seconds of a day's clips (those with speeds, as they are in `files`):
+    /// one entry a second.
+    pub(super) fn lengths(&self, vid: &str, d: &str, files: &Files) -> HashMap<String, u32> {
+        if !is_day_shape(d) {
+            return HashMap::new();
+        }
+        self.carry_over(vid, Some(files));
+        let data = self.load(vid, d);
+        let data = data.lock().unwrap();
+        let length = |e: &Entry| match e {
+            Entry::Clip { speeds, .. } => speeds.as_ref().map_or(0, |s| s.len()),
+            Entry::Raw(v) => v.get(2).and_then(Value::as_array).map_or(0, Vec::len),
+        };
+        data.iter().filter(|(rel, e)| length(e) > 0 && same(e, now_of(Some(files), rel))).map(|(rel, e)| (rel.clone(), length(e) as u32)).collect()
+    }
+
     /// The clips of a day read as they are now, with or without driving data.
     pub fn clips_read(&self, vid: &str, d: &str) -> HashSet<String> {
         if !is_day_shape(d) {

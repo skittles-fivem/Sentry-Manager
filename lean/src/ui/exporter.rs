@@ -122,11 +122,17 @@ pub struct Clip {
     pub files: Vec<(String, String)>,
     pub from: f64,
     pub to: f64,
+    /// How many seconds before its name it starts (the car names some clips late)
+    pub late: u32,
 }
 
 impl Clip {
     pub fn file(&self, cam: &str) -> Option<&str> {
         self.files.iter().find(|(c, _)| c == cam).map(|(_, p)| p.as_str())
+    }
+    /// The date and time this many seconds into the clip.
+    fn time_at(&self, seconds: f64, clock24: bool) -> String {
+        wall_at(&self.key, seconds - self.late as f64, clock24)
     }
 }
 
@@ -173,7 +179,7 @@ pub fn normalize(body: &Value) -> Result<Request, ExportError> {
         if !from.is_finite() || !to.is_finite() || from < 0.0 || to > 600.0 || to - from < 0.5 {
             return e(format!("The clip at {} has no time to export.", wall_at(&key, 0.0, false)));
         }
-        out.push(Clip { key, files, from, to });
+        out.push(Clip { key, files, from, to, late: 0 });
     }
     let seconds: f64 = out.iter().map(|c| c.to - c.from).sum();
     if seconds > MAX_SECONDS {
@@ -280,7 +286,7 @@ pub fn overlay_ass(clip: &Clip, speeds: Option<&[Option<f64>]>, units: &str, clo
                 let mps = if units == "kmh" { 3.6 } else { 2.23694 };
                 format!("   {} {}", n(js::round(v.abs() * mps)), if units == "mph" { "mph" } else { "km/h" })
             });
-            lines.push(format!("Dialogue: 0,{},{},Bar,,0,0,0,,{}{}", ass_time(a), ass_time(b), ass_escape(&wall_at(&clip.key, sec, clock24)), ass_escape(&speed)));
+            lines.push(format!("Dialogue: 0,{},{},Bar,,0,0,0,,{}{}", ass_time(a), ass_time(b), ass_escape(&clip.time_at(sec, clock24)), ass_escape(&speed)));
         }
         sec += 1.0;
     }
@@ -933,8 +939,8 @@ impl Exporter {
         // listed it is left out of the export, with a note
         let mut clips: Vec<Clip> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
+        let late_by = self.ctx.late_starts(&vehicle.id);
         for clip in &req.clips {
-            let at: String = wall_at(&clip.key, 0.0, c24).chars().skip(11).collect();
             let mut files: Vec<(String, String)> = Vec::new();
             let mut lost: Vec<&str> = Vec::new();
             for (cam, p) in &clip.files {
@@ -944,8 +950,11 @@ impl Exporter {
                     _ => return Err((400, format!("The {} file of the clip at {} is not in {}'s footage.", cam_name(cam), wall_at(&clip.key, 0.0, false), vehicle.name))),
                 }
             }
+            let late = files.first().map_or(0, |(_, f)| late_by(Path::new(f)));
+            let clip = Clip { key: clip.key.clone(), files, from: clip.from, to: clip.to, late };
+            let at: String = clip.time_at(0.0, c24).chars().skip(11).collect();
             lost.retain(|c| asked(c));
-            if lost.is_empty() || files.iter().any(|(c, _)| asked(c)) {
+            if lost.is_empty() || clip.files.iter().any(|(c, _)| asked(c)) {
                 notes.extend(lost.iter().map(|c| format!("{} at {at} is no longer there (black)", cam_name(c))));
             } else if camera == "each" {
                 // (black in every camera's video, so they stay in step)
@@ -954,7 +963,7 @@ impl Exporter {
                 notes.push(format!("the clip at {at} is no longer there (left out)"));
                 continue;
             }
-            clips.push(Clip { key: clip.key.clone(), files, from: clip.from, to: clip.to });
+            clips.push(clip);
         }
         if !clips.iter().any(|c| c.files.iter().any(|(cam, _)| asked(cam))) {
             return Err((400, "This footage is no longer there. Reload the Viewer and choose the stretch again.".into()));
@@ -964,8 +973,8 @@ impl Exporter {
         let id = super::packs::random_hex(8);
         let first = &req.clips[0];
         let last = &req.clips[req.clips.len() - 1];
-        let from = wall_at(&first.key, first.from, c24);
-        let to: String = wall_at(&last.key, last.to, c24).chars().skip(11).collect();
+        let from = first.time_at(first.from, c24);
+        let to: String = last.time_at(last.to, c24).chars().skip(11).collect();
         let name: String = format!("Sentry {} {}.mp4", if req.privacy { "export" } else { &vehicle.name }, from.replace(':', "-")).chars().filter(|c| !matches!(c, '\\' | '/' | '"' | '<' | '>' | '|' | '?' | '*')).collect();
         let title = format!(
             "Export {}: {from} to {to}{}",
@@ -1252,8 +1261,8 @@ impl Exporter {
             };
             // the speeds come from the front camera, whichever camera is drawn
             let speed_file = clip.file("front").or_else(|| clip.files.first().map(|f| f.1.as_str())).map(str::to_string);
-            let key = clip.key.clone();
-            let at = || wall_at(&key, 0.0, self.clock24()).chars().skip(11).collect::<String>();
+            let asked = clip.clone();
+            let at = || asked.time_at(0.0, self.clock24()).chars().skip(11).collect::<String>();
             // a damaged camera file shows as a black tile; a clip with none that opens is left out
             // (in an "each" export it is black instead, so every camera's video keeps in step: each
             // camera's pass looks at all the clip's cameras, to end the clip at the same moment)
@@ -1743,6 +1752,9 @@ mod tests {
         fn speeds_for(&self, _: &Path) -> Option<Vec<Option<f64>>> {
             None
         }
+        fn late_starts(&self, _: &str) -> Box<dyn Fn(&Path) -> u32> {
+            Box::new(|p: &Path| if p.to_string_lossy().contains(LATE) { 25 } else { 0 })
+        }
         fn viewer_car_data(&self) -> Result<Value, String> {
             Ok(Value::Null)
         }
@@ -1841,6 +1853,8 @@ mod tests {
 
     const KEY: &str = "2026-11-03_10-00-00";
     const NEXT: &str = "2026-11-03_10-01-00";
+    /// A clip the car named 25 seconds late
+    const LATE: &str = "2026-11-03_13-00-51";
 
     #[test]
     fn finished_exports_are_still_there_after_a_restart() {
@@ -1879,6 +1893,21 @@ mod tests {
         e.tidy().unwrap();
         assert!(!file.0.exists() && !record_file(&file.0).exists());
         assert!(exports.join(format!("{}.json", id_of(&each))).exists());
+    }
+
+    #[test]
+    fn a_clip_named_late_shows_the_time_it_was_recorded() {
+        let b = Bench::new();
+        b.ffmpeg_and("case \"$out\" in part-*.mp4) cat part-*.ass > \"$dir/drawn.ass\";; esac");
+        let e = b.exporter();
+        let x = b.run(&e, json!({ "clips": [b.clip(LATE, 4.0, 60.0, &[("front", "60"), ("back", "30")])] }));
+        assert_eq!(x["state"], "done", "{x}");
+        assert_eq!(x["name"], "Sentry Car 2026-11-03 1-00-30 PM.mp4");
+        assert_eq!(x["title"], "Export Car: 2026-11-03 1:00:30 PM to 1:01:26 PM");
+        assert_eq!(notes_of(&x), ["Rear at 1:00:26 PM ends early (black after that)"]);
+        assert!(b.parts()[0].contains(&format!("{LATE}-front.mp4")), "the file keeps its name");
+        let drawn = std::fs::read_to_string(b.dir.join("drawn.ass")).unwrap();
+        assert!(drawn.contains(",,2026-11-03 1:00:30 PM") && drawn.contains(",,2026-11-03 1:01:25 PM") && !drawn.contains("1:01:26 PM"), "{drawn}");
     }
 
     #[test]

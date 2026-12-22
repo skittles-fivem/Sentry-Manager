@@ -73,11 +73,23 @@ These routes of the Node server answer more than it did:
   (`YYYY-MM-DD_HH`) or a clip's time (`YYYY-MM-DD_HH-MM-SS`): a picture from
   that recording's own clips of that time. 400 for anything else. Without it
   the answer is the same as before, but a practically black picture gives way
-  to one from later in the recording.
+  to one from later in the recording, and so does an empty one (one flat green
+  or nothing at all), Tesla's own `thumb.png` too.
+- `GET /api/vehicles/:id/recordings` with a valid `date` has `dayMinutes`: the
+  minutes of that day with footage under the same `category` and `protected`,
+  each once, whatever page is asked for. The recordings' own `minutes` can share
+  some, and run past midnight.
+- `GET /api/vehicles/:id/recordings/:rid`: a file in `files` has `lateS` (whole
+  seconds, 4 to 59) only when the car named the clip that much later than it
+  starts: its time is its name's less `lateS`. Every camera's file of the clip
+  has it. The name stays the clip's key everywhere. `POST /api/studio/readDir`
+  marks such a file the same way.
 
 - `GET /api/vehicles/:id/days` takes `protected=1`, as `/recordings` does: only
   the days with a protected recording, counting only those. Without it the
   answer is the same as before.
+  A day's `minutes` are its minutes with footage, each once: the sum of the
+  day's rows in `/hours` under the same filters, not of its recordings' minutes.
   Its answer has `removedDays` (`["YYYY-MM-DD", …]`, oldest first, the newest
   400) when footage of any day was deleted here or is in the Recycle Bin: such
   a day without footage is not missing.

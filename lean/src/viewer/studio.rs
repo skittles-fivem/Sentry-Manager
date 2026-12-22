@@ -6,6 +6,7 @@
 //! the clip filmstrips (src/main/clipThumbnails.js). Nothing here writes to
 //! the footage.
 
+use super::clip_starts::{self, Lates};
 use super::ctx::Ctx;
 use super::js;
 use super::telemetry_api::{Limiter, Places};
@@ -404,6 +405,23 @@ fn mark_clock_back(ctx: &dyn Ctx, dir: &Path, list: &mut [Value]) {
     }
 }
 
+/// The clips the car named late say by how many seconds (lateS), for the times the Viewer shows.
+fn mark_late(ctx: &dyn Ctx, dir: &Path, list: &mut [Value], lates: &dyn Fn(&str) -> Option<Lates>) {
+    for v in ctx.vehicles() {
+        let root = std::fs::canonicalize(&v.root).unwrap_or(v.root);
+        let Ok(below) = dir.strip_prefix(&root) else { continue };
+        let Some(late) = lates(&v.id) else { continue };
+        for e in list.iter_mut() {
+            if e["isFile"] != json!(true) {
+                continue;
+            }
+            if let Some(s) = late.of(&below.join(e["name"].as_str().unwrap_or("")).to_string_lossy()) {
+                e["lateS"] = json!(s);
+            }
+        }
+    }
+}
+
 pub fn read_dir_route(ctx: &dyn Ctx, body: &Value) -> Result<Value, (u16, String)> {
     let away = || (503, "The folder could not be read: its share does not answer right now.".to_string());
     // (a vehicle's folder while its share is down: never told as empty, or as outside the shares)
@@ -429,6 +447,10 @@ pub fn read_dir_route(ctx: &dyn Ctx, body: &Value) -> Result<Value, (u16, String
                 list.retain(|e| only.serves(&real.join(e["name"].as_str().unwrap_or("")), e["isDirectory"] == json!(true)));
             }
             mark_clock_back(ctx, &real, &mut list);
+            // (a list of the days only shows no times)
+            if !matches!(only, Only::Days) {
+                mark_late(ctx, &real, &mut list, &clip_starts::lates);
+            }
             Ok(Value::Array(list))
         }
         Err(e) if no_answer(&e) => Err(away()),
@@ -1160,6 +1182,44 @@ mod tests {
         put("2026-11-01_01-10-30", WINTER + HOUR);
         car.scan();
         assert_eq!(marks(), [false, false, false]);
+    }
+
+    #[test]
+    fn the_clips_named_late_say_so_in_their_folder() {
+        let car = Car::new("readdir-late");
+        let dir = car.root.join("RecentClips");
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = ["12-59-21-front", "13-00-51-back", "13-00-51-front", "13-01-26-front"].map(|t| format!("2026-11-10_{t}.mp4"));
+        for name in &names {
+            let f = std::fs::File::create(dir.join(name)).unwrap();
+            std::io::Write::write_all(&mut &f, b"x").unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000)).unwrap();
+        }
+        car.scan();
+        let files = car.ctx.files.lock().unwrap()["v1"].clone();
+        let entries: serde_json::Map<String, Value> = [(0, 59), (2, 60), (3, 60)]
+            .into_iter()
+            .map(|(i, len)| {
+                let rel = format!("RecentClips/{}", names[i]);
+                let f = files.get(rel.as_str()).unwrap();
+                let entry = json!([f.size, f.mtime_ms, vec![1; len], null]);
+                (rel, entry)
+            })
+            .collect();
+        std::fs::create_dir_all(car.data.join("speeds/v1")).unwrap();
+        std::fs::write(car.data.join("speeds/v1/2026-11-10.json"), Value::Object(entries).to_string()).unwrap();
+        let pace = Arc::new(crate::viewer::pace::Pace::fixed(|| false));
+        let index = crate::viewer::speed_index::SpeedIndex::new(car.data.join("speeds"), car.ctx.clone(), pace, 0, Limiter::new(|| 1));
+        let starts = clip_starts::ClipStarts::new(car.ctx.clone(), index);
+        let real = std::fs::canonicalize(&dir).unwrap();
+        let mut list = read_dir(&real).unwrap();
+        mark_late(&*car.ctx, &real, &mut list, &|vid| starts.lates(vid));
+        let told: Vec<Option<&Value>> = list.iter().map(|e| e.get("lateS")).collect();
+        assert_eq!(told, [None, Some(&json!(25)), Some(&json!(25)), None]);
+        // (a folder of no vehicle)
+        let mut other = read_dir(&car.data).unwrap();
+        mark_late(&*car.ctx, &car.data, &mut other, &|vid| starts.lates(vid));
+        assert!(other.iter().all(|e| e.get("lateS").is_none()));
     }
 
     #[test]

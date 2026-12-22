@@ -1389,7 +1389,8 @@
     page.querySelectorAll('.rec').forEach((el) => {
       const id = el.dataset.id;
       el.querySelector('input[type=checkbox]').onchange = (e) => { if (e.target.checked) f.selected.add(id); else f.selected.delete(id); showPicked(); };
-      el.querySelector('[data-play]').onclick = () => play(v, id);
+      const playIt = el.querySelector('[data-play]'); // (none on an event without camera clips)
+      if (playIt) playIt.onclick = () => play(v, id);
       el.querySelector('[data-files]').onclick = (e) => {
         const show = !f.expanded.has(id);
         if (show) f.expanded.add(id); else f.expanded.delete(id);
@@ -1681,7 +1682,7 @@
         <div class="rec-info"><span class="when">${esc(r.start ? clockText(r.start) : r.day)}${range}</span>
           <span class="meta"><span class="chip ${chip}">${esc(r.category)}</span>${placeText(r) ? `<span class="chip">${esc(placeText(r))}</span>` : ''}${r.can === true ? `<span class="chip can" title="${CAN_TAG_TITLE}">CAN</span>` : ''}${recEncodedChip(r)}<span>${plural(r.fileCount, 'file')}</span><span>${bytes(r.bytes)}</span>${r.eventAt ? `<span>event ${esc(r.eventAt.slice(11))}</span>` : ''}${r.cameras.length ? `<span>${plural(r.cameras.length, 'camera')}</span>` : ''}${r.protected ? '<span class="chip green">Protected</span>' : ''}</span>
           <span class="orig">Original capture: ${esc(r.startKey ? `${r.startKey.slice(0, 10)}T${r.startKey.slice(11).replace(/-/g, ':')}` : r.day)} · ${esc(r.folder)}</span></div>
-        <div class="rec-actions"><button class="btn" data-play>Play recording</button><button class="btn" data-files>${f.expanded.has(r.id) ? 'Hide files' : 'Show files'}</button></div>
+        <div class="rec-actions">${r.clipCount === 0 ? '<span class="muted small">No camera clips</span>' : '<button class="btn" data-play>Play recording</button>'}<button class="btn" data-files>${f.expanded.has(r.id) ? 'Hide files' : 'Show files'}</button></div>
       </div>
       <div class="rec-bottom"><button class="btn${r.protected ? ' green' : ''}" data-protect="${r.protected ? 'on' : 'off'}">${r.protected ? 'Protected · unprotect' : 'Protect recording'}</button>
         ${r.protected ? '' : '<button class="btn ghost" data-trash>Move to trash</button>'}</div>

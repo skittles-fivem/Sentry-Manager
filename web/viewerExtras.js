@@ -16,7 +16,8 @@
 //     main: () => video,           // the large / master one
 //     buttons: el,                 // where the picture-in-picture button goes (optional)
 //     step: (dir) => …,            // one frame back (-1) or forward (+1), all cameras
-//     where: () => ({ vehicle, day, clip, second }) | null,   // for resume
+//     where: () => ({ vehicle, day, clip, second, lateS }) | null,   // for resume (lateS: the
+//                                  // seconds the clip began before its name, if known)
 //     resumeTo: (pos) => …,        // go there (a link with at=…)
 //     clock: (hms) => …,           // "HH-MM-SS" in the page's clock format (12-hour without it)
 //     offerResume: true            // false when the page was opened at a given moment
@@ -203,7 +204,7 @@ export function attachViewerExtras({ stage, videos: listVideos = () => [], main:
       // (at the top where the page's own controls sit at the bottom)
       box.className = `sentry-x-resume${stepsFixed ? ' top' : ''}`;
       box.setAttribute('role', 'status');
-      const at = timeAfter(saved.clip, saved.second);
+      const at = timeAfter(saved.clip, saved.second, saved.lateS || 0);
       box.innerHTML = '<span></span><button type="button" data-go>Resume</button><button type="button" data-no>No thanks</button>';
       box.firstChild.textContent = `Pick up where you left off: ${dayOf(saved.day)}, ${at ? clock(at) : saved.clip}?`;
       box.addEventListener('click', (e) => {

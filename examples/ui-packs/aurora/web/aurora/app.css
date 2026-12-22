@@ -452,6 +452,7 @@ details.more-info summary { cursor: pointer; min-height: 44px; display: flex; al
 .rec { border-radius: 22px; overflow: hidden; background: rgba(255, 255, 255, .05); border: 1px solid var(--line); display: flex; flex-direction: column; min-width: 0; transition: border-color .2s; }
 .rec.sel { border-color: rgba(94, 242, 184, .7); box-shadow: 0 0 0 1px rgba(94, 242, 184, .45); }
 .rec-pic { position: relative; aspect-ratio: 16/9; background: linear-gradient(135deg, #0d2a4a, #23164a); display: block; width: 100%; border: 0; padding: 0; cursor: pointer; }
+.rec-pic.none { cursor: default; }
 .rec-pic img { width: 100%; height: 100%; object-fit: cover; }
 .rec-pic img.broken { display: none; }
 .rec-pic .play-orb { position: absolute; inset: 0; margin: auto; width: 58px; height: 58px; border-radius: 50%; display: grid; place-items: center; background: rgba(8, 14, 34, .55); border: 1px solid rgba(255, 255, 255, .4); color: #fff; transition: transform .2s var(--ease); }
