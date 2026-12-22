@@ -1219,6 +1219,16 @@ Accepted by the owner (2026-11-18), after the run on the real archive
   `manager-YYYY-MM-DD-HHMMSS.db` (so a copy made after a mistake never
   replaces the one from before it), and the list can hold two of one day.
 
+From the speed work (2026-12), for the owner to confirm before publishing:
+
+- core: the open pages are told only of real changes (`GET /api/events`).
+  Node told them of the vehicles and the notifications at each share check
+  and of the Recycle Bin every minute, changed or not. A quiet minute brings
+  nothing now, and `notifications` comes with the action that changes them
+  (marking them read, a conversion with failed clips).
+- ui: the `bytes` of each pack in `/api/ui-packs` follow every change of the
+  interface pages.
+
 Proposed (2026-11-18), needs the owner's OK:
 
 - converter, replace mode on an SMB (cifs) share: this server completes it,

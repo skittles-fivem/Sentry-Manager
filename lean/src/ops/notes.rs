@@ -139,23 +139,31 @@ impl Notes {
     /// new one is unread again.
     pub fn raise_anew(&self, n: &Note) -> DbResult<Option<i64>> {
         if let Some(key) = &n.dedupe_key {
-            let db = self.ctx.db();
-            if store::open_message(&db, key)?.is_some_and(|m| Some(&m) != n.message.as_ref()) {
-                store::resolve(&db, key)?;
+            let closed = {
+                let db = self.ctx.db();
+                if store::open_message(&db, key)?.is_some_and(|m| Some(&m) != n.message.as_ref()) { store::resolve(&db, key)? } else { 0 }
+            };
+            // (told here: the new one may not be raised, its kind is turned off)
+            if closed > 0 {
+                self.ctx.announce("notifications");
             }
         }
         self.raise(n)
     }
 
-    /// (announced even when nothing was open, as the live-update contract has it)
+    /// Announced only when one was open: every share check (each 30 s) resolves what is in order,
+    /// and each time the open pages are told, they load again. (A dismissal forgotten changes
+    /// nothing they show.)
     pub fn resolve(&self, key: &str) -> DbResult<()> {
-        {
+        let (closed, forgotten) = {
             let db = self.ctx.db();
-            store::resolve(&db, key)?;
-            forget_dismissed(&db, key)?;
+            let closed = store::resolve(&db, key)?;
+            (closed, forget_dismissed(&db, key))
+        };
+        if closed > 0 {
+            self.ctx.announce("notifications");
         }
-        self.ctx.announce("notifications");
-        Ok(())
+        forgotten
     }
 
     /// Closes the open ones under `prefix` whose key is not in `keep` (and forgets the dismissed ones).
@@ -462,6 +470,43 @@ mod tests {
         let titles: Vec<String> = notes.list(true, None).unwrap().iter().map(|n| n["title"].as_str().unwrap().to_string()).collect();
         assert!(titles.contains(&"Car: footage is mounted read-only".to_string()));
         assert!(titles.contains(&"Car: share running low on space".to_string()));
+    }
+
+    #[test]
+    fn the_pages_are_told_of_an_alert_that_closed_and_not_at_every_share_check() {
+        let ctx = FakeCtx::new();
+        let notes = Notes::with_grace(ctx.clone(), 0);
+        let told = || std::mem::take(&mut *ctx.announced.lock().unwrap()).len();
+        for _ in 0..3 {
+            notes.sync_share(&car(), Some(&free(50.0))).unwrap();
+        }
+        assert_eq!(told(), 0, "nothing was open");
+        notes.sync_share(&car(), Some(&free(8.0))).unwrap();
+        assert_eq!(told(), 1);
+        notes.sync_share(&car(), Some(&free(50.0))).unwrap();
+        assert_eq!((told(), rows(&notes, true)), (1, 0), "closed");
+        notes.sync_share(&car(), Some(&free(50.0))).unwrap();
+        assert_eq!(told(), 0);
+        // one dismissed was told then; that it may come back is no news
+        notes.sync_share(&car(), Some(&free(8.0))).unwrap();
+        dismiss_all(&notes);
+        told();
+        notes.sync_share(&car(), Some(&free(50.0))).unwrap();
+        assert_eq!(told(), 0);
+        notes.sync_share(&car(), Some(&free(8.0))).unwrap();
+        assert_eq!(rows(&notes, true), 1, "forgotten all the same");
+    }
+
+    #[test]
+    fn a_notice_closed_for_one_that_is_turned_off_is_told() {
+        let ctx = FakeCtx::new();
+        let notes = Notes::new(ctx.clone());
+        let build = |n: &str| Note::new("update", "info", "An update").key("image-update").message(format!("Build {n}"));
+        notes.raise(&build("131")).unwrap();
+        notes.set_rules(&json!({ "rules": { "update": false } })).unwrap();
+        ctx.announced.lock().unwrap().clear();
+        assert_eq!(notes.raise_anew(&build("132")).unwrap(), None);
+        assert_eq!((rows(&notes, true), ctx.announced().len()), (0, 1));
     }
 
     #[test]

@@ -1,14 +1,14 @@
 // Viewer: a six-camera synced player with frame stepping, speed, a playlist
 // timeline, camera layouts and a live telemetry readout.
 import { esc, api, current, setVehicle, icon, toast, store, fin, clock, wall, wallDay, dayTitle, CAMERAS, CAMERA_LABEL, CAMERA_SHORT, humanize, reducedMotion, hourOpts } from '../core.js';
-import { telemetryFor, recordAt, fpsOf } from '../telemetry.js';
+import { telemetryFor, routeFor, recordAt, fpsOf } from '../telemetry.js';
 import { createViewerMap } from '/web/viewerMap.js';
 import { createExportPanel } from '/web/exportPanel.js';
 import { createScrubber, attachTimelineTip, timeAfter } from '/web/scrub.js';
 import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
-import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, shareAway, whenBack } from '/web/camSync.js';
+import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, shareAway, whenBack, whenSeen } from '/web/camSync.js';
 import { inOrder, clipOrder, indexOfKey, eventsOf, wholeDay, missingText } from '/web/playlist.js';
 import { addHoursCss, readHour, hourOf, hourLabel, hoursIn, clipsOfHour, sameMoment, recordingsOf, hourButtonsHtml, wireHours } from '/web/dayHours.js';
 import { TimeChart, C } from '../charts.js';
@@ -173,6 +173,7 @@ export default {
         go(`#/viewer?day=${encodeURIComponent(x.day)}&at=${encodeURIComponent(`${x.clip}~${x.second}`)}&autoplay=0`);
       }
     });
+    const mapSeen = whenSeen($('#vw-map')); // (the day's line is only read once the map is in sight)
     // Export: mark a start and an end, see the clips, render one video on the server
     // Find moments: the day's hard braking, swerves and top speeds
     const moments = createMoments($('#vw-moments'), {
@@ -199,7 +200,11 @@ export default {
     const slots = createLayoutSlots($('#vw-export').parentElement, {
       key: 'flux',
       get: () => ({ layout: st.layout, focus: st.focus }),
-      apply: (l) => { if (l.focus) setFocus(l.focus); if (l.layout) setLayout(l.layout); },
+      apply: (l) => {
+        if (l.layout === 'single') setLayout('single'); // (before the focus: that would open every camera on the way)
+        if (l.focus) setFocus(l.focus);
+        if (l.layout) setLayout(l.layout);
+      },
       describe: (l) => `${l.layout === 'grid' ? 'grid' : l.layout === 'duo' ? 'front and rear' : `${l.layout}, ${String(l.focus || 'front').replace('_', ' ')} large`}`
     });
     const ahead = clipAhead();
@@ -488,10 +493,20 @@ export default {
 
     // ---------- videos ----------
     const camsIn = (s) => GRID_ORDER.filter((c) => s?.files[c]);
+    // Single and Front + Back hide the other cameras: those are not loaded (each
+    // would be read, sent and decoded for nothing), but for the one that leads.
+    // A clip with `all` set needs every camera: its loaded ones could not be played.
+    const resting = new Set(); // the cameras of this clip that are not loaded
+    const onStage = (c) => (st.layout === 'single' ? c === st.focus : st.layout !== 'duo' || c === 'front' || c === 'back');
+    function camsFor(s) {
+      const cams = camsIn(s);
+      const lead = cams.includes('front') ? 'front' : cams[0];
+      return s?.all ? cams : cams.filter((c) => c === lead || onStage(c));
+    }
     // the camera the others follow: the front, else any; a damaged file only
     // when every camera's is
     function master() {
-      const cams = camsIn(st.segs[st.idx]);
+      const cams = camsIn(st.segs[st.idx]).filter((x) => !resting.has(x));
       const good = cams.filter((x) => !tiles[x].video.error);
       const from = good.length ? good : cams;
       const c = from.includes('front') ? 'front' : from[0];
@@ -499,8 +514,28 @@ export default {
     }
     const activeVideos = () => {
       const s = st.segs[st.idx];
-      return s ? camsIn(s).map((c) => tiles[c].video) : [];
+      return s ? camsIn(s).filter((c) => !resting.has(c)).map((c) => tiles[c].video) : [];
     };
+    // the layout shows a camera that is not loaded: it opens where the others are,
+    // under the preview of that second, and tick() starts it with them
+    function addCams() {
+      const s = st.segs[st.idx];
+      if (!resting.size || waitBack) return;
+      const cams = camsFor(s).filter((c) => resting.has(c));
+      if (!cams.length) return;
+      const t = here();
+      for (const c of cams) {
+        const { video } = tiles[c];
+        resting.delete(c);
+        video.src = video.dataset.src = `/api/media?path=${encodeURIComponent(s.files[c])}`;
+        video.playbackRate = st.speed;
+        video.currentTime = t;
+      }
+      if (scrubbing) return; // (the previews are the drag's)
+      scrubber.show(GRID_ORDER.map((c) => ({ video: tiles[c].video, src: s.files[c] })), t);
+      if (pendingAt === null) scrubber.release(GRID_ORDER.map((c) => tiles[c].video)); // (else loadSeg does)
+    }
+
     function msg(text) {
       $('#vw-msg').hidden = !text;
       $('#vw-msg').textContent = text || '';
@@ -537,12 +572,14 @@ export default {
       const guess = offset < 0 ? durOf(s) : null; // its length until the video tells
       if (offset < 0) offset = Math.max(0, guess + offset);
       pendingAt = offset;
+      const load = camsFor(s);
+      resting.clear();
       for (const c of GRID_ORDER) {
         const { fig, video } = tiles[c];
         const path = s.files[c];
         fig.classList.toggle('missing', !path);
         fig.querySelector('.cam-none').hidden = Boolean(path);
-        if (path) {
+        if (load.includes(c)) {
           const src = `/api/media?path=${encodeURIComponent(path)}`;
           // (a video that failed is loaded again, or it would stay failed)
           if (video.dataset.src !== src || video.error) {
@@ -551,6 +588,7 @@ export default {
           }
           video.playbackRate = st.speed;
         } else {
+          if (path) resting.add(c);
           video.removeAttribute('src');
           delete video.dataset.src;
           video.load();
@@ -596,6 +634,12 @@ export default {
           waitBack = whenBack(src, () => { if (seq === loadSeq && alive) loadSeg(i, here(), autoplay && pauses === pausedBefore); });
           return;
         }
+        if (load.length < camsIn(s).length) {
+          // a camera that was not loaded may still have this minute
+          s.all = true;
+          loadSeg(i, here(), autoplay && pauses === pausedBefore);
+          return;
+        }
         pendingAt = null;
         if (autoplay && skip(s, 'the file is damaged or this browser cannot play it.')) return;
         setPlaying(false);
@@ -625,7 +669,7 @@ export default {
       // (looked up then: an hour button can change what comes next)
       ahead.follow(m, () => {
         const next = st.segs[st.idx + 1];
-        return next ? GRID_ORDER.map((c) => next.files[c] && `/api/media?path=${encodeURIComponent(next.files[c])}`) : [];
+        return camsFor(next).map((c) => `/api/media?path=${encodeURIComponent(next.files[c])}`);
       });
       if (!autoplay) {
         setPlaying(false);
@@ -656,6 +700,7 @@ export default {
       }
       if (seq !== loadSeq || !alive || pauses !== paused) return;
       stoppedAt = { s, at };
+      s.all = true; // (a camera that was not loaded can lead on from there)
       loadSeg(st.idx, at, true);
     }
 
@@ -810,6 +855,7 @@ export default {
       stage.className = `stage lay-${l}${st.hw3 ? ' hw3' : ''}${st.playing ? ' playing' : ''}`;
       el.querySelectorAll('[data-seg="layout"] button').forEach((b) => { b.classList.toggle('on', b.dataset.v === l); b.setAttribute('aria-checked', String(b.dataset.v === l)); });
       drawCamChips();
+      addCams();
     }
     function setFocus(c) {
       st.focus = c;
@@ -818,6 +864,7 @@ export default {
       GRID_ORDER.forEach((x) => tiles[x].fig.classList.toggle('focused', x === c));
       if (st.layout === 'grid' || st.layout === 'duo') setLayout('focus');
       drawCamChips();
+      addCams();
     }
     function drawCamChips() {
       el.querySelectorAll('[data-cam-pick]').forEach((b) => {
@@ -955,6 +1002,7 @@ export default {
       const segs = st.segs; // (another hour opened: it starts again with those)
       const left = segs.map((_, k) => k);
       const tries = new Map();
+      await mapSeen;
       while (left.length && alive && st.segs === segs) {
         left.sort((a, b) => Math.abs(a - st.idx) - Math.abs(b - st.idx));
         let failed = false;
@@ -962,11 +1010,10 @@ export default {
           const s = segs[k];
           if (routed.has(s)) return;
           try {
-            const tel = await telemetryFor(s.files.front || Object.values(s.files)[0]);
+            const line = await routeFor(s.files.front || Object.values(s.files)[0]);
             if (!alive || st.segs !== segs || routed.has(s)) return;
             routed.add(s);
-            // (a whole day: a few points a second draw the same line)
-            if (tel) map.addRoute(s.key, tel.recs.filter((_, n) => n % 8 === 0 || n === tel.recs.length - 1));
+            if (line) map.addRoute(s.key, line);
           } catch {
             failed = true;
             tries.set(k, (tries.get(k) || 0) + 1);

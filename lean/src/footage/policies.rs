@@ -539,6 +539,16 @@ fn due(p: &Value, now: chrono::DateTime<chrono::Local>) -> bool {
     at("lastTryAt").is_some_and(|t| t >= yesterday) && open_since(yesterday)
 }
 
+/// The server's every minute: `tick`, and the open pages told only when a policy ran (a run changes
+/// the vehicle's state too, its error if it met unreachable footage). Told at every minute, each
+/// open page would load everything again all day long for nothing.
+pub fn minute(app: &Arc<App>, now: chrono::DateTime<chrono::Local>) {
+    if tick(app, now) {
+        app.core.announce("inventory");
+        app.core.announce("bin");
+    }
+}
+
 /// Called every minute: run the policies whose time has come (the server's local time, as Node).
 /// Whether one ran (or tried to).
 pub fn tick(app: &Arc<App>, now: chrono::DateTime<chrono::Local>) -> bool {
@@ -712,6 +722,22 @@ mod tests {
         assert!(tick(&f.app, now), "the day's run");
         assert_eq!(f.logged("its last run was not noted"), 1);
         assert!(!tick(&f.app, now), "not again at the next minute");
+    }
+
+    #[test]
+    fn the_pages_are_told_of_a_cleanup_that_ran_and_not_at_every_minute() {
+        let f = with_a_clip("policy-minute");
+        let told = |topic: &str| f.core.topics.lock().unwrap().iter().filter(|t| *t == topic).count();
+        let now = chrono::Local::now();
+        f.core.topics.lock().unwrap().clear();
+        minute(&f.app, now);
+        assert_eq!(told("bin"), 0, "no policy is due");
+        on_since_long(&f, json!({ "keepDays": { "Recent": 30 } }));
+        minute(&f.app, now);
+        // (a scan's codec reads may tell of the inventory too)
+        assert!(told("bin") == 1 && told("inventory") >= 1);
+        minute(&f.app, now);
+        assert_eq!(told("bin"), 1, "ran already today");
     }
 
     /// A policy with `rule`, on at 00:00 as a server from before ARMED kept it: due now.

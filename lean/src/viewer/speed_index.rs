@@ -7,8 +7,9 @@
 //! once is the pace's (pace.rs), each from another day while it can. A clip
 //! is read in short reads or a few long ones (speed_reader.rs), whichever has
 //! been faster here; the full telemetry read is the fallback. A clip is read
-//! again only when its size or time changes. The summary is what Find
-//! moments and the place search read (speeds.rs summarize).
+//! again only when its size or time changes; one converted in place, its
+//! telemetry verified, keeps what was read (clip_replaced). The summary is
+//! what Find moments and the place search read (speeds.rs summarize).
 
 use super::ctx::{Ctx, Files};
 use super::js::{self, locale_cmp, num, r2, r5};
@@ -21,7 +22,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 pub(super) const BRAKE: f64 = 3.9;
@@ -193,11 +194,24 @@ pub struct SpeedIndex {
     /// progress: the front-camera clips of each day of a vehicle's file list (their places in
     /// it), while it is that list
     fronts: Mutex<HashMap<String, FrontsOf>>,
+    /// by vehicle, the clips converted in place that no scan has listed as they are now
+    replaced: Mutex<HashMap<String, Replaced>>,
+}
+
+/// How many clips converted since the last scan are remembered for a vehicle (any more are read again).
+const REPLACED_KEPT: usize = 20_000;
+
+#[derive(Default)]
+struct Replaced {
+    /// rel -> the original's (size, mtime) and the converted clip's, as now_of
+    clips: HashMap<String, ((f64, f64), (f64, f64))>,
+    /// the file list they were last held against
+    seen: Weak<crate::scanner::FileList>,
 }
 
 /// The file list the day's front clips were found in (held weakly: its place is not reused
 /// while this is kept) and, by day, their places in it.
-type FrontsOf = (std::sync::Weak<crate::scanner::FileList>, Arc<HashMap<String, Vec<u32>>>);
+type FrontsOf = (Weak<crate::scanner::FileList>, Arc<HashMap<String, Vec<u32>>>);
 
 fn key_of(vid: &str, day: &str) -> String {
     format!("{vid}/{day}")
@@ -305,6 +319,11 @@ pub fn summarize(samples: &[Option<Sample>]) -> Value {
 
 fn same(e: &Entry, f: Option<(f64, f64)>) -> bool {
     matches!(f, Some((s, m)) if e.num(0) == Some(s) && e.num(1) == Some(m))
+}
+
+/// An entry of the clip as it is that needs no reading (its summary of this version, or none).
+fn settled(e: &Entry, f: (f64, f64)) -> bool {
+    same(e, Some(f)) && e.complete() && (e.summary_is_null() || e.summary_version() == Some(SUMMARY_VERSION))
 }
 
 /// speedsFor: the quick read, else the dashboard's full read (speeds only). `background`: the
@@ -415,7 +434,76 @@ impl SpeedIndex {
             full_reads,
             failed: Mutex::new(HashMap::new()),
             fronts: Mutex::new(HashMap::new()),
+            replaced: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// A clip was converted in place, every telemetry record and frame time verified the same:
+    /// the original's (size, mtimeMs) and the converted file's. What was read of the original is
+    /// kept for it, so its day stays whole while a conversion holds the index off, and the clip
+    /// is not read from the share again. (Not kept over a restart: it is then read again.)
+    pub fn clip_replaced(&self, vid: &str, rel: &str, old: (u64, f64), new: (u64, f64)) {
+        let files = self.ctx.files(vid);
+        if !files.as_ref().and_then(|f| f.get(rel)).is_some_and(|f| f.camera.as_deref() == Some("front")) {
+            return;
+        }
+        let id = |x: (u64, f64)| (x.0 as f64, js::js_round(x.1));
+        {
+            let mut all = self.replaced.lock().unwrap();
+            let r = all.entry(vid.to_string()).or_default();
+            if r.clips.len() >= REPLACED_KEPT {
+                return;
+            }
+            r.clips.insert(rel.to_string(), (id(old), id(new)));
+            r.seen = Weak::new();
+        }
+        // (a scan may have listed it already)
+        self.carry_over(vid, files.as_ref());
+    }
+
+    /// Entries of clips converted in place take the converted file's size and time once the file
+    /// list has them: until then they are the original's, as the list still is, so what reads the
+    /// index with a list calls this with it first and finds the clip before and after the scan.
+    fn carry_over(&self, vid: &str, files: Option<&Files>) {
+        let Some(files) = files else { return };
+        // (held to the end: who comes second finds the entries done. `inner` and a day are taken
+        // while this is held, never the other way around)
+        let mut all = self.replaced.lock().unwrap();
+        let Some(r) = all.get_mut(vid) else { return };
+        if std::ptr::eq(r.seen.as_ptr(), Arc::as_ptr(files)) {
+            return;
+        }
+        r.seen = Arc::downgrade(files);
+        for (rel, (old, new)) in std::mem::take(&mut r.clips) {
+            let now = now_of(Some(files), &rel);
+            if now == Some(new) {
+                let day = files.get(&rel).map(|f| f.day.to_string()).filter(|d| is_day_shape(d));
+                let Some(day) = day else { continue };
+                let data = self.load(vid, &day);
+                let mut data = data.lock().unwrap();
+                if let Some(e) = data.get_mut(&rel) {
+                    if e.complete() && same(e, Some(old)) {
+                        e.restamp(new.0, new.1);
+                        Self::touch(&mut self.inner.lock().unwrap(), &key_of(vid, &day));
+                    }
+                }
+            } else if now.is_none() || now == Some(old) {
+                // not scanned since (or missed by a scan as it was replaced); any other file is
+                // neither of the two and is read as it is
+                r.clips.insert(rel, (old, new));
+            }
+        }
+        if r.clips.is_empty() {
+            all.remove(vid);
+        }
+    }
+
+    /// A scan of a vehicle finished: keep what was read of the clips converted since, and index
+    /// what is new. (Written here: a pass that waits for the conversion to end writes nothing.)
+    pub fn scanned(self: &Arc<Self>, vid: &str) {
+        self.carry_over(vid, self.ctx.files(vid).as_ref());
+        self.flush();
+        self.kick();
     }
 
     pub fn file_of(&self, vid: &str, day: &str) -> PathBuf {
@@ -551,6 +639,13 @@ impl SpeedIndex {
     fn read_one(&self, c: &Todo) {
         let key = key_of(&c.vid, &c.day);
         let data = self.load(&c.vid, &c.day);
+        // (read since the pass listed it, for the Viewer, or kept from before it was converted)
+        if data.lock().unwrap().get(&c.rel).is_some_and(|e| settled(e, (c.size as f64, c.mtime))) {
+            let mut p = self.progress.lock().unwrap();
+            p.done += 1;
+            p.day = Some(c.day.clone());
+            return;
+        }
         let mode = self.pick_mode();
         let t0 = Instant::now();
         let path = c.root.join(&c.rel);
@@ -592,6 +687,7 @@ impl SpeedIndex {
         let (mut upgraded, mut relocated) = (0, 0);
         for v in self.ctx.vehicles() {
             let files = self.ctx.files(&v.id);
+            self.carry_over(&v.id, files.as_ref());
             for (day, rel, size, mtime) in self.fronts(&v.id) {
                 let key = key_of(&v.id, &day);
                 let data = self.load(&v.id, &day);
@@ -825,8 +921,9 @@ impl SpeedIndex {
         if !is_day_shape(d) {
             return Vec::new();
         }
-        let data = self.load(vid, d);
         let files = self.ctx.files(vid);
+        self.carry_over(vid, files.as_ref());
+        let data = self.load(vid, d);
         let data = data.lock().unwrap();
         data.iter().filter(|(rel, e)| same(e, now_of(files.as_ref(), rel))).map(|(rel, e)| (rel.clone(), e.speeds())).collect()
     }
@@ -836,8 +933,9 @@ impl SpeedIndex {
         if !is_day_shape(d) {
             return Vec::new();
         }
-        let data = self.load(vid, d);
         let files = self.ctx.files(vid);
+        self.carry_over(vid, files.as_ref());
+        let data = self.load(vid, d);
         let data = data.lock().unwrap();
         data.iter()
             .filter(|(rel, e)| e.summary_truthy() && same(e, now_of(files.as_ref(), rel)))
@@ -849,6 +947,7 @@ impl SpeedIndex {
     /// minute is in RecentClips and in its event's folder. What adds up or lists a day uses this.
     pub fn minutes(&self, vid: &str, days: &[String], keep: &dyn Fn(&str) -> bool) -> Vec<Minute> {
         let files = self.ctx.files(vid);
+        self.carry_over(vid, files.as_ref());
         let mut all: Vec<Minute> = Vec::new();
         for d in days.iter().filter(|d| is_day_shape(d)) {
             let data = self.load(vid, d);
@@ -1078,6 +1177,8 @@ impl SpeedIndex {
         if !is_day_shape(d) {
             return HashMap::new();
         }
+        let files = self.ctx.files(vid);
+        self.carry_over(vid, files.as_ref());
         let key = key_of(vid, d);
         let file = self.file_of(vid, d);
         let Some((stamp, mem)) = self.stamp_of(&key, &file) else { return HashMap::new() };
@@ -1110,7 +1211,6 @@ impl SpeedIndex {
                 }
             }
         }
-        let files = self.ctx.files(vid);
         per.iter().filter_map(|(rel, (s, m, st))| (st.is_some() && now_of(files.as_ref(), rel) == Some((*s, *m))).then(|| (rel.clone(), st.clone().unwrap()))).collect()
     }
 
@@ -1119,8 +1219,9 @@ impl SpeedIndex {
         if !is_day_shape(d) {
             return HashSet::new();
         }
-        let data = self.load(vid, d);
         let files = self.ctx.files(vid);
+        self.carry_over(vid, files.as_ref());
+        let data = self.load(vid, d);
         let data = data.lock().unwrap();
         data.iter().filter(|(rel, e)| e.complete() && same(e, now_of(files.as_ref(), rel))).map(|(r, _)| r.clone()).collect()
     }
@@ -1128,6 +1229,7 @@ impl SpeedIndex {
     /// How far each day is indexed: { day: (clips, indexed) } (front-camera clips).
     pub fn progress(&self, vid: &str, list: &[String]) -> HashMap<String, (u64, u64)> {
         let Some(files) = self.ctx.files(vid) else { return HashMap::new() };
+        self.carry_over(vid, Some(&files));
         let by_day = self.fronts_of(vid, &files);
         let mut wanted: Vec<&str> = list.iter().map(String::as_str).collect();
         wanted.sort_unstable();

@@ -1,6 +1,6 @@
 // Footage as a music library: days are albums, recordings are the tracks of a
 // playlist, each with a play button and a duration.
-import { h, ico, api, car, size, count, since, dayName, words, wall, wallDay, toast, ask, sheet, act, local, segs, onSegs, pill, debounce, CAMS, CAM_NAME, CAM_TAG, CODEC_NAME, paint, liveDraw, footMinutes, trackLength, hourOpts, clockPref } from '../core.js';
+import { h, ico, api, car, size, count, since, dayName, words, wall, wallDay, toast, ask, sheet, act, local, segs, onSegs, pill, debounce, CAMS, CAM_NAME, CAM_TAG, CODEC_NAME, paint, paintOn, liveDraw, footMinutes, trackLength, hourOpts, clockPref } from '../core.js';
 import { addHoursCss, dayView, hourShort, hoursHtml, viewSwitchHtml, wireHours } from '/web/dayHours.js';
 import { mountSentryUsb } from '/web/sentryUsb.js';
 import { missingText, CAME_LATER, laterText } from '/web/cleanupNotes.js';
@@ -158,6 +158,8 @@ export default {
     }
     let recSeq = 0;
     let recDrawn = 0;
+    let recsOf = ''; // the question recs answer
+    let partial = false; // the first page of a long list is shown, the rest is on its way
     async function loadRecs(live = false) {
       const q = recQuery();
       const question = String(q);
@@ -168,10 +170,32 @@ export default {
       let list = [];
       let n = 0;
       let info;
+      let early = false;
+      const show = () => {
+        if (late()) return; // (held back while text was highlighted)
+        drawHead();
+        drawTracks();
+      };
+      const take = () => {
+        recDrawn = mine;
+        recs = list;
+        recsOf = question;
+        total = n;
+        meta = info;
+      };
       try {
         info = await api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings?${q}`);
         list = info.recordings;
         n = info.total;
+        // The newest come first, so the first page is the top of the list: it is shown at once and
+        // the rest follows. Not when this list is on the page already (it would shrink), nor with a
+        // selection, a search or the codec filter: those need every recording.
+        const there = recs.length && recsOf === question;
+        if (!live && !there && list.length && list.length < n && !late() && f.conv === 'all' && !f.q.trim() && !f.sel.size) {
+          early = partial = true;
+          take();
+          show();
+        }
         while (list.length < n && list.length < 5000 && !late()) {
           q.set('offset', String(list.length));
           const more = await api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings?${q}`);
@@ -184,14 +208,11 @@ export default {
         info = { error: err.message };
       }
       if (late()) return;
-      recDrawn = mine;
-      recs = list;
-      total = n;
-      meta = info;
+      partial = false;
+      take();
       for (const id of [...f.sel]) if (!recs.some((r) => r.id === id)) f.sel.delete(id);
-      const show = () => { drawHead(); drawTracks(); };
-      // (an inventory update waits while text on the page is highlighted)
-      if (live) liveDraw(el, show, 'hz:ft-recs'); else show();
+      // (an inventory update, or the rest of the list, waits while text on the page is highlighted)
+      if (live || early) liveDraw(el, show, 'hz:ft-recs'); else show();
     }
 
     // ---------- days (albums) ----------
@@ -256,7 +277,7 @@ export default {
         <div class="pl-info">
           <span class="tiny faint pl-kind">${f.day ? 'DAY' : 'LIBRARY'} · ${h(v.name)}</span>
           <h2 class="chrome pl-title">${h(f.day ? dayName(f.day, true) : 'All days')}</h2>
-          <p class="small dim">${count(total, 'track')} · ${footMinutes(mins)} · ${size(b)}${f.cat !== 'all' ? ` · ${h(f.cat)} only` : ''}${f.prot === 'nostar' ? ' · protected without a star' : f.prot ? ' · protected only' : ''}</p>
+          <p class="small dim">${count(total, 'track')} · ${partial ? 'loading the rest…' : `${footMinutes(mins)} · ${size(b)}`}${f.cat !== 'all' ? ` · ${h(f.cat)} only` : ''}${f.prot === 'nostar' ? ' · protected without a star' : f.prot ? ' · protected only' : ''}</p>
           ${d?.archive ? `<p class="note small gap-note${d.archive.state === 'partial' ? ' org' : d.archive.state === 'waiting' || d.archive.state === 'car' ? ' slate' : ''}">${h(d.archive.summary)}${d.archive.state === 'partial' ? ` ${h(d.archive.advice || ARCHIVE_ADVICE)}` : ''}</p>` : ''}
           ${carFilesNote(d?.carFiles)}
           <div class="row">
@@ -356,6 +377,26 @@ export default {
       if (!e.encoded) return pill('H.264', '');
       return pill(`${(e.codecs || []).map((c) => CODEC_NAME[c] || c).join('+') || 'converted'}${e.encoded < e.clips ? ` ${e.encoded}/${e.clips}` : ''}`, 'mag');
     }
+    let listOf = ''; // the day, filters and search the list on the page is of
+    /** Draws the list with draw: the same list again keeps its first row in sight and the focus. */
+    function keepRow(draw) {
+      const box = $('#ft-tracks');
+      const was = listOf;
+      listOf = JSON.stringify([String(recQuery()), f.conv, f.q.trim()]);
+      if (was !== listOf) { draw(); return; }
+      const on = document.activeElement?.closest?.('#ft-tracks li[data-id]');
+      const what = on && (document.activeElement.dataset.act ? `[data-act="${document.activeElement.dataset.act}"]` : 'input');
+      const top = [...box.children].find((x) => x.getBoundingClientRect().bottom > 0);
+      const at = top ? top.getBoundingClientRect().top : 0;
+      draw();
+      const row = (li) => [...box.children].find((x) => x.dataset.id === li.dataset.id);
+      if (on && !on.isConnected) row(on)?.querySelector(what)?.focus({ preventScroll: true });
+      // (rows out of sight have a guessed height, so new ones above can move the page)
+      if (at < 0 && top.dataset.id && !top.isConnected) {
+        const now = row(top)?.getBoundingClientRect().top;
+        if (now !== undefined && now !== at) window.scrollBy({ top: now - at, behavior: 'instant' });
+      }
+    }
     function drawTracks() {
       const hourly = byHour();
       $('#ft-hours').hidden = !hourly;
@@ -371,7 +412,7 @@ export default {
       }
       shown = filtered();
       f.cur = Math.max(0, Math.min(f.cur, shown.length - 1));
-      paint($('#ft-tracks'), shown.map((r, i) => {
+      const html = shown.map((r, i) => {
         const sel = f.sel.has(r.id);
         const have = new Set(r.cameras);
         const ev = r.eventAt ? ` · event ${wall(r.eventAt)}` : '';
@@ -390,8 +431,18 @@ export default {
             <button class="btn icon ghost" type="button" data-act="trash" aria-label="Move ${h(r.start)} to the Recycle Bin"${r.protected ? ' disabled' : ''}>${ico('bin')}</button>
             <button class="btn icon ghost" type="button" data-act="info" aria-label="Details of ${h(r.start)}">${ico('info')}</button>
           </span></li>`;
-      }).join('') || `<li class="blank">${meta.error ? h(meta.error) : recs.length ? 'No track matches the search.' : 'No recordings here yet.'}</li>`);
-      $('#ft-foot').textContent = shown.length ? `${shown.length} of ${total} shown · keyboard: j / k move · Enter play · x select · p protect · Delete to Bin` : '';
+      }).join('') || `<li class="blank">${meta.error ? h(meta.error) : partial ? 'No match so far. Loading the rest…' : recs.length ? 'No track matches the search.' : 'No recordings here yet.'}</li>`;
+      keepRow(() => paintOn($('#ft-tracks'), html));
+      // (a tick or j / k changes the row itself, so the same markup can still leave an old tick there)
+      for (const li of $('#ft-tracks').children) {
+        const box = li.querySelector('input[type=checkbox]');
+        if (!box) continue;
+        const on = f.sel.has(li.dataset.id);
+        if (box.checked !== on) box.checked = on;
+        li.classList.toggle('sel', on);
+        li.classList.toggle('cur', Number(li.dataset.i) === f.cur);
+      }
+      $('#ft-foot').textContent = shown.length ? `${shown.length} of ${total} shown${partial ? ', loading the rest…' : ''} · keyboard: j / k move · Enter play · x select · p protect · Delete to Bin` : '';
       drawBulk();
     }
     function drawBulk() {
@@ -402,7 +453,7 @@ export default {
         <button class="btn sm" type="button" data-bulk="protect">${ico('lock')}Protect</button>
         <button class="btn sm" type="button" data-bulk="unprotect"${sel.some((r) => r.protected) ? '' : ' disabled'}>${ico('unlock')}Unprotect</button>
         <button class="btn sm danger" type="button" data-bulk="trash"${sel.some((r) => !r.protected) ? '' : ' disabled'}>${ico('bin')}Move to Bin</button>
-        <button class="btn sm" type="button" data-bulk="all">Select all shown</button>
+        <button class="btn sm" type="button" data-bulk="all"${partial ? ' disabled title="The rest of the list is still loading"' : ''}>Select all shown</button>
         <button class="btn sm ghost" type="button" data-bulk="clear">Clear</button>`;
     }
     $('#ft-tracks').addEventListener('click', (e) => {
@@ -433,6 +484,7 @@ export default {
       if (b === 'unprotect') protect(ids, false);
       if (b === 'trash') trash(ids);
       if (b === 'all') {
+        shown = filtered(); // (the rest may have come while its draw waited for a highlight)
         // (on a day's list, never one that has clips of the next day too)
         const { list, left } = f.day ? ofOneDay(shown) : { list: shown, left: 0 };
         list.forEach((r) => f.sel.add(r.id));

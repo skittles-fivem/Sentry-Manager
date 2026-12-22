@@ -242,7 +242,7 @@ test('aurora Viewer: with a damaged front clip the next camera starts the clip a
   const vids = { front: new Video(), back: new Video() };
   const did = { released: 0, played: 0 };
   const page = new Function('vids', 'did', `
-    const CAMS = ['front', 'back']; const NAMES = {}; const opts = { speed: 1 }; const dead = false; let playing = true; let index = 0; let master = null;
+    const CAMS = ['front', 'back']; const NAMES = {}; const opts = { speed: 1 }; const dead = false; let playing = true; let index = 0; let master = null; const focus = null;
     const clips = [{ key: 'a', cams: { front: 'f', back: 'b' } }]; const durations = [60];
     const camEl = () => ({ classList: { add() {}, remove() {} } }); const note = () => {}; const media = String; const wall = String; const toast = () => {};
     const fin = (n) => typeof n === 'number' && Number.isFinite(n);

@@ -415,7 +415,7 @@ static VIEWER_POSTS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"^/api/notifications/[^/]+/(read|dismiss)$",
         r"^/api/notifications/read$",
         r"^/api/changelog/seen$",
-        r"^/api/studio/(readDir|readFile|exists|stat|thumbnail)$",
+        r"^/api/studio/(readDir|readFile|exists|stat|durations|thumbnail)$",
     ]
     .iter()
     .map(|r| Regex::new(r).unwrap())
@@ -625,6 +625,9 @@ mod tests {
         assert!(!viewer_may("GET", "/api/security/access"));
         assert!(viewer_may("POST", "/api/auth/logout"));
         assert!(viewer_may("POST", "/api/stars/abc"));
+        assert!(viewer_may("POST", "/api/studio/durations"));
+        assert!(!viewer_may("POST", "/api/studio/durations/x"));
+        assert!(!viewer_may("POST", "/api/studio/trashFolder"));
         assert!(!viewer_may("POST", "/api/jobs/clear"));
         assert!(!viewer_may("DELETE", "/api/accounts/x"));
         assert!(viewer_may("GET", "/api/can/signals"));

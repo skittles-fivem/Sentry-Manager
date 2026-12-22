@@ -559,6 +559,7 @@ pub fn adopt_original(app: &App, backup: &Path, original: &Path, dev: u64, ino: 
             // (another file was there by then: back where it was, never over a name)
             if safe_fs::rename_inside_noreplace(&real_root, &to, backup).is_err() {
                 let _ = app.core.db().update_bin_files(&id, &[BinFile { pending: false, ..planned }], st.len());
+                app.core.announce("bin");
                 return Err(format!("another file took its place while it moved; it is in the Recycle Bin as item {id}, check it by hand"));
             }
             return undo("another file took its place while it moved".into());
@@ -569,6 +570,8 @@ pub fn adopt_original(app: &App, backup: &Path, original: &Path, dev: u64, ino: 
         }
         note_seen(app, &id, bin_place(&vehicle, &real_root).as_deref());
         log(app, Level::Info, &format!("{}: the Encoder's original of {rel} moved to the Recycle Bin (item {id}); the clip itself is the converted copy", vehicle.name));
+        // (the Encoder says nothing to the pages about it)
+        app.core.announce("bin");
         Ok(id)
     })
 }
@@ -633,7 +636,7 @@ pub fn list(app: &App, vid: Option<&str>) -> Res<Vec<Value>> {
 }
 
 pub fn bin_bytes(app: &App, vid: &str) -> DbResult<u64> {
-    Ok(app.core.db().bin_items(Some(vid))?.iter().map(|i| i.bytes).sum())
+    Ok(app.core.db().bin_totals(vid)?.1)
 }
 
 /// The binned files below an item's folder, and its folders (each after the ones in it). An error
@@ -680,10 +683,43 @@ fn adoptable(name: &str) -> bool {
     !a.is_empty() && a.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) && b.len() == 8 && b.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
-/// After a restart: finish items a crash interrupted (keep what moved, drop what did not),
-/// drop those whose files were deleted or restored already, and list bin folders the database
-/// does not know. (fixed, adopted)
+/// After a restart: `settle`, then `check_listed`. (fixed, adopted)
+/// (The server scans the footage between the two: footage/routes.rs share_back.)
 pub fn reconcile(app: &App, vid: &str) -> Res<(usize, usize)> {
+    let (fixed, adopted) = settle(app, vid)?;
+    Ok((fixed + check_listed(app, vid)?, adopted))
+}
+
+/// Drop the listed items whose files were deleted or restored already, and note where the others'
+/// are; how many were dropped. A look on the share for each item, however many there are, so the
+/// first scan does not wait for it: until then such an item is only listed a little longer.
+pub fn check_listed(app: &App, vid: &str) -> Res<usize> {
+    let (vehicle, root) = root_of(app, vid)?;
+    with_lock(app, vid, || {
+        let mut dropped = 0;
+        let place = bin_place(&vehicle, &root);
+        // (read under the lock: items were trashed, restored or deleted since)
+        for item in app.core.db().bin_items(Some(vid))? {
+            // (one still moving: `settle`)
+            if item.files.iter().any(|f| f.pending) {
+                continue;
+            }
+            if let Some(why) = gone(app, &vehicle, &root, &item) {
+                unlist(app, &item.id)?;
+                log(app, Level::Info, &format!("Recycle Bin: {} taken off the list, its files were {} already", item.label, if why == Gone::Back { "restored" } else { "deleted" }));
+                dropped += 1;
+            } else if item.files.iter().any(|f| safe_join(&root, &f.bin_rel).is_ok_and(|p| exists(&p))) {
+                note_seen(app, &item.id, place.as_deref());
+            }
+        }
+        Ok(dropped)
+    })
+}
+
+/// Finish items a crash interrupted (keep what moved, drop what did not), and list bin folders the
+/// database does not know, with what a removed vehicle protected: before the scan, which marks
+/// the protected clips. (fixed, adopted)
+pub fn settle(app: &App, vid: &str) -> Res<(usize, usize)> {
     let (vehicle, root) = root_of(app, vid)?;
     let db = app.core.db();
     with_lock(app, vid, || {
@@ -691,14 +727,8 @@ pub fn reconcile(app: &App, vid: &str) -> Res<(usize, usize)> {
         let mut adopted = 0;
         let place = bin_place(&vehicle, &root);
         for item in db.bin_items(Some(vid))? {
+            // (settled ones: `check_listed`)
             if !item.files.iter().any(|f| f.pending) {
-                if let Some(why) = gone(app, &vehicle, &root, &item) {
-                    unlist(app, &item.id)?;
-                    log(app, Level::Info, &format!("Recycle Bin: {} taken off the list, its files were {} already", item.label, if why == Gone::Back { "restored" } else { "deleted" }));
-                    fixed += 1;
-                } else if item.files.iter().any(|f| safe_join(&root, &f.bin_rel).is_ok_and(|p| exists(&p))) {
-                    note_seen(app, &item.id, place.as_deref());
-                }
                 continue;
             }
             // (a file that cannot be looked at now is not taken for one that did not move: later then)
@@ -1086,8 +1116,11 @@ mod tests {
         std::fs::create_dir_all(&elsewhere).unwrap();
         let ew = std::fs::canonicalize(&elsewhere).unwrap();
         assert!(adopt_original(&c.app, &ew.join("BACKUP-a.mp4"), &ew.join("a.mp4"), 1, 1).unwrap_err().contains("no Recycle Bin"));
+        let told = || c.core.topics.lock().unwrap().iter().filter(|t| *t == "bin").count();
+        let before = told();
         let id = adopt_original(&c.app, &backup, &x, st.dev(), st.ino()).unwrap();
         assert!(!backup.exists());
+        assert_eq!(told(), before + 1, "the open pages hear of it");
         let item = c.app.core.db().bin_item(&id).unwrap().unwrap();
         assert_eq!(item.reason, "encoder-backup");
         assert_eq!(item.label, "Original of 2026-08-30_20-53-04-front.mp4 (kept by the Encoder)");

@@ -2,7 +2,7 @@
 //! area defines it as a small trait; the coordinator implements it on core's
 //! AppState). Everything here is read-only for the CAN area except the
 //! settings it owns ('can', 'can-vehicles', 'can-keep', 'can-prune:<vid>',
-//! 'viewerCarData', 'sentry-usb-record'), the live-update topics it sends
+//! 'can-dropping', 'viewerCarData', 'sentry-usb-record'), the live-update topics it sends
 //! ('can', 'carData') and the audit lines it writes.
 
 use serde_json::Value;

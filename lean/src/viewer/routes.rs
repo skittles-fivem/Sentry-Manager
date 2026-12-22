@@ -157,6 +157,7 @@ impl Viewer {
             ["studio", "readFile"] if post => with_body(req, |b| answer(studio::read_file_route(ctx, b))),
             ["studio", "exists"] if post => with_body(req, |b| ok(studio::exists_route(ctx, b))),
             ["studio", "stat"] if post => with_body(req, |b| ok(studio::stat_route(ctx, b))),
+            ["studio", "durations"] if post => with_body(req, |b| answer(studio::durations_route(ctx, b))),
             ["studio", "thumbnail"] if post => with_body(req, |b| ok(studio::thumbnail_route(ctx, &self.strips, b))),
             ["studio", "browse"] if post => self.admin(req, |v| with_body(req, |b| answer(studio::browse(&*v.ctx, b)))),
             ["vehicles", id, "speeds"] if get => self.day_speeds(&dec(id), req.query),
@@ -190,7 +191,10 @@ impl Viewer {
             Ok(x) => x,
             Err(super::telemetry_api::Refused(s, m)) => return error(s, &m),
         };
-        let etag = format!("\"{key}\"");
+        // (?every=8: what a line on the map needs, an eighth of the size; another answer, so it
+        // has its own ETag)
+        let line = req.query.get("every").map(String::as_str) == Some("8");
+        let etag = if line { format!("\"{key}-8\"") } else { format!("\"{key}\"") };
         let b = Response::builder()
             .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
             .header(header::CACHE_CONTROL, "private, no-cache")
@@ -206,6 +210,8 @@ impl Viewer {
             Ok(x) => x,
             Err(super::telemetry_api::Refused(s, m)) => return error(s, &m),
         };
+        // (made from the whole body each time: only that one is ever cached)
+        let body = if line { super::telemetry_api::every_8th(&body).map_or(body, bytes::Bytes::from) } else { body };
         let accept = req.headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).unwrap_or("");
         let gzip = accept.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "gzip");
         if gzip {
@@ -638,11 +644,12 @@ impl Viewer {
         let mut keys = if has_can.is_some() { self.ctx.can_keys(vid) } else { Vec::new() };
         keys.sort();
         let tz = self.ctx.vehicle(vid).map(|v| v.timezone).unwrap_or_default();
+        let mut shared = recording_place::Page::new(&self.speed_index, vid, files.as_ref());
         Ok(Some(page.iter().map(|rec| {
             let ev = if rec.event_id.is_some() { self.spots.get(&*self.ctx, vid, files.as_ref(), rec).and_then(|s| s.pos) } else { None };
             let covered = has_can.as_ref().is_some_and(|f| f(&mut rec.clip_rels(), rec.start_key.as_deref()));
             let side = recording_place::CanSide { gps: &self.can_gps, keys: if covered { keys.clone() } else { Vec::new() }, tz: &tz };
-            recording_place::tag(&self.speed_index, vid, files.as_ref(), rec, ev, &list, Some(&side))
+            recording_place::tag(&mut shared, rec, ev, &list, Some(&side))
         }).collect()))
     }
 }
@@ -713,6 +720,46 @@ mod tests {
         // readable again: the same body, cached once
         assert_eq!(bytes(call(&v, Method::GET, "/api/telemetry", &clip, &[])), body);
         assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn telemetry_every_8_is_a_thinner_answer_with_its_own_etag_never_cached() {
+        let car = Car::new("telemetry-every");
+        let clip = front_clip(&car); // (8 frames)
+        testkit::drive(&clip, &[10.0, 20.0, 30.0, 40.0, 50.0], 37.0, -122.0); // (20)
+        let v = Viewer::new(car.ctx.clone());
+        let ask = |every: Option<&str>, etag: Option<&str>| {
+            let mut q = HashMap::from([("path".to_string(), clip.to_string_lossy().into_owned())]);
+            if let Some(e) = every {
+                q.insert("every".into(), e.into());
+            }
+            let mut h = HeaderMap::new();
+            if let Some(e) = etag {
+                h.insert(header::IF_NONE_MATCH, e.parse().unwrap());
+            }
+            let r = v.route(&Req { method: &Method::GET, path: "/api/telemetry", query: &q, headers: &h, body: &[] }).expect("a viewer route");
+            let etag = r.headers()[header::ETAG].to_str().unwrap().to_string();
+            (r.status(), etag, bytes(r))
+        };
+        // the thin answer first: it must not become the whole one's cached body
+        let (status, thin_tag, thin) = ask(Some("8"), None);
+        assert_eq!(status, StatusCode::OK);
+        let (_, tag, whole) = ask(None, None);
+        assert_ne!(thin_tag, tag);
+        let (thin, all): (Value, Value) = (serde_json::from_slice(&thin).unwrap(), serde_json::from_slice(&whole).unwrap());
+        let f = all["frames"].as_array().unwrap();
+        assert_eq!(f.len(), 20);
+        assert_eq!(thin, json!({ "v": 1, "every": 8, "frames": [f[0], f[8], f[16], f[19]] }));
+        assert_eq!(ask(Some("8"), Some(&thin_tag)).0, StatusCode::NOT_MODIFIED);
+        assert_eq!(ask(Some("8"), Some(&tag)).0, StatusCode::OK, "the whole answer's ETag");
+        assert_eq!(ask(None, Some(&thin_tag)).0, StatusCode::OK, "the thin answer's ETag");
+        // any other value: the whole answer
+        for other in ["", "1", "9"] {
+            assert_eq!(ask(Some(other), None), (StatusCode::OK, tag.clone(), whole.clone()), "{other}");
+        }
+        let kept: Vec<_> = std::fs::read_dir(car.data.join("telemetry")).unwrap().flatten().collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read(kept[0].path()).unwrap(), whole);
     }
 
     #[test]

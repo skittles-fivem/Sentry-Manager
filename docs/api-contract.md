@@ -58,9 +58,17 @@ does not.
 | `POST /api/vehicles/:id/policy/preview` | admins | Run now: `{ policy, preview }`, what a run of the cleanup rule would move, with the body (the same as `PUT /api/vehicles/:id/policy`) over the saved rule. Nothing is saved and no password is asked. `preview.known` is `false` (with a `reason` when there is one) while no scan of the vehicle's footage has finished. 404 for an unknown vehicle. |
 | `POST /api/changelog/seen` | signed in (viewers too) | `{ build }`: records, in the account's record, the newest build whose changes the account has seen (it never goes back). 400 for a build that is not one. |
 | `GET /api/vehicles/:id/hours?date=YYYY-MM-DD` | signed in (viewers too) | Footage by the hour: `{ day, minutes, bytes, protected, scannedAt, scanning, error, recordings, hours }`, one entry of `hours` per clock hour with clips named for that day, earliest first: `hour` (0 to 23), `map` (60 characters, `1` for a minute with footage), `minutes`, `bytes` (every copy counts), `clips`, `cameras`, `events` (`recording`, `category`, `minute`, `second`, `at`, `reason` when it is known already), `byCategory`, `encoded`, `recordings` (ids), `protected` (how many of those), `picture` (`recording` and `at` for its thumbnail), `can: true` when a recording has CAN data, `repeated: true` for the hour the clocks went back over. The top `recordings` are the ones those hours are of, earliest first: `id`, `startKey`, `start`, `end`, `day`, `category` (as `/recordings` has them). Of a drive past midnight only that day's clips count. Takes `category` and `protected` as `/recordings` does. Answered from the scan in memory. 400 without a day. |
+| `POST /api/studio/durations` | signed in (viewers too) | The Viewer's clip lengths in one request: `{ paths }`, at most 400 clips (400 for more), to `{ durations }`, one for each path in the order asked. Each is the length in seconds a browser reports, read from the clip's header alone, or `null`: a path outside the vehicle shares, no clip, one whose header does not say it for certain, or one not reached within 20 seconds. The page measures those itself. |
 
 These routes of the Node server answer more than it did:
 
+- `POST /api/studio/readDir` takes `day` (`YYYY-MM-DD`, 400 for anything else):
+  only the files whose name starts with it; or `daysOnly: true`: only the
+  sub-folders and the first clip (`.mp4`) of each day. A flat RecentClips can
+  hold tens of thousands of files. Without them the answer is the same as before.
+- `GET /api/telemetry` takes `every=8`: only every 8th record and the last,
+  enough for a line on a map, as `{ v, every: 8, frames }` with an ETag of its
+  own. A clip without records, and any other value, answers as without it.
 - `GET /api/vehicles/:id/recordings/:rid/thumbnail` takes `at`, an hour
   (`YYYY-MM-DD_HH`) or a clip's time (`YYYY-MM-DD_HH-MM-SS`): a picture from
   that recording's own clips of that time. 400 for anything else. Without it

@@ -727,7 +727,12 @@ fn accept_error_is_per_connection(e: &std::io::Error) -> bool {
 async fn accept_retry(listener: &tokio::net::TcpListener, log: &super::log::Scope, what: &str, warned_at: &mut Option<tokio::time::Instant>) -> (tokio::net::TcpStream, std::net::SocketAddr) {
     loop {
         match listener.accept().await {
-            Ok(c) => return c,
+            Ok(c) => {
+                // (a small answer leaves at once: held back, it waited for the client's
+                // acknowledgement of the one before it on the same connection)
+                let _ = c.0.set_nodelay(true);
+                return c;
+            }
             Err(e) if accept_error_is_per_connection(&e) => continue,
             Err(e) => {
                 if warned_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
@@ -1235,6 +1240,17 @@ mod tests {
         for (p, want) in [("/web/%2e%2e/x", "/x"), ("/a/.", "/a/"), ("/a/..", "/"), ("/..", "/"), ("/a\\b", "/a/b"), ("/a/%2E/b", "/a/b"), ("/a//b/../c", "/a//c"), ("/", "/"), ("/x", "/x")] {
             assert_eq!(whatwg_path(p), want, "{p}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_connection_taken_sends_small_answers_at_once() {
+        let log = super::super::log::Logger::with("info", 100, true, None, 1).scope("web");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut warned = None;
+        let (client, (sock, _)) = tokio::join!(TcpStream::connect(addr), accept_retry(&listener, &log, "Web port", &mut warned));
+        client.unwrap();
+        assert!(sock.nodelay().unwrap());
     }
 
     // ---- the device port: a CAN Bridge that went away mid-upload (Wi-Fi or power lost)

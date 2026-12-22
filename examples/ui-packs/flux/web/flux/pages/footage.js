@@ -179,6 +179,9 @@ export default {
     }
     let recSeq = 0;
     let recDrawn = 0;
+    let recsOf = ''; // the question recs answer
+    let partial = false; // the first page of a long list is shown, the rest is on its way
+    let tableNow = ''; // what the table shows: a live update that changes nothing leaves it (and the focus) alone
     async function loadRecs(live = false) {
       const q = recQuery();
       const question = String(q);
@@ -187,9 +190,29 @@ export default {
       // was picked since, or a newer answer is already there
       const late = () => !alive || question !== String(recQuery()) || mine < recDrawn;
       let out;
+      let early = false;
+      const show = () => {
+        if (late()) return; // (held back while text was highlighted)
+        $('#fo-sum').textContent = `${plural(out.total, 'recording')}${f.date ? ` on ${dayTitle(f.date)}` : ''} · inventory ${ago(out.scannedAt)}${out.scanning ? ' · scanning…' : ''} · times are the vehicle's (${v.timezone || 'local'})`;
+        if (live || early) keepRow(() => drawTable(true)); else drawTable();
+      };
       try {
         out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings?${q}`);
         let list = out.recordings;
+        // The newest come first, so the first page is the top of the list: it is shown at once and
+        // the rest follows. Not when this list is on the page already (it would shrink), nor with a
+        // selection, a search, the codec filter or another order: those need every recording.
+        const there = recs.length && recsOf === question;
+        if (!live && !there && list.length && list.length < out.total && !late() && f.conv === 'all' && !f.text.trim() && !f.selected.size
+          && f.sort.key === 'start' && f.sort.dir < 0) {
+          recDrawn = mine;
+          recs = list;
+          recsOf = question;
+          total = out.total;
+          partial = true;
+          show();
+          early = true;
+        }
         // more than one page: fetch the rest
         while (list.length < out.total && list.length < 5000 && !late()) {
           q.set('offset', String(list.length));
@@ -200,23 +223,29 @@ export default {
         if (late()) return;
         recDrawn = mine;
         recs = list;
+        recsOf = question;
         total = out.total;
+        partial = false;
       } catch (err) {
         if (late()) return;
+        partial = false;
         recDrawn = mine;
         recs = [];
         total = 0;
-        const fail = () => { $('#fo-table').innerHTML = `<tbody><tr><td>${esc(err.message)}</td></tr></tbody>`; };
+        const fail = () => {
+          if (late()) return; // (held back while text was highlighted)
+          shown = [];
+          tableNow = '';
+          $('#fo-table').innerHTML = `<tbody><tr><td>${esc(err.message)}</td></tr></tbody>`;
+          $('#fo-foot').textContent = '';
+          drawBulk();
+        };
         if (live) liveDraw([$('#fo-sum'), $('#fo-table')], fail, 'flux:fo-recs'); else fail();
         return;
       }
       for (const id of [...f.selected]) if (!recs.some((r) => r.id === id)) f.selected.delete(id);
-      const show = () => {
-        $('#fo-sum').textContent = `${plural(out.total, 'recording')}${f.date ? ` on ${dayTitle(f.date)}` : ''} · inventory ${ago(out.scannedAt)}${out.scanning ? ' · scanning…' : ''} · times are the vehicle's (${v.timezone || 'local'})`;
-        drawTable();
-      };
-      // (an inventory update waits while text in the list is highlighted)
-      if (live) liveDraw([$('#fo-sum'), $('#fo-table')], show, 'flux:fo-recs'); else show();
+      // (an inventory update, or the rest of the list, waits while text in the list is highlighted)
+      if (live || early) liveDraw([$('#fo-sum'), $('#fo-table')], show, 'flux:fo-recs'); else show();
     }
 
     // ---------- days by the hour ----------
@@ -287,6 +316,7 @@ export default {
         hoursNow = '';
         $('#fo-hours').innerHTML = '<p class="muted">Loading…</p>';
       } else {
+        tableNow = '';
         $('#fo-table').innerHTML = '<tbody><tr><td class="muted" style="padding:18px">Loading…</td></tr></tbody>';
         $('#fo-foot').textContent = '';
         drawBulk();
@@ -443,11 +473,31 @@ export default {
       const have = new Set(r.cameras);
       return `<span class="cams" title="${esc(r.cameras.map((c) => CAMERA_LABEL[c] || c).join(', '))}">${CAMERAS.map((c) => `<i class="${have.has(c) ? 'on' : ''}">${CAMERA_SHORT[c]}</i>`).join('')}</span>`;
     }
-    function drawTable() {
+    /** Draws the list again with the cursor and the focus on the row they were on. */
+    function keepRow(draw) {
+      const a = document.activeElement?.closest?.('#fo-table') ? document.activeElement : null;
+      const id = a?.closest('tr[data-id]')?.dataset.id;
+      const what = !a ? '' : a.dataset.act ? `[data-act="${a.dataset.act}"]` : a.dataset.sort ? `[data-sort="${a.dataset.sort}"]` : 'input[type=checkbox]';
+      const cur = f.cursor > 0 ? shown[f.cursor]?.id : null; // (at the top it stays at the top)
+      const from = f.anchor === null ? null : shown[f.anchor]?.id;
+      if (cur || from) {
+        const now = filtered();
+        const at = now.findIndex((r) => r.id === cur);
+        if (at >= 0) f.cursor = at;
+        const start = now.findIndex((r) => r.id === from);
+        f.anchor = start >= 0 ? start : null;
+      }
+      draw();
+      if (!a || a.isConnected) return;
+      const row = id === undefined ? $('#fo-table') : [...$('#fo-table').querySelectorAll('tr[data-id]')].find((tr) => tr.dataset.id === id);
+      row?.querySelector(what)?.focus({ preventScroll: true });
+    }
+    /** live: not asked for by the reader, so the table is left alone when nothing in it changed. */
+    function drawTable(live = false) {
       shown = filtered();
       f.cursor = Math.max(0, Math.min(f.cursor, shown.length - 1));
       const { key, dir } = f.sort;
-      const head = `<thead><tr><th class="cb"><label class="cbl"><input type="checkbox" id="fo-all" aria-label="Select every recording shown"${pickable().length && pickable().every((r) => f.selected.has(r.id)) ? ' checked' : ''}></label></th><th class="th-thumb"><span class="sr-only">Thumbnail</span></th>
+      const head = `<thead><tr><th class="cb"><label class="cbl"><input type="checkbox" id="fo-all" aria-label="Select every recording shown"${partial ? ' disabled title="The rest of the list is still loading"' : ''}${pickable().length && pickable().every((r) => f.selected.has(r.id)) ? ' checked' : ''}></label></th><th class="th-thumb"><span class="sr-only">Thumbnail</span></th>
         ${COLS.map(([k, label]) => `<th class="${['bytes', 'minutes', 'fileCount'].includes(k) ? 'r' : ''}" aria-sort="${key === k ? (dir > 0 ? 'ascending' : 'descending') : 'none'}"><button type="button" class="sort" data-sort="${k}">${label || icon('lock', 'ico xs')}${key === k ? `<span class="arrow">${dir > 0 ? '▲' : '▼'}</span>` : ''}</button></th>`).join('')}
         <th class="r">Actions</th></tr></thead>`;
       const rows = shown.map((r, i) => {
@@ -471,8 +521,10 @@ export default {
             <button class="btn sm icon" type="button" data-act="inspect" aria-label="Inspect ${esc(r.start)}" title="Raw JSON (i)">${icon('code')}</button>
           </td></tr>`;
       }).join('');
-      $('#fo-table').innerHTML = head + `<tbody>${rows || `<tr><td colspan="12" class="muted" style="padding:18px">No recordings match${recs.length ? ' the filter' : ''}.</td></tr>`}</tbody>`;
-      $('#fo-foot').textContent = `${shown.length} shown of ${total} · sort: ${f.sort.key} ${f.sort.dir > 0 ? '↑' : '↓'} · j/k move · x select · Enter play · i inspect`;
+      const html = head + `<tbody>${rows || `<tr><td colspan="12" class="muted" style="padding:18px">${partial ? 'No match so far. Loading the rest…' : `No recordings match${recs.length ? ' the filter' : ''}.`}</td></tr>`}</tbody>`;
+      if (!live || html !== tableNow) $('#fo-table').innerHTML = html;
+      tableNow = html;
+      $('#fo-foot').textContent = `${shown.length} shown of ${total}${partial ? ', loading the rest…' : ''} · sort: ${f.sort.key} ${f.sort.dir > 0 ? '↑' : '↓'} · j/k move · x select · Enter play · i inspect`;
       drawBulk();
     }
     function drawBulk() {
@@ -482,7 +534,7 @@ export default {
         <button class="btn sm" type="button" data-bulk="protect"${sel.length ? '' : ' disabled'}>${icon('lock')}Protect</button>
         <button class="btn sm" type="button" data-bulk="unprotect"${sel.some((r) => r.protected) ? '' : ' disabled'}>${icon('unlock')}Unprotect</button>
         <button class="btn sm danger" type="button" data-bulk="trash"${sel.some((r) => !r.protected) ? '' : ' disabled'}>${icon('bin')}Move to Bin</button>
-        <button class="btn sm" type="button" data-bulk="all"${shown.length ? '' : ' disabled'}>Select all</button>
+        <button class="btn sm" type="button" data-bulk="all"${shown.length && !partial ? '' : ' disabled'}>Select all</button>
         <button class="btn sm ghost" type="button" data-bulk="clear"${sel.length ? '' : ' disabled'}>Clear</button>`;
     }
 
@@ -572,6 +624,8 @@ export default {
     /** Every recording shown; on a day's list, never one that has clips of the next day too. */
     function pickable() { return f.date ? ofOneDay(shown).list : shown; }
     function selectShown() {
+      if (partial) { toast('The rest of the list is still loading. Select all works when it is there.'); return; }
+      shown = filtered(); // (the rest may have come while its draw waited for a highlight)
       const list = pickable();
       list.forEach((r) => f.selected.add(r.id));
       if (list.length < shown.length) toast(leftText(shown.length - list.length));

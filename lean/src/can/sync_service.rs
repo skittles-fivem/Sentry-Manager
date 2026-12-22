@@ -20,6 +20,46 @@ struct Front {
     start: f64,
 }
 
+/// A recording with front clips, as `indexed` looks for the ones a log runs over.
+#[derive(Debug, Clone, PartialEq)]
+struct RecSpan {
+    /// its first front clip, and the recording that clip is found in (the first that lists it)
+    rel: String,
+    id: String,
+    /// the starts of its first and last front clip
+    first: f64,
+    last: f64,
+}
+/// A car's recordings in one scan result and time zone.
+struct Spans {
+    generation: u64,
+    zone: String,
+    list: Vec<RecSpan>,
+}
+impl Spans {
+    fn of(v: &Car, scan: &Scan) -> Spans {
+        let cams = CanSync::cams(scan);
+        let mut first: HashMap<&str, &str> = HashMap::new();
+        for r in &scan.recordings {
+            for x in &r.clip_rels {
+                first.entry(x.as_str()).or_insert(r.id.as_str());
+            }
+        }
+        let mut list = Vec::new();
+        for rec in &scan.recordings {
+            let fronts = CanSync::fronts_of(v, &rec.clip_rels, &cams);
+            let (Some(a), Some(z)) = (fronts.first(), fronts.last()) else { continue };
+            let id = first.get(a.rel.as_str()).copied().unwrap_or(rec.id.as_str());
+            list.push(RecSpan { rel: a.rel.clone(), id: id.to_string(), first: a.start, last: z.start });
+        }
+        Spans { generation: scan.generation, zone: v.timezone.clone(), list }
+    }
+    /// The recordings with a front clip at or around from..to.
+    fn over(&self, from: f64, to: f64) -> impl Iterator<Item = &RecSpan> {
+        self.list.iter().filter(move |r| !(r.first > to + 60_000.0 || r.last + 60_000.0 < from))
+    }
+}
+
 pub struct CanSync {
     pub dir: PathBuf,
     pub ctx: Arc<dyn CanCtx>,
@@ -35,6 +75,8 @@ pub struct CanSync {
     /// the start worked out for a clip of the hour that comes twice (see `start_for`), by its CAN
     /// keys and file; forgotten when a log is indexed
     passes: Mutex<HashMap<(String, PathBuf), f64>>,
+    /// each car's recordings (see `spans_of`)
+    spans: Mutex<HashMap<String, Arc<Spans>>>,
 }
 
 fn front_of(real: &Path) -> PathBuf {
@@ -62,7 +104,7 @@ fn relative(root: &Path, p: &Path) -> Option<String> {
 
 impl CanSync {
     pub fn new(dir: PathBuf, ctx: Arc<dyn CanCtx>, series: SeriesFn, keys_for: Box<dyn Fn(&str) -> Vec<String> + Send + Sync>) -> CanSync {
-        CanSync { dir, ctx, series, keys_for, idle: Box::new(|| true), pause_ms: 200, stores: Mutex::new(HashMap::new()), todo: Mutex::new(IndexMap::new()), running: Mutex::new(false), cv: Condvar::new(), status: Mutex::new((false, 0, 0, None)), passes: Mutex::new(HashMap::new()) }
+        CanSync { dir, ctx, series, keys_for, idle: Box::new(|| true), pause_ms: 200, stores: Mutex::new(HashMap::new()), todo: Mutex::new(IndexMap::new()), running: Mutex::new(false), cv: Condvar::new(), status: Mutex::new((false, 0, 0, None)), passes: Mutex::new(HashMap::new()), spans: Mutex::new(HashMap::new()) }
     }
 
     fn file_of(&self, key: &str) -> PathBuf {
@@ -316,6 +358,22 @@ impl CanSync {
         Ok(())
     }
 
+    /// The car's recordings, worked out once per scan result (its generation) and time zone:
+    /// `indexed` asks for each log, up to hundreds in a row, and the scan is a copy of the car's
+    /// whole file list.
+    fn spans_of(&self, v: &Car) -> Option<Arc<Spans>> {
+        v.root.as_ref()?;
+        let generation = self.ctx.scan_generation(&v.id)?;
+        if let Some(s) = self.spans.lock().unwrap().get(&v.id) {
+            if s.generation == generation && s.zone == v.timezone {
+                return Some(s.clone());
+            }
+        }
+        let s = Arc::new(Spans::of(v, &self.ctx.scan_of(&v.id)?));
+        self.spans.lock().unwrap().insert(v.id.clone(), s.clone());
+        Some(s)
+    }
+
     /// indexed: a log was indexed; the drives it covers are worked out again.
     pub fn indexed(self: &Arc<Self>, key: &str, from: f64, to: f64) {
         if !from.is_finite() || !to.is_finite() {
@@ -339,23 +397,13 @@ impl CanSync {
             self.forget(k, from, to);
         }
         for v in cars {
-            let Some(scan) = self.ctx.scan_of(&v.id) else { continue };
-            let cams = Self::cams(&scan);
-            let mut first: HashMap<&str, &str> = HashMap::new();
-            for r in &scan.recordings {
-                for x in &r.clip_rels {
-                    first.entry(x.as_str()).or_insert(r.id.as_str());
-                }
-            }
-            for rec in &scan.recordings {
-                let fronts = Self::fronts_of(&v, &rec.clip_rels, &cams);
-                if fronts.is_empty() || fronts[0].start > to + 60_000.0 || fronts[fronts.len() - 1].start + 60_000.0 < from {
-                    continue;
-                }
-                let rel = &fronts[0].rel;
-                match first.get(rel.as_str()) {
-                    Some(id) if self.ctx.scan_generation(&v.id) == Some(scan.generation) => self.enqueue(&v, rel, id),
-                    _ => self.queue(&v, rel),
+            let Some(spans) = self.spans_of(&v) else { continue };
+            for r in spans.over(from, to) {
+                // (scanned again meanwhile: the recording is looked up in the new result)
+                if self.ctx.scan_generation(&v.id) == Some(spans.generation) {
+                    self.enqueue(&v, &r.rel, &r.id);
+                } else {
+                    self.queue(&v, &r.rel);
                 }
             }
         }
@@ -396,6 +444,119 @@ impl CanSync {
         while *r {
             r = self.cv.wait(r).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::super::ctx::{FootFile, Rec};
+    use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    struct Counted {
+        scan: Mutex<Scan>,
+        generation: AtomicU64,
+        zone: Mutex<String>,
+        copies: AtomicUsize,
+    }
+    impl CanCtx for Counted {
+        fn data_dir(&self) -> PathBuf {
+            std::env::temp_dir()
+        }
+        fn setting(&self, _: &str) -> Result<Option<Value>, String> {
+            Ok(None)
+        }
+        fn set_setting(&self, _: &str, _: Value) -> Result<(), String> {
+            Ok(())
+        }
+        fn vehicles(&self) -> Vec<Car> {
+            vec![Car { id: "car1".into(), name: "Car".into(), timezone: self.zone.lock().unwrap().clone(), root: Some("/none".into()), studio_root: None, car: None }]
+        }
+        fn scan_of(&self, _: &str) -> Option<Scan> {
+            self.copies.fetch_add(1, Ordering::SeqCst);
+            Some(Scan { generation: self.generation.load(Ordering::SeqCst), ..self.scan.lock().unwrap().clone() })
+        }
+        fn scan_generation(&self, _: &str) -> Option<u64> {
+            Some(self.generation.load(Ordering::SeqCst))
+        }
+        fn rescan(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn announce(&self, _: &str) {}
+        fn audit(&self, _: &str, _: &str) {}
+        fn log(&self, _: &str, _: &str) {}
+    }
+
+    /// Recordings of minutes across midnight and the hour that comes twice in Chicago, out of
+    /// order, one clip in two of them, one recording without a front clip.
+    fn catalogue() -> Scan {
+        let clip = |day: &str, time: &str, cam: &str| format!("RecentClips/{day}/{day}_{time}-00-{cam}.mp4");
+        let recs = vec![
+            ("late", vec![clip("2026-11-01", "00-01", "front"), clip("2026-10-31", "23-58", "front"), clip("2026-10-31", "23-58", "back")]),
+            ("twice", vec![clip("2026-11-01", "01-30", "front"), clip("2026-11-01", "01-31", "front")]),
+            ("again", vec![clip("2026-11-01", "01-30", "front"), clip("2026-11-01", "03-10", "front")]),
+            ("rear", vec![clip("2026-11-01", "01-32", "back")]),
+            ("noon", vec![clip("2026-11-01", "12-00", "front")]),
+        ];
+        let files = recs.iter().flat_map(|r| r.1.iter()).map(|rel| FootFile { rel: rel.clone(), kind: "clip".into(), camera: Some(if rel.ends_with("-front.mp4") { "front" } else { "back" }.into()) }).collect();
+        let recordings = recs.into_iter().map(|(id, clip_rels)| Rec { id: id.into(), clip_rels, start_key: None }).collect();
+        Scan { scanned: true, files, recordings, ..Default::default() }
+    }
+
+    fn sync() -> (Arc<CanSync>, Arc<Counted>) {
+        let ctx = Arc::new(Counted { scan: Mutex::new(catalogue()), generation: AtomicU64::new(1), zone: Mutex::new("America/Chicago".into()), copies: AtomicUsize::new(0) });
+        // (a folder with no sync.json of its own: nothing is forgotten, so nothing is written)
+        let dir = std::env::temp_dir().join(format!("can-sync-spans-none-{}", std::process::id()));
+        (Arc::new(CanSync::new(dir, ctx.clone(), Box::new(|_, _, _| IndexMap::new()), Box::new(|_| vec!["abcdef123456".to_string()]))), ctx)
+    }
+
+    #[test]
+    fn many_logs_copy_the_scan_once() {
+        let (sync, ctx) = sync();
+        let far = super::super::tz::utc_ms(2026, 1, 1, 0, 0, 0) as f64;
+        let hundred = || (0..100).for_each(|m| sync.indexed("abcdef123456", far + m as f64 * 60_000.0, far + (m + 1) as f64 * 60_000.0));
+        let copies = || ctx.copies.load(Ordering::SeqCst);
+        hundred();
+        assert_eq!(copies(), 1);
+        // another scan result, another time zone: worked out again, once
+        ctx.generation.fetch_add(1, Ordering::SeqCst);
+        hundred();
+        assert_eq!(copies(), 2);
+        *ctx.zone.lock().unwrap() = "Europe/Berlin".into();
+        hundred();
+        assert_eq!(copies(), 3);
+    }
+
+    #[test]
+    fn the_recordings_found_are_those_of_a_walk_through_the_whole_scan() {
+        let (sync, ctx) = sync();
+        let car = ctx.vehicles().remove(0);
+        let scan = ctx.scan_of("car1").unwrap();
+        let spans = sync.spans_of(&car).unwrap();
+        let cams = CanSync::cams(&scan);
+        let mut found = 0;
+        let from0 = super::super::tz::utc_ms(2026, 11, 1, 4, 0, 0) as f64;
+        // (every 5 minutes from an hour before midnight in Chicago to the next evening)
+        for step in 0..240 {
+            let from = from0 + step as f64 * 300_000.0;
+            let to = from + 32.0 * 60_000.0;
+            let mut walk = Vec::new();
+            for rec in &scan.recordings {
+                let fronts = CanSync::fronts_of(&car, &rec.clip_rels, &cams);
+                if fronts.is_empty() || fronts[0].start > to + 60_000.0 || fronts[fronts.len() - 1].start + 60_000.0 < from {
+                    continue;
+                }
+                let rel = fronts[0].rel.clone();
+                let id = scan.recordings.iter().find(|r| r.clip_rels.contains(&rel)).unwrap().id.clone();
+                walk.push((rel, id));
+            }
+            let kept: Vec<(String, String)> = spans.over(from, to).map(|r| (r.rel.clone(), r.id.clone())).collect();
+            assert_eq!(kept, walk, "step {step}");
+            found += kept.len();
+        }
+        assert!(found > 0);
+        // the clip in two recordings goes by the first of them
+        assert_eq!(spans.list.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["late", "twice", "twice", "noon"]);
     }
 }
 

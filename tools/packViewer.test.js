@@ -92,11 +92,11 @@ for (const name of ['horizon', 'flux', 'aurora']) {
     let failed = 0;
     const get = async (p) => {
       if (p === '/p/7' && !failed++) throw new Error('500');
-      return { r: [{}], recs: [{}], rec: [{}] };
+      return [{}];
     };
     const env = {
       st: { clips, segs: clips, i: 60, idx: 60 }, clips, index: 60, alive: true, dead: false, routed: new Set(),
-      loadTel: get, telemetryFor: get, tele: { load: get }, map: { addRoute: (k) => added.add(k) }, setTimeout: (fn) => fn()
+      mapSeen: Promise.resolve(), telRoute: get, routeFor: get, tele: { route: get }, map: { addRoute: (k) => added.add(k) }, setTimeout: (fn) => fn()
     };
     await run(env, `${between(viewer(name), '    async function loadRoute() {', to)}; return loadRoute();`);
     assert.equal(added.size, 120);
@@ -173,7 +173,7 @@ async function player(name, count = 5) {
   const off = (i) => clips.slice(0, i).reduce((n, c) => n + len(c), 0);
   const none = () => {};
   const env = {
-    ...cam, CAMS: cams, GRID_ORDER: cams, tiles, st, master, active: () => all, activeVideos: () => all, say, msg: say, skip,
+    ...cam, CAMS: cams, GRID_ORDER: cams, tiles, st, master, camsIn: () => cams, camsFor: () => cams, resting: new Set(), active: () => all, activeVideos: () => all, say, msg: say, skip,
     lenOf: len, durOf: len, offset: off, offsetOf: off, ok: Number.isFinite, fin: Number.isFinite,
     drawClips: none, drawTimeline: none, drawTime: none, drawHead: none, drawHud: none, drawTelemetry: none, loadTelemetry: none,
     scrubber: { warm: none, show: none, release: none }, ahead: { follow: none, clear: none }, readyTogether: async () => {},

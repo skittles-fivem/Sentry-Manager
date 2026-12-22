@@ -131,6 +131,18 @@ pub fn body_of(frames: &[(f64, Vec<u8>)]) -> String {
     s
 }
 
+/// A body with every 8th frame and the last, for a line on a map. `"every":8` in it says so: a
+/// page asks for this of any server, and thins the whole answer of an older one itself. None for
+/// a body without frames (or not as body_of writes it): that one is answered as it is.
+pub fn every_8th(body: &[u8]) -> Option<String> {
+    let frames = std::str::from_utf8(body).ok()?.strip_prefix("{\"v\":1,\"frames\":[[")?.strip_suffix("]]}")?;
+    // (a frame is a number and base64 text: neither holds a bracket)
+    let frames: Vec<&str> = frames.split("],[").collect();
+    let last = frames.len() - 1;
+    let kept: Vec<&str> = frames.into_iter().enumerate().filter(|(i, _)| i % 8 == 0 || *i == last).map(|(_, f)| f).collect();
+    Some(format!("{{\"v\":1,\"every\":8,\"frames\":[[{}]]}}", kept.join("],[")))
+}
+
 impl Telemetry {
     pub fn new(dir: PathBuf, limit: Arc<Limiter>) -> Telemetry {
         Telemetry { dir, limit, pending: Mutex::new(HashMap::new()), since_sweep: Mutex::new(0) }
@@ -269,6 +281,18 @@ mod tests {
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(&[0xff, 0xfe, 0xfd, 0x00]), "//79AA==");
         assert_eq!(body_of(&[(0.0, vec![8, 1]), (83.33333333333333, vec![1])]), r#"{"v":1,"frames":[[0,"CAE="],[83.33333333333333,"AQ=="]]}"#);
+    }
+    #[test]
+    fn every_8th_frame_and_the_last() {
+        let of = |n: usize| body_of(&(0..n).map(|i| (i as f64 * 27.5, vec![24, i as u8])).collect::<Vec<_>>());
+        for (n, want) in [(1, vec![0]), (2, vec![0, 1]), (8, vec![0, 7]), (9, vec![0, 8]), (20, vec![0, 8, 16, 19])] {
+            let thin = every_8th(of(n).as_bytes()).unwrap();
+            let rest = body_of(&want.iter().map(|&i| (i as f64 * 27.5, vec![24, i as u8])).collect::<Vec<_>>());
+            assert_eq!(thin.replace("\"every\":8,", ""), rest, "{n} frames");
+            assert!(thin.starts_with("{\"v\":1,\"every\":8,\"frames\":[["));
+        }
+        assert_eq!(every_8th(of(0).as_bytes()), None, "no frames");
+        assert_eq!(every_8th(b"{\"other\":1}"), None);
     }
     #[test]
     fn a_damaged_front_files_records_are_read_from_another_camera_that_has_them() {

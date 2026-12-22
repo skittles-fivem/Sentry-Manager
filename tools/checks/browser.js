@@ -8,7 +8,9 @@
 // file that is shorter than the others. Its drive runs over the top of an hour: the hours of the day
 // in Footage, one hour in the Viewer, its Export and the picture over the timeline are checked too
 // (checkHours; not for pages from before they were there). Where the days are a list beside or above the
-// open day, picking an older one must leave that list where it is (checkDays).
+// open day, picking an older one must leave that list where it is (checkDays). With one camera large
+// Flux and Aurora ask for no more than two cameras of a clip, and all are back in the grid
+// (checkCameras). An account that may only watch opens the day in the original interface (checkWatcher).
 //
 //   node tools/checks/browser.js --bin lean/target/release/sentry-lean
 //        [--only daylight,flux] [--app-root DIR]
@@ -125,8 +127,9 @@ async function startServer(root, name) {
 }
 
 /**
- * Runs in every frame: which minute plays, and cameras that jump back within their clip. Asked for:
- * smAt() is where the player is, smTip() what the preview over the timeline shows.
+ * Runs in every frame: which minute plays (and how many of its cameras), and cameras that jump back
+ * within their clip. Asked for: smAt() is where the player is, smReady() how many cameras of a minute
+ * have a picture, smTip() what the preview over the timeline shows.
  */
 function watchVideos() {
   const last = new Map();
@@ -137,15 +140,17 @@ function watchVideos() {
   };
   setInterval(() => {
     const now = new Set();
+    let cameras = 0;
     for (const v of document.querySelectorAll('video')) {
       const c = clipOf(v);
       const was = last.get(v);
       if (c && was && was.src === v.currentSrc && was.t - v.currentTime > 0.7) window.smSaw({ back: `${c[2]} of ${c[1]} went from ${was.t.toFixed(2)} to ${v.currentTime.toFixed(2)} s` });
       last.set(v, { src: v.currentSrc, t: v.currentTime });
-      if (c && !v.paused && !v.ended && v.currentTime > 0.1) now.add(c[1]);
+      if (c && !v.paused && !v.ended && v.currentTime > 0.1) { now.add(c[1]); cameras += 1; }
     }
-    if (now.size === 1) window.smSaw({ minute: [...now][0] });
+    if (now.size === 1) window.smSaw({ minute: [...now][0], cameras });
   }, 50);
+  window.smReady = (minute) => [...document.querySelectorAll('video')].filter((v) => clipOf(v)?.[1] === minute && v.readyState >= 2 && !v.seeking).length;
   // the largest camera on screen (the first of equals): { minute, t, playing }, null while it loads or seeks
   window.smAt = () => {
     let best = null;
@@ -274,6 +279,83 @@ async function checkDays({ name, base, newPage, step }) {
       } finally { await page.close(); }
     });
   }
+}
+
+// one camera large, and all of them again: the buttons that do it
+const CAMERAS = {
+  flux: { large: ['[data-seg="layout"] button[data-v="single"]', '[data-cam-pick="left_repeater"]'], all: '[data-cam-pick="all"]', next: '#vw-next', link: `${day}&autoplay=0` },
+  aurora: { large: ['.cam[data-cam="left_repeater"]'], all: '#c-all', next: '#c-next', link: INTERFACES.aurora.day }
+};
+/**
+ * One camera large: a clip opened then asks for that camera and the one that leads, not for the
+ * others (each would be read, sent and decoded for nothing). All in the grid again: the same clip
+ * plays with every camera. The day is opened paused, so nothing here depends on how fast it plays.
+ */
+async function checkCameras({ name, base, newPage, seen, step }) {
+  const ui = CAMERAS[name];
+  if (!ui) return;
+  const page = await newPage();
+  const asked = new Set();
+  page.on('request', (r) => {
+    const u = new URL(r.url());
+    if (u.pathname === '/api/media') asked.add(u.searchParams.get('path') || '');
+  });
+  const click = (s) => page.locator(s).first().dispatchEvent('click', undefined, { timeout: 10000 });
+  const shows = (minute) => until(`a still picture of ${minute}`, 30000, async () => {
+    const now = await page.evaluate(() => window.smAt()).catch(() => null);
+    return now?.minute === minute && !now.playing;
+  });
+  // (the third minute: its four files are whole)
+  const [first, second, third] = MINUTES;
+  try {
+    const one = await step('Viewer, one camera large', async () => {
+      await page.goto(`${base}/${ui.link}`, { waitUntil: 'load' });
+      await shows(first);
+      for (const s of ui.large) await click(s);
+      for (const m of [second, third]) { await click(ui.next); await shows(m); }
+      await page.waitForTimeout(500);
+      const files = [...asked].filter((p) => p.includes(`${DAY}_${third}-`)).map((p) => p.split('/').pop());
+      if (!files.length || files.length > 2) throw new Error(`${files.length} files of ${third} were asked for, not one or two: ${files.join(' ')}`);
+    });
+    if (!one) return;
+    await step('Viewer, all cameras again', async () => {
+      await click(ui.all);
+      let ready = 0;
+      await until(`the four cameras of ${third}`, 20000, async () => { ready = await page.evaluate((m) => window.smReady(m), third).catch(() => 0); return ready === 4; })
+        .catch((e) => { throw new Error(`${e.message}; ${ready} have a picture`); });
+      const from = seen.length;
+      if (!await press(page)) throw new Error('there is no Play button');
+      const most = () => Math.max(0, ...seen.slice(from).filter((x) => x.minute === third).map((x) => x.cameras));
+      await until(`the four cameras of ${third} playing`, 10000, () => most() === 4).catch((e) => { throw new Error(`${e.message}; ${most()} played at once`); });
+    });
+  } finally { await page.close(); }
+}
+
+/** An account that may only watch, in a browser of its own: the day opens in the original interface. */
+async function checkWatcher({ name, base, browser, ask, wire, step }) {
+  if (name !== 'original') return;
+  await step('Viewer, the day with a watch-only account', async () => {
+    const user = { username: 'watcher', password: `${PASSWORD} two` };
+    await ask('POST', '/api/auth/confirm', { password: PASSWORD });
+    await ask('POST', '/api/accounts', { ...user, role: 'viewer' });
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { width: 1440, height: 900 } });
+    try {
+      await context.route((u) => u.origin !== base && /^https?:$/.test(u.protocol), (r) => r.abort());
+      const r = await context.request.post(`${base}/api/auth/login`, { data: user, headers: { 'X-Requested-With': 'sentry-six-manager' } });
+      if (!r.ok()) throw new Error(`signing in: ${r.status()}`);
+      await context.request.get(`${base}/original`);
+      await context.exposeFunction('smSaw', () => {});
+      const page = await context.newPage();
+      wire(page);
+      await page.addInitScript(watchVideos);
+      await page.goto(`${base}/${INTERFACES[name].day}`, { waitUntil: 'load' });
+      await until('a picture of the day', 40000, async () => {
+        const f = await frameWith(page, TIMELINE);
+        const now = f && await f.evaluate(() => window.smAt()).catch(() => null);
+        return MINUTES.includes(now?.minute);
+      });
+    } finally { await context.close(); }
+  });
 }
 
 /**
@@ -550,6 +632,8 @@ async function check(browser, root, name) {
       };
       await checkHours({ name, base: server.base, newPage, seen, step });
       await checkDays({ name, base: server.base, newPage, step });
+      await checkCameras({ name, base: server.base, newPage, seen, step });
+      await checkWatcher({ name, base: server.base, browser, ask, wire, step });
     }
     console.log(`${problems.length ? 'FAIL' : 'ok  '} ${name}: ${pages.length} pages at two sizes, the day as ${order.join(' ')}${HAS_HOURS ? ', and by the hour' : ''} (${Math.round((Date.now() - started) / 1000)} s)`);
   } catch (e) {

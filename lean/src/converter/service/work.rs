@@ -1802,6 +1802,18 @@ impl Service {
                 self.publication_error(rt, e, destination)
             })?
         };
+        // the original's time, for what was made from it (its preview, its speeds): only when it
+        // still is the one it had before the encode, so it is that of the file that was encoded
+        // (its contents were compared just now)
+        let original_ms = if replace {
+            std::fs::metadata(item.s("sourcePath"))
+                .ok()
+                .filter(|m| m.len() == item.n("sourceBytes"))
+                .map(|m| super::super::jobstore::mtime_ms(&m))
+                .filter(|at| item.v["mtimeMs"].as_f64().is_some_and(|was| (was - at).abs() < 0.01))
+        } else {
+            None
+        };
         timing.mark("save");
         self.acquire_commit(rt, &id)?;
         timing.mark("saveWait");
@@ -1929,6 +1941,10 @@ impl Service {
         ];
         fields.push(("phases", phases));
         fields.push(("totalMs", json!(total)));
+        // (never for a copy in another folder: its original is still there)
+        if let Some(at) = original_ms.filter(|_| published.final_path == item.s("sourcePath")) {
+            fields.push(("replaced", json!({ "mtimeMs": at, "sameSeconds": verdict.same_seconds })));
+        }
         self.remember_converted(&published.final_path, codec);
         self.emit(rt, "item_timing", fields);
         Ok(())

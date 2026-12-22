@@ -10,7 +10,7 @@
 //! file writes happen outside it) and one tick at a time.
 
 use super::contracts::{lanes_total, lanes_with_count, node_key_of, normalize_lanes, SMALLEST_PROFILE_ID};
-use super::service::SResult;
+use super::service::{Fail, SResult};
 use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -24,6 +24,12 @@ const SETTINGS_FILE: &str = "settings.json";
 const STATE_FILE: &str = "state.json";
 const SAVED_FILE: &str = "vehicles.json";
 const MAX_FAILED_SWEEPS: i64 = 3;
+/// Checks in a row that take the clips of unchanged folders from the index; the next one looks at
+/// every file (every sixth does, as the footage scan's rescans)
+const LIGHT_CHECKS: u32 = 5;
+/// A clip changed this lately is always looked at: one still being copied grows without touching
+/// its folder
+const RECENT_MS: f64 = 2.0 * 3_600_000.0;
 /// a clip's failure when its folder cannot be written (staging::READ_ONLY as the job keeps it)
 const READ_ONLY_RESULT: &str = "source-read-only";
 /// a clip's failure when its folder had no room for the replacement beside the original
@@ -41,6 +47,12 @@ const MAX_SOURCES: usize = 64;
 const LONG_PAUSE_MS: i64 = 24 * 3_600_000;
 /// ... once its reason has lasted this long here: after a start, shares and nodes are still connecting
 const PAUSE_GRACE_MS: i64 = 10 * 60_000;
+
+/// A job that is not there any more, or whose file is damaged: reading it again will not help,
+/// as it may after any other error.
+fn gone(e: &Fail) -> bool {
+    ["JOB_NOT_FOUND", "CORRUPT_MANIFEST", "INVALID_JOB_ID"].iter().any(|c| e.is(c))
+}
 
 fn terminal(state: &Value) -> bool {
     state.as_str().is_some_and(|s| TERMINAL.contains(&s))
@@ -239,6 +251,11 @@ pub fn plan_lanes(cars: &[Value], wanting: &[String], local_holder: Option<&str>
 pub trait AutoService: Send + Sync {
     fn start(&self, config: &Value) -> SResult<String>;
     fn get(&self, id: &str) -> SResult<Value>;
+    /// get(id) without its clips, where the service can do that without reading them (its
+    /// "items" may be missing): each tick asks this of every running job
+    fn head(&self, id: &str) -> SResult<Value> {
+        self.get(id)
+    }
     fn list(&self) -> SResult<Vec<Value>>;
     fn list_summaries(&self) -> SResult<Vec<Value>> {
         self.list()
@@ -246,9 +263,15 @@ pub trait AutoService: Send + Sync {
     fn live_jobs(&self) -> Option<Vec<Value>> {
         None
     }
+    /// pause, resume and set_lanes answer the job; its clips may be missing, as in head
     fn pause(&self, id: &str) -> SResult<Value>;
     fn resume(&self, id: &str) -> SResult<Value>;
     fn set_lanes(&self, id: &str, lanes: &Value) -> SResult<Value>;
+}
+
+/// A job's snapshot without its clips
+fn head_of(snap: super::service::Snap) -> Value {
+    Value::Object(snap.head().clone())
 }
 
 impl AutoService for super::service::Service {
@@ -257,6 +280,9 @@ impl AutoService for super::service::Service {
     }
     fn get(&self, id: &str) -> SResult<Value> {
         super::service::Service::get(self, id)
+    }
+    fn head(&self, id: &str) -> SResult<Value> {
+        self.get_snap(id).map(head_of)
     }
     fn list(&self) -> SResult<Vec<Value>> {
         super::service::Service::list(self)
@@ -268,13 +294,13 @@ impl AutoService for super::service::Service {
         Some(super::service::Service::live_jobs(self))
     }
     fn pause(&self, id: &str) -> SResult<Value> {
-        super::service::Service::pause(self, id)
+        self.pause_snap(id).map(head_of)
     }
     fn resume(&self, id: &str) -> SResult<Value> {
-        super::service::Service::resume(self, id)
+        self.resume_snap(id).map(head_of)
     }
     fn set_lanes(&self, id: &str, l: &Value) -> SResult<Value> {
-        super::service::Service::set_lanes(self, id, l)
+        self.set_lanes_snap(id, l).map(head_of)
     }
 }
 
@@ -284,13 +310,24 @@ pub type Scanner = dyn Fn(&Value, &AtomicBool, &mut dyn FnMut(Value) -> bool) ->
 /// The real scanner (scanner.rs) as automatic conversion uses it.
 pub fn real_scanner() -> Arc<Scanner> {
     Arc::new(|config: &Value, cancel: &AtomicBool, out: &mut dyn FnMut(Value) -> bool| {
-        super::scanner::scan(config, Some(cancel), None, &mut |d| out(d.value)).map_err(|e| if e.code.is_empty() { "AUTO_CHECK_FAILED".to_string() } else { e.code })
+        super::scanner::scan(config, Some(cancel), None, &mut |d| out(d.value)).map_err(scan_code)
     })
+}
+
+fn scan_code(e: super::error::CError) -> String {
+    if e.code.is_empty() {
+        "AUTO_CHECK_FAILED".to_string()
+    } else {
+        e.code
+    }
 }
 
 pub struct AutoOptions {
     pub service: Arc<dyn AutoService>,
     pub scanner: Arc<Scanner>,
+    /// the checks scan the folders themselves (`scanner` only for a cancelled job's clips), and
+    /// take the clips of unchanged folders from the index (scanner::Light)
+    pub light_checks: bool,
     pub directory: PathBuf,
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
     pub hour_of: Arc<dyn Fn(i64) -> i64 + Send + Sync>,
@@ -344,6 +381,7 @@ impl AutoOptions {
         AutoOptions {
             service,
             scanner,
+            light_checks: false,
             directory,
             now: Arc::new(|| super::jobstore::now_ms() as i64),
             hour_of: Arc::new(|ms| {
@@ -382,6 +420,17 @@ struct Index {
     dirty: bool,
 }
 
+/// What the last whole check of a setup saw, for the next one. In memory only: the first check
+/// after a start looks at every file.
+struct Checked {
+    /// each folder's modified time, by its path below the source folder
+    times: std::collections::HashMap<String, f64>,
+    /// the clips the index did not settle: looked at again, so one to be tried again is
+    again: std::collections::HashSet<String>,
+    /// light checks since every file was looked at
+    light: u32,
+}
+
 struct Inner {
     settings: Value,
     saved: Vec<Value>,
@@ -417,6 +466,8 @@ pub struct Auto {
     o: AutoOptions,
     st: Mutex<Inner>,
     ticking: Mutex<()>,
+    /// by setup key
+    checked: Mutex<std::collections::HashMap<String, Checked>>,
     sweep_abort: Mutex<Option<Arc<AtomicBool>>>,
     /// what kept allocate() from starting a job, for this tick's status.blocked
     in_the_way: Mutex<Option<Value>>,
@@ -451,7 +502,7 @@ impl Auto {
             "activeSource": null, "round": [], "sources": {}, "pending": {}, "active": {},
             "heldManual": [], "handledManual": []
         });
-        Arc::new(Auto { o, st: Mutex::new(Inner { settings: default_settings(), saved: vec![], status, indexes: Default::default(), let_run: vec![], owner_paused: vec![], owner_cancelled: vec![], unsure: vec![], all_unsure: false, listed: false, resume_errors: Default::default(), devices_taken: vec![], seen: Default::default(), stuck_since: Default::default(), timer: None }), ticking: Mutex::new(()), sweep_abort: Mutex::new(None), in_the_way: Mutex::new(None), checks: Default::default(), writing: Mutex::new(()), state_write: Mutex::new(()), unsaved: AtomicBool::new(false), wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())) })
+        Arc::new(Auto { o, st: Mutex::new(Inner { settings: default_settings(), saved: vec![], status, indexes: Default::default(), let_run: vec![], owner_paused: vec![], owner_cancelled: vec![], unsure: vec![], all_unsure: false, listed: false, resume_errors: Default::default(), devices_taken: vec![], seen: Default::default(), stuck_since: Default::default(), timer: None }), ticking: Mutex::new(()), checked: Default::default(), sweep_abort: Mutex::new(None), in_the_way: Mutex::new(None), checks: Default::default(), writing: Mutex::new(()), state_write: Mutex::new(()), unsaved: AtomicBool::new(false), wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())) })
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -675,7 +726,12 @@ impl Auto {
         let mut new_files = 0;
         let mut held = 0;
         let in_place = config["outputMode"] == "replace";
-        let r = (self.o.scanner)(config, &abort, &mut |d: Value| {
+        let own_scan = self.o.light_checks && !put_aside;
+        // (taken: after a check that fails, the next looks at every file)
+        let last = if own_scan { self.checked.lock().unwrap_or_else(|p| p.into_inner()).remove(&key) } else { None };
+        let last = last.filter(|c| !copies_due && c.light < LIGHT_CHECKS);
+        let mut again = std::collections::HashSet::new();
+        let mut found = |d: Value| {
             if copies_due {
                 match self.copy_missed(&key, config, &d) {
                     Some(true) => {
@@ -690,6 +746,9 @@ impl Auto {
             }
             if self.known(&key, &d, config) {
                 return true;
+            }
+            if own_scan {
+                again.insert(d["relativePath"].as_str().unwrap_or("").to_string());
             }
             if self.o.hold_discovered.as_ref().is_some_and(|h| h(config, &d)) {
                 if d["kind"] != "asset" {
@@ -725,7 +784,25 @@ impl Auto {
             }
             new_files += 1;
             true
-        });
+        };
+        let (r, times) = if own_scan {
+            let time = (self.o.now)() as f64;
+            let known = |rel: &str| {
+                if last.as_ref().is_none_or(|c| c.again.contains(rel)) {
+                    return None;
+                }
+                let s = self.lock();
+                let ix = s.indexes.get(&key)?;
+                let e = ix.stopped.get(rel).or_else(|| ix.files.get(rel)).or_else(|| ix.gave_up.get(rel))?;
+                let settled = e[0].is_u64() && e[1].as_f64().is_some_and(|at| time - at > RECENT_MS);
+                settled.then(|| (e[0].clone(), e[1].clone()))
+            };
+            let light = super::scanner::Light { times: last.as_ref().map(|c| &c.times), known: &known, now: Default::default() };
+            let r = super::scanner::scan_light(config, Some(&abort), &light, &mut |d| found(d.value)).map_err(scan_code);
+            (r, light.now.into_inner())
+        } else {
+            ((self.o.scanner)(config, &abort, &mut found), Default::default())
+        };
         {
             let mut a = self.sweep_abort.lock().unwrap();
             if a.as_ref().is_some_and(|x| Arc::ptr_eq(x, &abort)) {
@@ -733,6 +810,10 @@ impl Auto {
             }
         }
         r?;
+        if own_scan && !abort.load(Ordering::SeqCst) {
+            let light = last.map_or(0, |c| c.light + 1);
+            self.checked.lock().unwrap_or_else(|p| p.into_inner()).insert(key.clone(), Checked { times, again, light });
+        }
         if copies_due && !unread && !abort.load(Ordering::SeqCst) {
             if let Some(ix) = self.lock().indexes.get_mut(&key) {
                 ix.copies_due = false;
@@ -1052,7 +1133,15 @@ impl Auto {
         let entries: Vec<(String, Value)> = self.lock().status["active"].as_object().cloned().unwrap_or_default().into_iter().collect();
         for (root, mut entry) in entries {
             let id = entry["jobId"].as_str().unwrap_or("").to_string();
-            let job = self.o.service.get(&id).ok().filter(|j| !j.is_null());
+            // (at its end its clips are read, once)
+            let read = self.o.service.head(&id).and_then(|j| if terminal(&j["state"]) { self.o.service.get(&id) } else { Ok(j) });
+            let job = match read {
+                Ok(j) => Some(j).filter(|j| !j.is_null()),
+                Err(e) if gone(&e) => None,
+                // it could not be read now: it stays for the next tick. Taken off, another job
+                // could start beside it, and its clips would never be recorded
+                Err(_) => continue,
+            };
             if job.as_ref().map_or(true, |j| terminal(&j["state"])) {
                 if let Some(j) = &job {
                     self.record_finished_job(j);
@@ -1165,7 +1254,8 @@ impl Auto {
 
     /// The job is there and not at its end.
     fn still_paused(&self, id: &str) -> bool {
-        self.o.service.get(id).is_ok_and(|j| !j.is_null() && !terminal(&j["state"]))
+        // (one that cannot be read now may well be)
+        self.o.service.head(id).map_or_else(|e| !gone(&e), |j| !j.is_null() && !terminal(&j["state"]))
     }
 
     fn hold_manual_jobs(&self, inside: bool, benchmarking: bool) {
@@ -1371,6 +1461,8 @@ impl Auto {
             }
             s.owner_cancelled.len() != before
         };
+        // (asked for by the owner: the next check looks at every file)
+        self.checked.lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
         self.save_index(&key);
         if noted {
             self.save_state();
@@ -1548,7 +1640,7 @@ impl Auto {
                     // (paused already, and not for the hours: by the owner, so only they resume it, or
                     // without a reason on record: follow_active_jobs resumes it)
                     let by_owner = self.lock().owner_paused.contains(&id);
-                    if entry["pausedForWindow"] != true && (by_owner || self.o.service.get(&id).is_ok_and(|j| j["state"] == "paused")) {
+                    if entry["pausedForWindow"] != true && (by_owner || self.o.service.head(&id).is_ok_and(|j| j["state"] == "paused")) {
                         continue;
                     }
                     if !by_owner {

@@ -6,14 +6,14 @@ import { api, esc, enc, icon, bytes, plural, dayTitle, dayShort, niceTime, CATEG
 import { state, vehicle, setVehicle, vehiclePicker, vehicleById, on } from '../state.js';
 import { go } from '../app.js';
 import { thumbUrl, moveToBin, setProtected } from './footage.js';
-import { decodeTelemetry, at } from '../telemetry.js';
+import { decodeTelemetry, decodeRoute, at } from '../telemetry.js';
 import { createViewerMap } from '/web/viewerMap.js';
 import { createExportPanel } from '/web/exportPanel.js';
 import { createScrubber, attachTimelineTip } from '/web/scrub.js';
 import { createMoments } from '/web/moments.js';
 import { attachViewerExtras, savedPosition } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
-import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, shareAway, whenBack } from '/web/camSync.js';
+import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, shareAway, whenBack, whenSeen } from '/web/camSync.js';
 import { clipOrder, inOrder, wholeDay, missingText } from '/web/playlist.js';
 import { addHoursCss, hourLabel, hourOf, readHour, inHour, clipsOfHour, sameMoment, recordingsOf, hourButtonsHtml, wireHours } from '/web/dayHours.js';
 import { pedalScale } from '/web/pedalScale.js';
@@ -400,12 +400,13 @@ async function player(ctx, v, day, recId) {
   $('#export').onclick = () => xp.toggle();
   // the whole recording's route, a few clips at a time
   async function loadRoute() {
+    await whenSeen($('#vw-map')); // (the day's line is only read once the map is in sight)
     for (let k = 0; k < segs.length && ctx.alive(); k += 4) {
       await Promise.all(segs.slice(k, k + 4).map(async (s) => {
         const p = s.cams.front || Object.values(s.cams)[0];
         try {
-          const res = await fetch(`/api/telemetry?path=${enc(p)}`, { credentials: 'same-origin' });
-          if (res.ok && ctx.alive()) map.addRoute(s.ts, decodeTelemetry(await res.json()));
+          const res = await fetch(`/api/telemetry?path=${enc(p)}&every=8`, { credentials: 'same-origin' });
+          if (res.ok && ctx.alive()) map.addRoute(s.ts, decodeRoute(await res.json()));
         } catch { /* that clip's line is left out */ }
       }));
     }
@@ -416,7 +417,19 @@ async function player(ctx, v, day, recId) {
   const seg = () => segs[st.seg];
   // cameras whose file of this clip can't be played
   const failed = new Set();
-  const masterCam = () => leadCam(seg()?.cams, present, failed);
+  // A phone held sideways shows only the big camera (app.css, the same query):
+  // the others are not loaded (each would be read, sent and decoded for
+  // nothing), but for the one that leads. A clip with `all` set needs every
+  // camera: its loaded ones could not be played.
+  const onlyBig = matchMedia('(orientation: landscape) and (max-height: 540px)');
+  const resting = new Set(); // the cameras of this clip that are not loaded
+  function camsFor(s) {
+    const cams = present.filter((c) => s?.cams[c]);
+    const lead = cams.includes('front') ? 'front' : cams[0];
+    return !st.focus || !onlyBig.matches || s?.all ? cams : cams.filter((c) => c === lead || c === st.focus);
+  }
+  const cantLead = { has: (c) => failed.has(c) || resting.has(c) };
+  const masterCam = () => leadCam(seg()?.cams, present, cantLead);
   const master = () => videos.get(masterCam());
 
   // A clip no camera of which can be opened is skipped while playing (damaged files:
@@ -438,10 +451,33 @@ async function player(ctx, v, day, recId) {
       go(`#/viewer/${enc(v.id)}/${enc(next.id)}?day=${enc(theDay)}&autoplay=1${last ? `&after=${enc(last)}` : ''}`);
     }
   }
+  // a camera comes on screen that is not loaded: it opens where the others are,
+  // under the preview of that second, and tick() starts it with them
+  function addCams() {
+    const m = master();
+    if (!resting.size || !m || waitBack) return;
+    const cams = camsFor(seg()).filter((c) => resting.has(c));
+    if (!cams.length) return;
+    const t = pendingSeek > 0 ? pendingSeek : m.currentTime;
+    for (const c of cams) {
+      const vid = videos.get(c);
+      resting.delete(c);
+      vid.hidden = false;
+      vid.dataset.path = seg().cams[c];
+      vid.src = mediaUrl(seg().cams[c]);
+      vid.playbackRate = st.rate;
+      vid.currentTime = t;
+    }
+    if (st.scrubbing) return; // (the previews are the drag's)
+    scrubber.show([...videos].map(([c, video]) => ({ video, src: seg().cams[c] })), t);
+    scrubber.release([...videos.values()]);
+  }
+  onlyBig.addEventListener('change', addCams);
+  ctx.cleanup(() => onlyBig.removeEventListener('change', addCams));
   // the next clip's cameras load in the leading camera's last seconds
   function followAhead() {
     const next = segs[st.seg + 1];
-    ahead.follow(master(), () => (next ? [...videos.keys()].map((c) => next.cams[c] && mediaUrl(next.cams[c])) : []));
+    ahead.follow(master(), () => camsFor(next).map((c) => mediaUrl(next.cams[c])));
   }
   let waitBack = null; // waiting for a clip the server could not send
   ctx.cleanup(() => waitBack?.());
@@ -455,12 +491,14 @@ async function player(ctx, v, day, recId) {
     st.wantPlay = autoplay;
     // scrub previews of this clip and its neighbours, ready before a drag
     scrubber.warm([segs[st.seg], segs[st.seg + 1], segs[st.seg - 1]].flatMap((x) => (x ? Object.values(x.cams) : [])));
+    const wanted = camsFor(seg());
+    resting.clear();
     for (const [c, vid] of videos) {
       const p = seg().cams[c];
       const note = tiles.get(c).querySelector('.cam-note');
       note.hidden = Boolean(p);
       note.textContent = p ? '' : 'No video from this camera here';
-      if (p) {
+      if (wanted.includes(c)) {
         vid.hidden = false;
         // (a video that failed is loaded again, or it would stay failed)
         if (vid.dataset.path !== p || vid.error) {
@@ -470,6 +508,7 @@ async function player(ctx, v, day, recId) {
         }
         vid.playbackRate = st.rate;
       } else {
+        if (p) resting.add(c);
         failed.delete(c);
         vid.pause();
         vid.removeAttribute('src');
@@ -629,6 +668,7 @@ async function player(ctx, v, day, recId) {
       t.setAttribute('aria-pressed', String(big));
       t.setAttribute('aria-label', `${CAM_WORD[c]} camera. ${big ? 'Tap to show all cameras' : 'Tap to make it big'}`);
     }
+    addCams();
   }
   function updateTime() {
     const m = master();
@@ -710,6 +750,12 @@ async function player(ctx, v, day, recId) {
         pendingSeek = stoppedAt;
         waitBack = whenBack(src, () => { if (ctx.alive() && mine === loadSeq) load(st.seg, resume && pauses === paused, pendingSeek); });
         toast(`${shareAway(src) ? 'The footage share is away' : 'The connection was lost'}. The clip opens again by itself when it is back.`);
+        return;
+      }
+      if (resting.size) {
+        // a camera that was not loaded may still have this minute
+        seg().all = true;
+        load(st.seg, st.playing || st.wantPlay, stoppedAt);
         return;
       }
       pendingSeek = null;

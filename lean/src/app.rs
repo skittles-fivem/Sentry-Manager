@@ -100,6 +100,15 @@ fn next_generation() -> u64 {
     GENERATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
 }
 
+/// Tells the open pages of the end of a scan, however it ends: they show it as "scanning".
+struct ScanEnds(Arc<dyn Ctx>);
+
+impl Drop for ScanEnds {
+    fn drop(&mut self) {
+        self.0.announce("vehicles");
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct VehicleState {
     pub recordings: Arc<Vec<Recording>>,
@@ -305,6 +314,8 @@ impl App {
             e.scanning = true;
             e.clone()
         };
+        self.core.announce("vehicles");
+        let _ends = ScanEnds(self.core.clone());
         // (what is known of another footage source this vehicle had is not this one's)
         let same_source = prev.scanned && prev.root == key;
         let mut lights = prev.light_scans;

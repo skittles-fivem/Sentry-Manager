@@ -312,6 +312,7 @@ export default {
     }
 
     // ---------- clips table ----------
+    let itemsNow = ''; // what the table shows
     function drawItems() {
       const items = snap?.items || [];
       const q = tableF.text.toLowerCase();
@@ -325,7 +326,7 @@ export default {
       const order = { processing: 0, failed: 1, queued: 2, completed: 3, skipped: 4, cancelled: 5 };
       list.sort((a, b) => (order[a.state] ?? 9) - (order[b.state] ?? 9) || String(a.relativePath).localeCompare(String(b.relativePath)));
       $('#enc-items-n').textContent = `${list.length} shown of ${snap?.itemCount || items.length}${snap?.itemsTruncated ? ' (the server sends the newest 256)' : ''}`;
-      $('#enc-items').innerHTML = `<thead><tr><th>clip</th><th>group</th><th>cam</th><th>state</th><th class="r">in</th><th class="r">out</th><th class="r">smaller by</th><th class="r">tries</th></tr></thead><tbody>
+      const html = `<thead><tr><th>clip</th><th>group</th><th>cam</th><th>state</th><th class="r">in</th><th class="r">out</th><th class="r">smaller by</th><th class="r">tries</th></tr></thead><tbody>
         ${list.slice(0, 400).map((i) => {
           const [label, tone] = itemState(i);
           const saved = i.outputBytes && i.sourceBytes && i.kind === 'video' ? (1 - i.outputBytes / i.sourceBytes) * 100 : null;
@@ -334,6 +335,10 @@ export default {
           const whyRow = why ? `<tr class="ist-why"><td colspan="8"><div class="why-box"><span>${esc(why.plain)}</span>${why.detail ? `<code>${esc(why.detail)}</code>` : ''}</div></td></tr>` : '';
           return `<tr class="ist-${esc(i.state)}${why ? ' has-why' : ''}"><td class="mono small ell" title="${esc(i.relativePath)}">${esc(String(i.relativePath || '').split('/').slice(-2).join('/'))}</td><td class="small">${esc(String(i.group || '').replace('Clips', ''))}</td><td class="small">${esc(i.camera || i.assetType || '')}</td><td${why ? ` title="${esc(why.plain)}${why.detail ? `\n${esc(why.detail)}` : ''}"` : ''}>${chip(label, tone)}</td><td class="r num">${bytes(i.sourceBytes)}</td><td class="r num">${i.outputBytes ? bytes(i.outputBytes) : '—'}</td><td class="r num">${saved === null ? '—' : pct(saved, 1)}</td><td class="r num">${i.attempts ?? 0}</td></tr>${whyRow}`;
         }).join('') || `<tr><td colspan="8" class="muted" style="padding:14px">${snap ? 'No clips match.' : problem ? esc(problem) : 'No conversion yet.'}</td></tr>`}</tbody>`;
+      // (a speed update comes twice a second and changes no row: the table is left alone then)
+      if (html === itemsNow) return;
+      itemsNow = html;
+      $('#enc-items').innerHTML = html;
     }
     wireSeg(el, 'ist', (x) => { tableF.state = x; drawItems(); });
     $('#enc-ifilter').addEventListener('input', debounce((e) => { tableF.text = e.target.value; drawItems(); }, 120));

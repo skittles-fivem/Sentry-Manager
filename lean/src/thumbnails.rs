@@ -11,7 +11,8 @@
 //! A frame that is practically black (a garage, the camera waking up) is no picture: later moments
 //! of the clip are tried, and what is still black is kept as the clip's best under a name of its
 //! own (`.dark.jpg`), so it is not made again and the caller can look at another clip. Pictures
-//! cached before this was looked at are looked at the first time they are asked for.
+//! cached before this was looked at are looked at the first time they are asked for. What a look
+//! found is kept beside the pictures (`looked-at.txt`), so each is looked at once, not once a start.
 
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
@@ -172,9 +173,31 @@ const MEASURED: usize = 32 * 18;
 struct Light {
     dark: bool,
     sum: u32,
+    /// found by a look at the picture, not taken for granted: only this is kept over a restart
+    measured: bool,
 }
 
-const LIT: Light = Light { dark: false, sum: u32::MAX };
+const LIT: Light = Light { dark: false, sum: u32::MAX, measured: false };
+
+/// What looks at pictures found, in their folder: a line "<picture> dark|lit <sum>" each, the last
+/// one of a picture counts. (Not a *.jpg: `prune` leaves it alone.)
+const LOOKED_AT: &str = "looked-at.txt";
+
+fn looked_at_line(name: &str, light: &Light) -> String {
+    format!("{name} {} {}\n", if light.dark { "dark" } else { "lit" }, light.sum)
+}
+
+/// A line of LOOKED_AT; None for one cut short (a power cut) or not of this shape.
+fn looked_at(line: &str) -> Option<(&str, Light)> {
+    let mut parts = line.strip_suffix('\n')?.split(' ');
+    let (name, how, sum) = (parts.next()?, parts.next()?, parts.next()?.parse().ok()?);
+    let dark = match how {
+        "dark" => true,
+        "lit" => false,
+        _ => return None,
+    };
+    parts.next().is_none().then_some((name, Light { dark, sum, measured: true }))
+}
 
 /// The light of a picture's grey pixels: dark when 95 of 100 are nearly black (a street at night
 /// has its lamps and lit road; a closed garage has not).
@@ -182,7 +205,7 @@ fn light_in(grey: &[u8]) -> Light {
     let mut by: Vec<u8> = grey.to_vec();
     by.sort_unstable();
     let high = by.get(by.len() * 95 / 100).copied().unwrap_or(0);
-    Light { dark: high < 28, sum: grey.iter().map(|g| *g as u32).sum() }
+    Light { dark: high < 28, sum: grey.iter().map(|g| *g as u32).sum(), measured: true }
 }
 
 /// A clip's picture; `dark`: how much light is in it when it is practically black (only the best
@@ -203,8 +226,8 @@ pub struct Thumbnails {
     busy: Mutex<HashSet<PathBuf>>,
     changed: Condvar,
     slots: Arc<Slots>,
-    /// the light of the pictures looked at since the server started
-    seen: Mutex<HashMap<PathBuf, Light>>,
+    /// the light of the pictures looked at (None: LOOKED_AT is not read yet)
+    seen: Mutex<Option<HashMap<PathBuf, Light>>>,
     /// clips that gave no picture (by their cache file), and when
     failed: Mutex<HashMap<PathBuf, Instant>>,
 }
@@ -260,20 +283,54 @@ impl Thumbnails {
     fn known(&self, out: &Path, dark: &Path) -> Option<Picture> {
         for file in [out, dark] {
             let Some(len) = std::fs::metadata(file).ok().filter(|m| m.is_file() && m.len() > 0).map(|m| m.len()) else { continue };
-            let seen = self.seen.lock().unwrap().get(file).copied();
+            let seen = self.seen.lock().unwrap().get_or_insert_with(|| self.looked_at_before()).get(file).copied();
             let light = seen.or_else(|| (file == out && len >= PLAINLY_LIT).then_some(LIT))?;
             return Some(Picture { file: file.to_path_buf(), dark: light.dark.then_some(light.sum) });
         }
         None
     }
 
-    fn see(&self, file: &Path, light: Light) -> Picture {
-        let mut seen = self.seen.lock().unwrap();
-        // (forgotten now and then: looked at again when asked for)
-        if seen.len() > self.keep {
-            seen.clear();
+    /// What LOOKED_AT has of the pictures still there; written again without the rest when it has more.
+    fn looked_at_before(&self) -> HashMap<PathBuf, Light> {
+        let list = self.dir.join(LOOKED_AT);
+        let (Ok(kept), Ok(entries)) = (std::fs::read(&list), std::fs::read_dir(&self.dir)) else { return HashMap::new() };
+        let there: HashSet<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let text = String::from_utf8_lossy(&kept);
+        let mut seen: HashMap<&str, Light> = HashMap::new();
+        let mut lines = 0;
+        for line in text.split_inclusive('\n') {
+            lines += 1;
+            if let Some((name, light)) = looked_at(line).filter(|(name, _)| there.contains(*name)) {
+                seen.insert(name, light);
+            }
         }
-        seen.insert(file.to_path_buf(), light);
+        if lines != seen.len() {
+            // (one that cannot be written stays as it is: a line lost only costs one more look)
+            let tmp = self.dir.join(format!("{LOOKED_AT}.tmp"));
+            let left: String = seen.iter().map(|(name, light)| looked_at_line(name, light)).collect();
+            if std::fs::write(&tmp, left).and_then(|_| std::fs::rename(&tmp, &list)).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+        seen.into_iter().map(|(name, light)| (self.dir.join(name), light)).collect()
+    }
+
+    fn see(&self, file: &Path, light: Light) -> Picture {
+        use std::io::Write;
+        let mut seen = self.seen.lock().unwrap();
+        let seen = seen.get_or_insert_with(|| self.looked_at_before());
+        // (now and then those of pictures pruned since are forgotten; prune leaves `keep`, and runs
+        // every PRUNE_EVERY)
+        if seen.len() > self.keep + 2 * PRUNE_EVERY {
+            *seen = self.looked_at_before();
+        }
+        let was = seen.insert(file.to_path_buf(), light);
+        if light.measured && was != Some(light) {
+            if let Some(name) = file.file_name().and_then(|n| n.to_str()) {
+                // (not written: looked at again after the next start)
+                let _ = std::fs::OpenOptions::new().append(true).create(true).open(self.dir.join(LOOKED_AT)).and_then(|mut f| f.write_all(looked_at_line(name, &light).as_bytes()));
+            }
+        }
         Picture { file: file.to_path_buf(), dark: light.dark.then_some(light.sum) }
     }
 
@@ -355,7 +412,7 @@ impl Thumbnails {
             best = Some(light);
         } else if has_bytes(dark) {
             let light = self.light_of(dark);
-            return Ok(Some(self.see(dark, Light { dark: true, sum: if light.dark { light.sum } else { 0 } })));
+            return Ok(Some(self.see(dark, Light { dark: true, sum: if light.dark { light.sum } else { 0 }, measured: light.measured })));
         }
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let tmp = PathBuf::from(format!("{}.{}.tmp.jpg", out.to_string_lossy(), std::process::id()));
@@ -405,7 +462,7 @@ impl Thumbnails {
             }
             None => {
                 let _ = std::fs::remove_file(&tmp);
-                self.see(dark, best.unwrap_or(Light { dark: true, sum: 0 }))
+                self.see(dark, best.unwrap_or(Light { dark: true, sum: 0, measured: false }))
             }
         };
         if self.written.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % PRUNE_EVERY == 0 {
@@ -459,11 +516,12 @@ pub(crate) mod fake {
 
     /// An ffmpeg whose frames are black but for the one at `lit` seconds: it writes a JPEG's first
     /// bytes and its light ("K" or "W"), and reads that light back as grey pixels. Each frame made
-    /// is a line of `log`.
+    /// is a line of `log`, each look at a picture one of `log`.looks.
     pub fn ffmpeg_dark(dir: &Path, log: &Path, lit: &str) -> String {
         let body = r#"for a; do last=$a; done
 case " $* " in
 *' rawvideo '*)
+  echo look >> 'LOG.looks'
   while [ "$1" != -i ]; do shift; done
   if grep -q W "$2"; then c='\310'; else c='\002'; fi
   head -c 576 /dev/zero | tr '\000' "$c" > "$last"
@@ -482,6 +540,11 @@ case " $* " in
 esac
 "#;
         script(&dir.join("ffmpeg"), &body.replace("LOG", &log.to_string_lossy()).replace("LIT", lit))
+    }
+
+    /// An ffmpeg that makes black pictures and cannot look at one.
+    pub fn ffmpeg_blind(dir: &Path) -> String {
+        script(&dir.join("ffmpeg"), "for a; do last=$a; done\ncase \" $* \" in *' rawvideo '*) exit 1;; esac\nprintf '\\377\\330K' > \"$last\"\n")
     }
 
     /// An ffprobe that reports a ten-second clip.
@@ -552,6 +615,70 @@ mod tests {
         std::fs::read_to_string(log).unwrap_or_default().lines().map(String::from).collect()
     }
 
+    /// The pictures in a cache folder.
+    fn pictures(dir: &Path) -> usize {
+        std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".jpg")).count()
+    }
+
+    #[test]
+    fn a_picture_is_looked_at_once_and_not_again_after_every_restart() {
+        let (dir, clip, log) = dark_dir("kept");
+        let night = dir.join("b.mp4");
+        std::fs::write(&night, b"a night").unwrap();
+        let looks = || frames(&PathBuf::from(format!("{}.looks", log.display()))).len();
+        let start = |ffmpeg: &str| Thumbnails::new(dir.join("cache"), ffmpeg.to_string(), 1);
+        let lit = start(&fake::ffmpeg_dark(&dir, &log, "20")).picture(&clip).unwrap().unwrap();
+        let ffmpeg = fake::ffmpeg_dark(&dir, &log, "never");
+        let dark = start(&ffmpeg).picture(&night).unwrap().unwrap();
+        assert!(lit.dark.is_none() && dark.dark.is_some());
+        let made = (frames(&log).len(), looks());
+        assert_eq!(made, (5, 5));
+        let list = dir.join("cache").join(LOOKED_AT);
+        let same = |t: &Thumbnails| assert_eq!((t.picture(&clip).unwrap().unwrap(), t.picture(&night).unwrap().unwrap()), (lit.clone(), dark.clone()));
+        same(&start(&ffmpeg));
+        assert_eq!((frames(&log).len(), looks()), made, "nothing runs");
+        // a cache from before the list: one look each, and none after the next start
+        std::fs::remove_file(&list).unwrap();
+        same(&start(&ffmpeg));
+        assert_eq!(looks(), made.1 + 2);
+        same(&start(&ffmpeg));
+        assert_eq!(looks(), made.1 + 2);
+        // its last line cut short: that picture only
+        let text = std::fs::read(&list).unwrap();
+        std::fs::write(&list, &text[..text.len() - 1]).unwrap();
+        same(&start(&ffmpeg));
+        assert_eq!(looks(), made.1 + 3);
+        same(&start(&ffmpeg));
+        assert_eq!(looks(), made.1 + 3);
+        assert_eq!(frames(&log).len(), made.0, "no picture is made again");
+        // the last line of a picture counts, and those of pictures gone are dropped
+        let name = lit.file.file_name().unwrap().to_string_lossy().into_owned();
+        std::fs::write(&list, format!("{name} lit 5\ngone.jpg lit 5\n{name} dark 7\n")).unwrap();
+        assert_eq!(start(&ffmpeg).picture(&clip).unwrap().unwrap().dark, Some(7));
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), format!("{name} dark 7\n"));
+        // pruned: made again, and what it shows now is what is kept
+        std::fs::remove_file(&lit.file).unwrap();
+        let again = start(&ffmpeg).picture(&clip).unwrap().unwrap();
+        assert!(again.dark.is_some() && again.file != lit.file);
+        let made = (frames(&log).len(), looks());
+        assert_eq!(start(&ffmpeg).picture(&clip).unwrap().unwrap(), again);
+        assert_eq!((frames(&log).len(), looks()), made);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_picture_that_could_not_be_looked_at_is_shown_and_looked_at_after_the_next_start() {
+        let (dir, clip, log) = dark_dir("blind");
+        let t = Thumbnails::new(dir.join("cache"), fake::ffmpeg_blind(&dir), 1);
+        let p = t.picture(&clip).unwrap().unwrap();
+        assert_eq!((p.dark, std::fs::read(&p.file).unwrap()), (None, b"\xff\xd8K".to_vec()));
+        assert!(!t.dir.join(LOOKED_AT).exists(), "taken for lit, not kept as such");
+        let t = Thumbnails::new(dir.join("cache"), fake::ffmpeg_dark(&dir, &log, "20"), 1);
+        let p = t.picture(&clip).unwrap().unwrap();
+        assert_eq!((p.dark, std::fs::read(&p.file).unwrap()), (None, b"\xff\xd8W".to_vec()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_black_picture_gives_way_to_a_later_moment_also_one_cached_before() {
         let (dir, clip, log) = dark_dir("later");
@@ -560,14 +687,16 @@ mod tests {
         let out = t.dir.join(format!("{}.jpg", Thumbnails::key(&clip, &std::fs::metadata(&clip).unwrap())));
         assert_eq!(t.picture(&clip).unwrap(), Some(Picture { file: out.clone(), dark: None }));
         assert_eq!(frames(&log), ["1", "20"]);
-        // as an older version cached it: black, replaced when it is asked for
+        // as an older version cached it: black, and no list of what was looked at; replaced when it
+        // is asked for
         std::fs::write(&out, b"\xff\xd8K").unwrap();
+        std::fs::remove_file(t.dir.join(LOOKED_AT)).unwrap();
         let t = Thumbnails::new(dir.join("cache"), ffmpeg, 1);
         assert_eq!(t.picture(&clip).unwrap(), Some(Picture { file: out.clone(), dark: None }));
         assert_eq!(std::fs::read(&out).unwrap(), b"\xff\xd8W");
         assert_eq!(t.for_clip(&clip).unwrap(), Some(out));
         assert_eq!(frames(&log), ["1", "20", "20"], "one look, not one a request");
-        assert_eq!(std::fs::read_dir(&t.dir).unwrap().count(), 1);
+        assert_eq!(pictures(&t.dir), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -582,7 +711,7 @@ mod tests {
                 assert!(p.file.to_string_lossy().ends_with(".dark.jpg") && p.dark.is_some(), "{p:?}");
             }
             assert_eq!(frames(&log), ["1", "20", "40"], "start {start}");
-            assert_eq!(std::fs::read_dir(&t.dir).unwrap().count(), 1);
+            assert_eq!(pictures(&t.dir), 1);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

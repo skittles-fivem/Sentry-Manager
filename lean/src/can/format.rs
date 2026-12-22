@@ -237,6 +237,23 @@ pub fn read_raw_file(file: &Path) -> Option<RawMinute> {
     RawMinute::from_value(read_json_gz(file)?)
 }
 
+/// read_raw_file, or None when none of its logs is `name`. A raw file's `logs` come after all its
+/// frames, so the unzipped text is searched for the name before any of it is parsed.
+pub fn read_raw_naming(file: &Path, name: &str) -> Option<RawMinute> {
+    let text = gunzip(&std::fs::read(file).ok()?)?;
+    let quoted = serde_json::to_string(name).ok()?;
+    if std::str::from_utf8(&text).is_ok_and(|t| !t.contains(quoted.as_str())) {
+        return None;
+    }
+    RawMinute::from_value(serde_json::from_slice(&text).ok()?)
+}
+
+/// Whether the top of a minute file lists its logs and `name` is not one of them (false when that
+/// cannot be told from it: the whole file is read then).
+pub fn head_without(file: &Path, name: &str) -> bool {
+    read_head(file).is_some_and(|h| h.get("logs").and_then(|l| l.as_object()).is_some_and(|l| !l.contains_key(name)))
+}
+
 const HEAD_END: &str = ",\"signals\":";
 
 /// readHead: the top of a minute file without its signals ({ minute, act, trust, logs }), or None.

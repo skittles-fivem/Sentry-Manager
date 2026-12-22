@@ -230,6 +230,15 @@ impl ManagerDb {
         Ok(rows)
     }
 
+    /// How many items a vehicle has in the bin and their bytes, as bin_items would give them (a row
+    /// whose numbers do not fit is left out), without reading their file lists: every page asks.
+    pub fn bin_totals(&self, vehicle: &str) -> DbResult<(u64, u64)> {
+        let c = self.read_lock();
+        let mut q = c.prepare_cached("SELECT COUNT(*), COALESCE(SUM(bytes), 0) FROM bin_items WHERE vehicle_id = ? AND typeof(bytes) = 'integer' AND typeof(trashed_at) = 'integer'")?;
+        let (items, bytes) = q.query_row([vehicle], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+        Ok((items as u64, bytes as u64))
+    }
+
     pub fn bin_item(&self, id: &str) -> DbResult<Option<BinItem>> {
         let c = self.read_lock();
         Ok(one(c.query_row("SELECT * FROM bin_items WHERE id = ?", [id], bin_row))?)
@@ -290,6 +299,16 @@ mod tests {
         db.lock().execute("INSERT INTO bin_items (id, vehicle_id, label, category, bytes, files, trashed_at, reason) VALUES ('odd', 'car', 'odd', 'Recent', 'many', '[]', 2, 'manual')", []).unwrap();
         assert_eq!(db.bin_items(None).unwrap().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["a"]);
         assert_eq!(db.bin_item("odd").unwrap(), None);
+        // the count and the bytes alone say the same, for each vehicle and for one with an empty bin
+        db.add_bin_item(&BinItem { bytes: 7, ..item("b") }).unwrap();
+        db.add_bin_item(&BinItem { bytes: 100, vehicle_id: "van".into(), ..item("c") }).unwrap();
+        db.lock().execute("INSERT INTO bin_items (id, vehicle_id, label, category, bytes, files, trashed_at, reason) VALUES ('undated', 'van', 'x', 'Recent', 9, '[]', 'never', 'manual')", []).unwrap();
+        for (vehicle, want) in [("car", (2, 12)), ("van", (1, 100)), ("none", (0, 0))] {
+            let listed = db.bin_items(Some(vehicle)).unwrap();
+            assert_eq!(db.bin_totals(vehicle).unwrap(), want, "{vehicle}");
+            assert_eq!((listed.len() as u64, listed.iter().map(|i| i.bytes).sum::<u64>()), want, "{vehicle}");
+        }
+        db.remove_bin_item("b").unwrap();
         // clips are protected together or none of them
         db.lock().execute_batch("CREATE TEMP TRIGGER refused BEFORE INSERT ON protected WHEN NEW.rel = 'r3' BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;").unwrap();
         assert!(db.set_protected("car", &["r2".to_string(), "r3".to_string()], true).is_err());
@@ -304,7 +323,7 @@ mod tests {
             broken.push_str(&format!(" CREATE VIEW {t} AS SELECT * FROM gone;"));
         }
         db.lock().execute_batch(&format!("{broken} DROP TABLE gone;")).unwrap();
-        assert!(db.get("x").is_err() && db.protected_set("car").is_err() && db.bin_items(None).is_err() && db.bin_items(Some("car")).is_err() && db.bin_item("a").is_err());
+        assert!(db.get("x").is_err() && db.protected_set("car").is_err() && db.bin_items(None).is_err() && db.bin_items(Some("car")).is_err() && db.bin_totals("car").is_err() && db.bin_item("a").is_err());
         assert!(db.set("x", &json!(2)).is_err() && db.del("x").is_err() && db.set_protected("car", &["r4".to_string()], true).is_err());
         assert!(db.add_bin_item(&item("b")).is_err() && db.remove_bin_item("a").is_err() && db.update_bin_files("a", &[], 0).is_err());
     }

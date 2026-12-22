@@ -69,6 +69,13 @@ export function decodeTelemetry(json) {
   return out.sort((a, b) => a.t - b.t);
 }
 
+/** The records for a clip's line on the map: every 8th and the last (a few points a second draw the same line).
+ * Asked with every=8 the server sends only those, and says so; an older one sends every record. */
+export function decodeRoute(json) {
+  const frames = Array.isArray(json?.frames) ? json.frames : [];
+  return decodeTelemetry({ frames: json?.every === 8 ? frames : frames.filter((_, n) => n % 8 === 0 || n === frames.length - 1) });
+}
+
 // A parked car records nothing: a record further away than this is not of this picture.
 const STALE_MS = 3000;
 /** The record shown at time ms (the last one at or before it); null where the car recorded none. */

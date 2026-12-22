@@ -205,9 +205,27 @@ async function render() {
 window.addEventListener('hashchange', render);
 
 // ---------- live updates ----------
-async function onTopics(topics) {
+// Behind another tab a change is only noted: nobody sees the redraw, and a conversion sends one
+// for every clip. Shown again, the page catches up on all of them in one go. The alerts stay
+// live: the tab's title counts them (updateBadges, on 'notes').
+const missed = new Set();
+async function heard(topics) {
   // every topic for the shared Viewer parts too (web/viewerExtras.js: "Car data in the Viewer")
   window.dispatchEvent(new CustomEvent('sentry:changed', { detail: { topics } }));
+  if (!document.hidden) {
+    await onTopics(topics);
+    return;
+  }
+  for (const t of topics) missed.add(t);
+  if (topics.includes('notifications')) await loadNotes().catch(() => {});
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !missed.size) return;
+  const topics = [...missed];
+  missed.clear(); // (before the redraw: what changes meanwhile is a change of its own)
+  onTopics(topics);
+});
+async function onTopics(topics) {
   const jobs = [];
   if (topics.some((t) => ['vehicles', 'inventory', 'bin'].includes(t))) jobs.push(loadVehicles().catch(() => {}));
   if (topics.includes('notifications')) jobs.push(loadNotes().catch(() => {}));
@@ -225,7 +243,7 @@ function connect() {
     const es = new EventSource('/api/events');
     es.addEventListener('open', () => {
       retry = 1000;
-      if (opened) onTopics(['vehicles', 'inventory', 'notifications', 'bin', 'jobs']);
+      if (opened) heard(['vehicles', 'inventory', 'notifications', 'bin', 'jobs']);
       opened = true;
     });
     es.addEventListener('changed', async (e) => {
@@ -235,7 +253,7 @@ function connect() {
         location.reload();
         return;
       }
-      await onTopics(topics);
+      await heard(topics);
     });
     es.addEventListener('error', () => {
       if (es.readyState !== EventSource.CLOSED) return;

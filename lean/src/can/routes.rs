@@ -337,7 +337,8 @@ impl Can {
                 trust.clone(),
                 Box::new(move |key, name| {
                     if let Some(c) = w.upgrade() {
-                        c.drop_log(key, name);
+                        c.index.remove_log_unsaved(key, name);
+                        c.sync_dropped(key, name);
                     }
                 }),
                 Box::new(move |_| {
@@ -346,6 +347,8 @@ impl Can {
                     }
                 }),
             );
+            let ix = index.clone();
+            prune.dropped = Box::new(move || ix.save_removed());
             let w = me.clone();
             prune.usb_waits = Box::new(move |vid| w.upgrade().is_some_and(|c| super::sentry_usb::archive_unfinished(c.usb.get(vid).as_ref())));
             let prune = Arc::new(prune);
@@ -437,6 +440,8 @@ impl Can {
         let me = self.clone();
         std::thread::spawn(move || {
             me.derive_tombstones();
+            // the index data of logs deleted just before the last stop
+            me.prune.finish_drops();
         });
         // the cheap timers on one thread; the work that reads the share (the prune, with its
         // rescans, and the Sentry USB look) on threads of their own, so a slow rescan or a share
@@ -516,13 +521,7 @@ impl Can {
     pub fn car_now(&self, vid: &str) -> Option<(super::now::Latest, Option<(f64, f64, Option<f64>)>)> {
         let now = util::now_ms();
         let best = self.keys_for(vid).iter().filter_map(|k| super::now::latest_stats(&*self.index, k, true, now)).max_by(|a, b| a.at.total_cmp(&b.at))?;
-        let names: std::collections::HashSet<String> = ["GPSLatitude04F", "GPSLongitude04F", "GPSAccuracy04F"].iter().map(|s| s.to_string()).collect();
-        let got = super::now::NowSource::clip_data(&*self.index, &best.key, best.at - 120_000.0, best.at + 60_000.0, &names);
-        let last = |n: &str| got.get(n).and_then(|p| p.last()).map(|p| p.1).filter(|x| x.is_finite());
-        let place = match (last("GPSLatitude04F"), last("GPSLongitude04F")) {
-            (Some(la), Some(lo)) if la.abs() <= 90.0 && lo.abs() <= 180.0 && (la, lo) != (0.0, 0.0) => Some((la, lo, last("GPSAccuracy04F"))),
-            _ => None,
-        };
+        let place = self.index.place_at(&best.key, best.at);
         Some((best, place))
     }
     pub fn keys_for(&self, vid: &str) -> Vec<String> {
@@ -806,6 +805,10 @@ impl Can {
     /// dropCanLog: a log's data taken out of the index, and the sync told.
     fn drop_log(&self, key: &str, name: &str) {
         self.index.remove_log(key, name);
+        self.sync_dropped(key, name);
+    }
+    /// The sync told that a log's data was taken out of the index.
+    fn sync_dropped(&self, key: &str, name: &str) {
         if let Some(nm) = parse_name(name) {
             self.sync.indexed(key, (nm.started_at - super::index::LOG_BEFORE_MS) as f64, (nm.started_at + super::index::LOG_AFTER_MS) as f64);
         }
@@ -1140,15 +1143,16 @@ impl Can {
     }
 
     fn stamps_of(&self, v: &Car) -> Option<Arc<Vec<String>>> {
-        let scan = self.ctx.scan_of(&v.id)?;
-        let mut st = self.stamps.lock().unwrap();
-        if let Some((g, s)) = st.get(&v.id) {
-            if *g == scan.generation {
+        // (the generation first: the scan is only copied when it is another one)
+        let generation = self.ctx.scan_generation(&v.id)?;
+        if let Some((g, s)) = self.stamps.lock().unwrap().get(&v.id) {
+            if *g == generation {
                 return Some(s.clone());
             }
         }
+        let scan = self.ctx.scan_of(&v.id)?;
         let s = Arc::new(search::clip_stamps(scan.recordings.iter().flat_map(|r| r.clip_rels.iter().map(|x| x.as_str()))));
-        st.insert(v.id.clone(), (scan.generation, s.clone()));
+        self.stamps.lock().unwrap().insert(v.id.clone(), (scan.generation, s.clone()));
         Some(s)
     }
 
@@ -1165,6 +1169,7 @@ impl Can {
         };
         let guard = self.cfg_guard();
         let mut map = self.can_map().map_err(|e| failed(&*self.ctx, &e))?;
+        let was = map.get(&key).cloned();
         match &vid {
             Some(id) => {
                 map.insert(key.clone(), json!(id));
@@ -1173,10 +1178,15 @@ impl Can {
                 map.shift_remove(&key);
             }
         }
+        let changed = map.get(&key) != was.as_ref();
         self.ctx.set_setting("can-vehicles", Value::Object(map.clone())).map_err(|e| failed(&*self.ctx, &e))?;
         drop(guard);
         self.ctx.audit("info", &format!("CAN car {} is {}: {}", key, vid.as_deref().unwrap_or("no vehicle"), req.who.by));
         self.index.kick();
+        // (GET /api/vehicles shows the model its CAN data tells: see car_summary)
+        if changed {
+            self.ctx.announce("vehicles");
+        }
         Ok(ok(json!({ "map": map })))
     }
 
@@ -2346,6 +2356,8 @@ impl Can {
                 if !json::truthy(map.get(key)) {
                     map.insert(key.to_string(), vid);
                     self.ctx.set_setting("can-vehicles", Value::Object(map))?;
+                    // (as in vehicle_map)
+                    self.ctx.announce("vehicles");
                 }
             }
             if !bind {
@@ -2697,6 +2709,7 @@ mod token_tests {
     struct SlowCtx {
         data: PathBuf,
         settings: Mutex<HashMap<String, Value>>,
+        announced: Mutex<Vec<String>>,
     }
     impl CanCtx for SlowCtx {
         fn data_dir(&self) -> PathBuf {
@@ -2711,7 +2724,7 @@ mod token_tests {
             Ok(())
         }
         fn vehicles(&self) -> Vec<Car> {
-            Vec::new()
+            vec![Car { id: "car".into(), name: "Car".into(), timezone: String::new(), root: None, studio_root: None, car: None }]
         }
         fn scan_of(&self, _: &str) -> Option<super::super::ctx::Scan> {
             None
@@ -2719,9 +2732,51 @@ mod token_tests {
         fn rescan(&self, _: &str) -> Result<(), String> {
             Ok(())
         }
-        fn announce(&self, _: &str) {}
+        fn announce(&self, topic: &str) {
+            self.announced.lock().unwrap().push(topic.to_string());
+        }
         fn audit(&self, _: &str, _: &str) {}
         fn log(&self, _: &str, _: &str) {}
+    }
+
+    #[test]
+    fn the_pages_are_told_when_a_key_becomes_another_car() {
+        let data = std::env::temp_dir().join(format!("can-map-told-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let ctx = Arc::new(SlowCtx { data: data.clone(), settings: Mutex::new(HashMap::new()), announced: Mutex::new(Vec::new()) });
+        let token = json!({ "id": "t1", "hash": util::sha256_hex(b"x"), "key": null, "vehicleId": "car", "label": "One", "lastUsedAt": null });
+        ctx.settings.lock().unwrap().insert("can".into(), json!({ "enabled": true, "at": null, "tokens": [token] }));
+        let can = Can::new(ctx.clone());
+        let told = || std::mem::take(&mut *ctx.announced.lock().unwrap()).iter().filter(|t| *t == "vehicles").count();
+        let map = |id: Value| {
+            let req = Req {
+                method: Method::POST,
+                path: "/api/can/vehicle-map".into(),
+                query: HashMap::new(),
+                headers: HeaderMap::new(),
+                body: Bytes::from(json!({ "key": "abcdef123456", "vehicleId": id }).to_string()),
+                remote: "127.0.0.1".into(),
+                local_port: 0,
+                encrypted: true,
+                who: Default::default(),
+                confirmed: true,
+                closed: Arc::new(AtomicBool::new(false)),
+            };
+            assert_eq!(can.handle(&req).unwrap().status().as_u16(), 200);
+        };
+        map(json!("car"));
+        assert_eq!(told(), 1);
+        map(json!("car"));
+        assert_eq!(told(), 0, "the same car again");
+        map(Value::Null);
+        assert_eq!(told(), 1);
+        // a token's first upload makes its key that car's
+        for want in [1, 0] {
+            can.claim("t1", "abcdef123456", true).unwrap();
+            assert_eq!(told(), want);
+        }
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]
@@ -2730,7 +2785,7 @@ mod token_tests {
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
         for round in 0..5 {
-            let ctx = Arc::new(SlowCtx { data: data.join(round.to_string()), settings: Mutex::new(HashMap::new()) });
+            let ctx = Arc::new(SlowCtx { data: data.join(round.to_string()), settings: Mutex::new(HashMap::new()), announced: Mutex::new(Vec::new()) });
             ctx.settings.lock().unwrap().insert(
                 "can".into(),
                 json!({ "enabled": true, "at": null, "tokens": [{ "id": "t1", "hash": util::sha256_hex(b"x"), "key": "abcdef123456", "vehicleId": null, "label": "One", "lastUsedAt": null }] }),

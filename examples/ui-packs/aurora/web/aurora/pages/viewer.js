@@ -12,7 +12,7 @@ import { createScrubber, attachTimelineTip, timeAfter } from '/web/scrub.js';
 import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
-import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, shareAway, whenBack } from '/web/camSync.js';
+import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, shareAway, whenBack, whenSeen } from '/web/camSync.js';
 import { inOrder, clipOrder, indexOfKey, wholeDay, missingText } from '/web/playlist.js';
 import { addHoursCss, hourLabel, readHour, hourOf, clipsOfHour, hoursIn, sameMoment, recordingsOf, hourButtonsHtml, wireHours } from '/web/dayHours.js';
 import '/web/units.js';
@@ -141,6 +141,7 @@ export default {
       // search by place: a clip found there opens at that moment
       onPlaceClip: (x) => go(`#/viewer/${encodeURIComponent(x.vehicle)}/day/${encodeURIComponent(x.day)}?at=${encodeURIComponent(`${x.clip}~${x.second}`)}`)
     });
+    const mapSeen = whenSeen(q('#vw-map')); // (the day's line is only read once the map is in sight)
     // Find moments: the day's hard braking, swerves and top speeds
     const moments = createMoments(q('#vw-moments'), {
       clock: (hms) => wall(hms),
@@ -291,6 +292,7 @@ export default {
       cockpit.style.setProperty('--M', `${M ?? Math.round(F * 0.66)}px`);
       // small tiles get the short codes
       for (const k of CAMS) camEl(k).classList.toggle('small', camEl(k).offsetWidth < 180);
+      addCams(); // (now that they are laid out, their previews have a size)
     }
     // the bottom safe area, measured once by a probe
     const safeProbe = document.createElement('div');
@@ -564,11 +566,34 @@ export default {
 
     // ---------- playback ----------
     function pickMaster() {
-      const c = clips[index];
-      master = CAMS.find((k) => c?.cams[k] && !vids[k].dataset.bad) || null;
+      master = camsHere().find((k) => !vids[k].dataset.bad) || null;
       return master;
     }
-    function camsHere() { return CAMS.filter((k) => clips[index]?.cams[k]); }
+    // With one camera large the others are not on screen: they are not loaded
+    // (each would be read, sent and decoded for nothing), but for the one that
+    // leads. A clip with `all` set needs every camera: its loaded ones could not be played.
+    const resting = new Set(); // the cameras of this clip that are not loaded
+    const recorded = (c) => CAMS.filter((k) => c?.cams[k]);
+    const camsFor = (c) => recorded(c).filter((k, i) => !focus || c.all || i === 0 || k === focus);
+    function camsHere() { return recorded(clips[index]).filter((k) => !resting.has(k)); }
+    // a camera comes on screen that is not loaded: it opens where the others are,
+    // under the preview of that second, and sync() starts it with them
+    function addCams() {
+      if (!resting.size || !master || waitBack) return;
+      const c = clips[index];
+      const cams = camsFor(c).filter((k) => resting.has(k));
+      if (!cams.length) return;
+      const t = now();
+      for (const k of cams) {
+        resting.delete(k);
+        vids[k].src = media(c.cams[k]);
+        vids[k].playbackRate = opts.speed;
+        vids[k].currentTime = t;
+      }
+      if (scrubPos) return; // (the previews are the drag's)
+      scrubber.show(CAMS.map((k) => ({ video: vids[k], src: c.cams[k] })), t);
+      if (pendingAt === null) scrubber.release(CAMS.map((k) => vids[k])); // (else loadClip does)
+    }
 
     // A clip that cannot be opened while the playlist plays is skipped (a
     // damaged file: Tesla leaves one when the car powers down mid-clip), so
@@ -598,6 +623,8 @@ export default {
       wanted = autoplay ? pauses : -1;
       index = Math.max(0, Math.min(clips.length - 1, i));
       const c = clips[index];
+      const load = camsFor(c);
+      resting.clear();
       for (const k of CAMS) {
         const el = vids[k];
         delete el.dataset.bad;
@@ -605,8 +632,14 @@ export default {
         if (c.cams[k]) {
           cam.classList.remove('missing');
           note(k, '');
-          el.src = media(c.cams[k]);
-          el.playbackRate = opts.speed;
+          if (load.includes(k)) {
+            el.src = media(c.cams[k]);
+            el.playbackRate = opts.speed;
+          } else {
+            resting.add(k);
+            el.removeAttribute('src');
+            el.load();
+          }
         } else {
           el.removeAttribute('src');
           el.load();
@@ -639,7 +672,7 @@ export default {
         scrubber.release(CAMS.map((k) => vids[k]));
         // the next clip loads in this one's last seconds (camSync.clipAhead)
         // (the next one then: the playlist can have become another hour's)
-        ahead.follow(vids[master], () => { const next = clips[index + 1]; return next ? CAMS.map((k) => next.cams[k] && media(next.cams[k])) : []; });
+        ahead.follow(vids[master], () => { const next = clips[index + 1]; return camsFor(next).map((k) => media(next.cams[k])); });
         // every camera ready first, so they start as one
         const ready = readyTogether(camsHere().map((k) => vids[k]));
         if (!autoplay) {
@@ -769,7 +802,7 @@ export default {
         drawnMarks = marks;
       }
       const c = clips[index];
-      q('#clipline').textContent = c ? `Clip ${index + 1} of ${clips.length} · ${wall(c.key)} · ${plural(camsHere().length, 'camera')}` : '';
+      q('#clipline').textContent = c ? `Clip ${index + 1} of ${clips.length} · ${wall(c.key)} · ${plural(recorded(c).length, 'camera')}` : '';
       q('#c-prev').disabled = index <= 0;
       q('#c-next').disabled = index >= clips.length - 1;
       paintHud();
@@ -809,6 +842,7 @@ export default {
       const list = clips; // (another hour chosen: that one's own run goes on)
       const left = list.map((_, k) => k);
       const tries = new Map();
+      await mapSeen;
       while (left.length && !dead && clips === list) {
         left.sort((a, b) => Math.abs(a - index) - Math.abs(b - index));
         let failed = false;
@@ -816,11 +850,10 @@ export default {
           const c = list[k];
           if (routed.has(c)) return;
           try {
-            const t = await tele.load(c.cams.front || Object.values(c.cams)[0]);
+            const line = await tele.route(c.cams.front || Object.values(c.cams)[0]);
             if (dead || clips !== list || routed.has(c)) return;
             routed.add(c);
-            // (a whole day: a few points a second draw the same line)
-            if (t) map.addRoute(c.key, t.rec.filter((_, n) => n % 8 === 0 || n === t.rec.length - 1));
+            if (line) map.addRoute(c.key, line);
           } catch {
             failed = true;
             tries.set(k, (tries.get(k) || 0) + 1);
@@ -890,6 +923,12 @@ export default {
         const codec = clips[index]?.codecs[k];
         note(k, `<b>This browser can’t play this video</b><span>${codec ? `${esc(CODEC[codec] || codec)} isn’t supported here.` : 'The format isn’t supported here.'} Try another browser, or convert it in the Encoder.</span><a class="btn sm" href="${esc(el.getAttribute('src'))}" download>${icon('download')} Download</a>`);
         if (!waitBack && camsHere().every((c) => vids[c].dataset.bad)) {
+          if (resting.size) {
+            // a camera that was not loaded may still have this minute
+            clips[index].all = true;
+            loadClip(index, stoppedAt, playing || wanted === pauses);
+            return;
+          }
           pendingAt = null;
           if (playing && skip('the files are damaged or this browser cannot play them.')) return;
           pause();

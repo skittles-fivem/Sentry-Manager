@@ -390,6 +390,16 @@ export function paint(node, html) {
   return true;
 }
 
+/** paint() for a long list that grows at its end: when the new markup only goes on where the old
+ *  ended, the rest is added and what is there stays (its focus, its place, a highlight). */
+export function paintOn(node, html) {
+  const was = painted.get(node);
+  if (!was || was === html || !html.startsWith(was)) return paint(node, html);
+  painted.set(node, html);
+  node.insertAdjacentHTML('beforeend', html.slice(was.length));
+  return true;
+}
+
 // ---------- small shared pieces of markup ----------
 /** A segmented control; wire it with tabs(). */
 export function segs(name, items, current, label) {

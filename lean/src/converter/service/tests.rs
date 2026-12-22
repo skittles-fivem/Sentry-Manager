@@ -270,7 +270,22 @@ fn conversions_as_node_runs_them() {
         let c = open(&rust_base, ffmpeg.to_str().unwrap(), "ffprobe", None);
         let events: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         let e2 = events.clone();
-        c.service.subscribe(Arc::new(move |e: &super::Event| e2.lock().unwrap().push(e["type"].as_str().unwrap_or("").to_string())));
+        let told: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+        let t2 = told.clone();
+        c.service.subscribe(Arc::new(move |e: &super::Event| {
+            e2.lock().unwrap().push(e["type"].as_str().unwrap_or("").to_string());
+            if e["type"] == "item_timing" {
+                t2.lock().unwrap().push((**e).clone());
+            }
+        }));
+        // each original's size and time, by its name
+        let originals: Vec<(String, u64, f64)> = names
+            .iter()
+            .map(|n| {
+                let m = fs::metadata(rust_base.join("footage").join(EVENT).join(n)).unwrap();
+                (n.clone(), m.len(), super::super::jobstore::mtime_ms(&m))
+            })
+            .collect();
         c.start().unwrap();
         // (libx265 on both sides: a hardware encoder's output differs from run to run)
         let mut cfg = config(&rust_base, mode, network, 1);
@@ -279,6 +294,20 @@ fn conversions_as_node_runs_them() {
         let job = c.service.when_idle(&id).unwrap();
         c.shutdown();
         assert_recovered(&rust_base, &job, mode, &names, &before);
+        // each clip is told with its original's size and time when it took its place, never else
+        let told = told.lock().unwrap().clone();
+        assert_eq!(told.len(), names.len(), "{mode} {network}");
+        for t in &told {
+            if mode != "replace" {
+                assert!(t.get("replaced").is_none(), "{t}");
+                continue;
+            }
+            let (_, size, at) = originals.iter().find(|(n, ..)| t["outputPath"].as_str().unwrap().ends_with(n.as_str())).unwrap();
+            assert_eq!(t["sourceBytes"], json!(size), "{t}");
+            assert!((t["replaced"]["mtimeMs"].as_f64().unwrap() - at).abs() < 0.01, "{t}");
+            // (12 frames a second throughout: each stays where it was)
+            assert_eq!(t["replaced"]["sameSeconds"], true, "{t}");
+        }
         let key = |list: Vec<String>| list.into_iter().filter(|t| t != "snapshot" && t != "progress").collect::<Vec<_>>();
         let theirs = crate::reference::answer("converter-jobs", &[], &json!({ "mode": mode, "network": network }));
         assert_eq!(shape(&job), theirs["shape"], "{mode} {network}");

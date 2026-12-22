@@ -196,7 +196,6 @@ async function refresh() {
   ]);
   state.vehicles = v.vehicles || [];
   if (!current()) state.vehicleId = state.vehicles[0]?.id;
-  state.notes = n.notifications || [];
   state.h24 = !!s.appearance?.clock24;
   state.power = s.power || null;
   document.documentElement.classList.toggle('reduce-effects', !!s.appearance?.reduceEffects);
@@ -210,6 +209,11 @@ async function refresh() {
     history.replaceState(null, '', location.hash.split('?')[0]);
     render(true);
   });
+  showNotes(n.notifications || []);
+}
+/** The open alerts, on the bell. */
+function showNotes(notes) {
+  state.notes = notes;
   const bell = document.getElementById('bell'),
     tone = bellTone(state.notes),
     unread = state.notes.filter((n) => !n.readAt).length;
@@ -248,11 +252,31 @@ whatsNewAfterSignIn();
 // that is not the stream (signed out, too many connections, a proxy's 502
 // while the app restarts) closes it for good: it is opened again here, with
 // backoff, and the page catches up once on what was missed.
-function onChanged(topics) {
+// Behind another tab a change is only noted: nobody sees the redraw, and a conversion sends one
+// for every clip. Shown again, the page catches up on all of them in one go. The bell stays live.
+const missed = new Set();
+function heard(topics) {
   if (topics.includes('interface')) {
     location.reload();
     return;
   }
+  if (!document.hidden) {
+    onChanged(topics);
+    return;
+  }
+  for (const t of topics) missed.add(t);
+  if (topics.includes('notifications'))
+    api('/api/notifications?open=1')
+      .then((n) => showNotes(n.notifications || []))
+      .catch(() => {});
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !missed.size) return;
+  const topics = [...missed];
+  missed.clear(); // (before the redraw: what changes meanwhile is a change of its own)
+  onChanged(topics);
+});
+function onChanged(topics) {
   // a share's status changes come as 'vehicles'
   if (topics.some((t) => ['inventory', 'notifications', 'vehicles'].includes(t)))
     refresh()
@@ -273,7 +297,7 @@ function connectEvents() {
   const events = new EventSource('/api/events');
   events.addEventListener('open', () => {
     eventsRetry = 1000;
-    if (eventsOpened) onChanged(['inventory', 'notifications', 'vehicles', 'bin']);
+    if (eventsOpened) heard(['inventory', 'notifications', 'vehicles', 'bin']);
     eventsOpened = true;
   });
   events.addEventListener('error', () => {
@@ -297,7 +321,7 @@ function connectEvents() {
     } catch {
       return;
     }
-    onChanged(topics);
+    heard(topics);
   });
 }
 connectEvents();

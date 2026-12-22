@@ -4,7 +4,7 @@
 
 use super::Area;
 
-pub const ROUTES: [(&str, &str, Area); 146] = [
+pub const ROUTES: [(&str, &str, Area); 147] = [
     ("GET", "/api/system", Area::Ops),
     ("GET", "/api/ui-packs", Area::Ui),
     ("PUT", "/api/ui-packs/active", Area::Ui),
@@ -146,6 +146,8 @@ pub const ROUTES: [(&str, &str, Area); 146] = [
     ("POST", "/api/studio/readFile", Area::Viewer),
     ("POST", "/api/studio/exists", Area::Viewer),
     ("POST", "/api/studio/stat", Area::Viewer),
+    // (added since the Node server: docs/api-contract.md)
+    ("POST", "/api/studio/durations", Area::Viewer),
     ("POST", "/api/studio/thumbnail", Area::Viewer),
     ("POST", "/api/studio/trashFolder", Area::Viewer),
     ("GET", "/api/studio/settings", Area::Viewer),

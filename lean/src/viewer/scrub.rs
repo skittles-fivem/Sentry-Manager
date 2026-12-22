@@ -13,12 +13,13 @@
 use super::ctx::Ctx;
 use super::js;
 use crate::mp4;
+use crate::scanner::FileList;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 pub const COLS: u32 = 10;
@@ -363,6 +364,19 @@ pub struct ScrubFrames {
     failed: Mutex<HashMap<PathBuf, Instant>>,
     /// folders' clip names as listed lately (next_clip_of), by folder
     listings: Mutex<HashMap<PathBuf, Listing>>,
+    /// the scans, for the next clip of a camera without listing its folder (know_scans)
+    scans: OnceLock<Arc<dyn Ctx>>,
+    /// each vehicle's clips by folder and name, while its file list is that one
+    orders: Mutex<HashMap<String, OrderOf>>,
+}
+
+/// The file list the clips were sorted from (held weakly: its place is not reused while this is
+/// kept) and their places in it, by folder and then name.
+type OrderOf = (Weak<FileList>, Arc<Vec<u32>>);
+
+/// a rel's folder and file name
+fn folder_and_name(rel: &str) -> (&str, &str) {
+    rel.rsplit_once('/').unwrap_or(("", rel))
 }
 
 /// The folders whose clip names are kept (a RecentClips folder can hold tens of thousands).
@@ -403,7 +417,13 @@ fn is_clip_name(name: &str) -> Option<String> {
 
 impl ScrubFrames {
     pub fn new(dir: PathBuf, ffmpeg: String, ffprobe: Option<String>, most: impl Fn() -> usize + Send + Sync + 'static) -> Arc<ScrubFrames> {
-        Arc::new(ScrubFrames { dir, ffmpeg, ffprobe, run_limit: TIMEOUT, probe_limit: PROBE_TIMEOUT, most: Box::new(most), q: Mutex::new(Queue::default()), failed: Mutex::default(), listings: Mutex::default() })
+        Arc::new(ScrubFrames { dir, ffmpeg, ffprobe, run_limit: TIMEOUT, probe_limit: PROBE_TIMEOUT, most: Box::new(most), q: Mutex::new(Queue::default()), failed: Mutex::default(), listings: Mutex::default(), scans: OnceLock::new(), orders: Mutex::default() })
+    }
+
+    /// Take the next clip of a camera from the last scan: listing a folder on a network share for
+    /// each clip opened takes long, and the video loads from the same share.
+    pub fn know_scans(&self, ctx: Arc<dyn Ctx>) {
+        let _ = self.scans.set(ctx);
     }
 
     fn prune(&self) {
@@ -429,9 +449,24 @@ impl ScrubFrames {
         if !md.is_file() || md.size() == 0 {
             return None;
         }
-        let m = js::js_round(crate::scanner::ms_of(md.mtime(), md.mtime_nsec()));
-        let key = js::sha1_hex(format!("scrub2\0{}\0{}\0{}", video.to_string_lossy(), md.size(), js::num(m)).as_bytes());
-        Some(self.dir.join(format!("{key}.jpg")))
+        Some(self.cache_path_of(video, md.size(), crate::scanner::ms_of(md.mtime(), md.mtime_nsec())))
+    }
+
+    /// The cache file of a clip of this size and time
+    fn cache_path_of(&self, video: &Path, size: u64, mtime_ms: f64) -> PathBuf {
+        let key = js::sha1_hex(format!("scrub2\0{}\0{}\0{}", video.to_string_lossy(), size, js::num(js::js_round(mtime_ms))).as_bytes());
+        self.dir.join(format!("{key}.jpg"))
+    }
+
+    /// The clip was converted in place: the grid made from the original (of this size and time)
+    /// becomes the converted clip's. It shows the same pictures, and making it again would decode
+    /// every frame, a converted clip having too few keyframes. Whether one was carried over; when
+    /// not, the grid is made as for any clip.
+    pub fn carry_over(&self, video: &Path, old_size: u64, old_mtime_ms: f64) -> bool {
+        let Some(new) = self.cache_path_for(video) else { return false };
+        let old = self.cache_path_of(video, old_size, old_mtime_ms);
+        let made = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.len() > 0);
+        old != new && made(&old) && !made(&new) && std::fs::rename(&old, &new).is_ok()
     }
 
     /// The grid of a clip when it is made already: nothing is made, prepared or touched.
@@ -572,9 +607,48 @@ impl ScrubFrames {
         let cam = is_clip_name(&name)?;
         let suffix = format!("-{cam}.mp4");
         let dir = video.parent()?;
+        if let Some(next) = self.next_scanned(video, dir, &suffix) {
+            return next;
+        }
         let names = self.clip_names(dir)?;
         let from = names.partition_point(|n| *n <= name);
         names[from..].iter().find(|n| n.to_lowercase().ends_with(&suffix)).map(|n| dir.join(n))
+    }
+
+    /// next_clip_of from the last scan's files; None when they do not list the clip itself. (A
+    /// clip added since is missed: this only says what to prepare ahead.)
+    fn next_scanned(&self, video: &Path, dir: &Path, suffix: &str) -> Option<Option<PathBuf>> {
+        let ctx = self.scans.get()?;
+        for v in ctx.vehicles() {
+            // (the clip asked for is a real path)
+            let root = std::fs::canonicalize(&v.root).unwrap_or_else(|_| v.root.clone());
+            let Ok(rel) = video.strip_prefix(&root).or_else(|_| video.strip_prefix(&v.root)) else { continue };
+            let rel = rel.to_string_lossy().into_owned();
+            let Some(files) = ctx.files(&v.id).filter(|f| f.contains_key(&rel)) else { continue };
+            let order = self.order_of(&v.id, &files);
+            let at = |i: u32| folder_and_name(files[i as usize].rel.as_str());
+            let this = folder_and_name(&rel);
+            let from = order.partition_point(|&i| at(i) <= this);
+            let next = order[from..].iter().map(|&i| at(i)).take_while(|c| c.0 == this.0).find(|c| c.1.to_lowercase().ends_with(suffix));
+            return Some(next.map(|c| dir.join(c.1)));
+        }
+        None
+    }
+
+    /// The clips of a file list (is_clip_name) by folder and name: sorted once per list.
+    fn order_of(&self, vid: &str, files: &Arc<FileList>) -> Arc<Vec<u32>> {
+        let mut kept = self.orders.lock().unwrap();
+        if let Some((list, order)) = kept.get(vid) {
+            if std::ptr::eq(list.as_ptr(), Arc::as_ptr(files)) {
+                return order.clone();
+            }
+        }
+        let at = |i: u32| folder_and_name(files[i as usize].rel.as_str());
+        let mut order: Vec<u32> = (0..files.len() as u32).filter(|&i| is_clip_name(at(i).1).is_some()).collect();
+        order.sort_unstable_by(|&a, &b| at(a).cmp(&at(b)));
+        let order = Arc::new(order);
+        kept.insert(vid.to_string(), (Arc::downgrade(files), order.clone()));
+        order
     }
 
     /// A folder's clip names, sorted: as listed before while its stamp is the same, else listed now.
@@ -631,14 +705,14 @@ impl ScrubFrames {
         }
         let target = self.cache_path_for(video)?;
         // (a long line is of clips passed on the timeline: what comes after each of them is not
-        // where the pointer stops)
+        // where the pointer stops; looked for on its own thread, so this answer never waits for it)
         if next && self.q.lock().unwrap().jobs.len() < AHEAD_LINE {
-            if let Some(n) = self.next_clip_of(video) {
-                let me = self.clone();
-                std::thread::spawn(move || {
+            let (me, clip) = (self.clone(), video.to_path_buf());
+            std::thread::spawn(move || {
+                if let Some(n) = me.next_clip_of(&clip) {
                     me.get(&n, false, false, true);
-                });
-            }
+                }
+            });
         }
         if std::fs::metadata(&target).is_ok_and(|m| m.len() > 0) {
             if touch {
@@ -1136,6 +1210,75 @@ mod tests {
         assert_eq!(frames.next_clip_of(&dir.join("2026-10-01_10-00-30-FRONT.mp4")), Some(dir.join("2026-10-01_10-02-00-front.mp4")), "any case");
         assert_eq!(frames.next_clip_of(&dir.join("2026-10-01_09-00-00-back.mp4")), Some(dir.join("2026-10-01_10-01-00-back.mp4")));
         assert!(frames.listings.lock().unwrap().is_empty(), "a folder changed in the last seconds is listed every time");
+    }
+
+    #[test]
+    fn the_next_clip_of_a_scanned_clip_comes_from_the_scan() {
+        let car = testkit::Car::new("scrub-next-scan");
+        let recent = car.root.join("RecentClips");
+        let event = car.root.join("SavedClips/2026-10-01_10-05-00");
+        for d in [&recent, &event] {
+            std::fs::create_dir_all(d).unwrap();
+            for n in ["2026-10-01_10-00-00-front.mp4", "2026-10-01_10-00-00-back.mp4", "2026-10-01_10-01-00-back.mp4", "2026-10-01_10-01-00-FRONT.mp4", "2026-10-01_10-02-00-front.mp4"] {
+                std::fs::write(d.join(n), b"x").unwrap();
+            }
+        }
+        let by_folder = ScrubFrames::new(car.data.join("scrub"), "ffmpeg".into(), None, || 1);
+        let by_scan = ScrubFrames::new(car.data.join("scrub"), "ffmpeg".into(), None, || 1);
+        by_scan.know_scans(car.ctx.clone());
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap();
+        // (not scanned yet: the folder is listed)
+        let first = real(&recent).join("2026-10-01_10-00-00-front.mp4");
+        assert!(by_scan.next_scanned(&first, first.parent().unwrap(), "-front.mp4").is_none());
+        assert!(by_scan.next_clip_of(&first).is_some());
+        car.scan();
+        let mut nexts = 0;
+        for d in [&recent, &event] {
+            for e in std::fs::read_dir(real(d)).unwrap().flatten() {
+                let next = by_scan.next_clip_of(&e.path());
+                assert_eq!(next, by_folder.next_clip_of(&e.path()), "{:?}", e.path());
+                nexts += next.is_some() as usize;
+            }
+        }
+        assert_eq!(nexts, 6, "none after a camera's last clip in a folder");
+        // the folder is not looked at: the scan's next clip is told though it is gone
+        std::fs::remove_file(recent.join("2026-10-01_10-01-00-FRONT.mp4")).unwrap();
+        assert_eq!(by_scan.next_clip_of(&first), Some(real(&recent).join("2026-10-01_10-01-00-FRONT.mp4")));
+        car.scan();
+        assert_eq!(by_scan.next_clip_of(&first), Some(real(&recent).join("2026-10-01_10-02-00-front.mp4")), "another scan, another order");
+        // a clip the scan does not list
+        let added = real(&recent).join("2026-10-01_10-00-30-front.mp4");
+        std::fs::write(&added, b"x").unwrap();
+        assert_eq!(by_scan.next_clip_of(&added), Some(real(&recent).join("2026-10-01_10-02-00-front.mp4")));
+    }
+
+    #[test]
+    fn a_grid_is_carried_over_to_the_converted_clip() {
+        let dir = testkit::tmp("scrub-carry");
+        let log = dir.join("runs.log");
+        let frames = ScrubFrames::new(dir.join("scrub"), script(&dir.join("ffmpeg"), &format!("echo run >> '{}'\nexit 1\n", log.display())), None, || 1);
+        std::fs::create_dir_all(&frames.dir).unwrap();
+        let clip = dir.join("2026-10-01_10-00-00-front.mp4");
+        std::fs::write(&clip, b"the original").unwrap();
+        let old = frames.cache_path_for(&clip).unwrap();
+        let md = std::fs::metadata(&clip).unwrap();
+        let (size, mtime) = (md.size(), crate::scanner::ms_of(md.mtime(), md.mtime_nsec()));
+        assert!(!frames.carry_over(&clip, size, mtime), "still the original, and no grid");
+        std::fs::write(&old, b"grid").unwrap();
+        assert!(!frames.carry_over(&clip, size, mtime), "still the original");
+        std::fs::write(&clip, b"converted").unwrap();
+        assert!(frames.cached(&clip).is_none());
+        assert!(!frames.carry_over(&clip, size + 1, mtime), "the grid is not of such a clip");
+        assert!(frames.carry_over(&clip, size, mtime));
+        let new = frames.cached(&clip).expect("the converted clip's grid");
+        assert_eq!(std::fs::read(&new).unwrap(), b"grid");
+        assert!(!old.exists());
+        assert_eq!(frames.get(&clip, true, false, true), Some(new.clone()));
+        assert!(!log.exists(), "nothing was made");
+        // one the converted clip has already stays
+        std::fs::write(&old, b"older").unwrap();
+        assert!(!frames.carry_over(&clip, size, mtime));
+        assert_eq!(std::fs::read(&new).unwrap(), b"grid");
     }
 
     #[test]

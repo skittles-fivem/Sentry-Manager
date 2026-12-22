@@ -347,12 +347,41 @@ async function renderPage(el, ctx) {
     if (valid()) location.hash = '#/viewer?' + new URLSearchParams(params);
   };
   function recording(r) {
-    return `<div class="recording row">${f.selecting ? `<input type="checkbox" data-rec="${esc(r.id)}" aria-label="Select recording at ${esc(timeLabel(r.start, state.h24))}" ${f.selection.has(r.id) ? 'checked' : ''}>` : ''}<button class="thumb-play recording-thumb" data-play-rec="${esc(r.id)}" aria-label="Play recording"><img alt="" src="${base}/recordings/${encodeURIComponent(r.id)}/thumbnail"><span aria-hidden="true">${icon('play_fill')}</span></button><div class="grow"><b>${esc(timeRange(r.start, r.end || r.start, state.h24))}</b> <span class="tag category-${esc(r.category)}">${r.category === 'Recent' ? 'Driving' : esc(r.category)}</span><p>${r.eventAt ? 'Event at ' + esc(timeLabel(r.eventAt, state.h24)) + ' · ' : ''}<span class="value">${duration(r.minutes)}</span> · <span class="value">${size(r.bytes)}</span>${r.can ? ' · CAN' : ''}${r.protected ? ' · Protected' : ''}</p></div><button class="play-button" data-play-rec="${esc(r.id)}" aria-label="Play recording">${icon('play_fill')}</button><button class="icon-button" data-menu-rec="${esc(r.id)}" aria-label="Recording actions">${icon('more_horiz')}</button></div>`;
+    return `<div class="recording row">${f.selecting ? `<input type="checkbox" data-rec="${esc(r.id)}" aria-label="Select recording at ${esc(timeLabel(r.start, state.h24))}" ${f.selection.has(r.id) ? 'checked' : ''}>` : ''}<button class="thumb-play recording-thumb" data-play-rec="${esc(r.id)}" aria-label="Play recording"><img loading="lazy" alt="" src="${base}/recordings/${encodeURIComponent(r.id)}/thumbnail"><span aria-hidden="true">${icon('play_fill')}</span></button><div class="grow"><b>${esc(timeRange(r.start, r.end || r.start, state.h24))}</b> <span class="tag category-${esc(r.category)}">${r.category === 'Recent' ? 'Driving' : esc(r.category)}</span><p>${r.eventAt ? 'Event at ' + esc(timeLabel(r.eventAt, state.h24)) + ' · ' : ''}<span class="value">${duration(r.minutes)}</span> · <span class="value">${size(r.bytes)}</span>${r.can ? ' · CAN' : ''}${r.protected ? ' · Protected' : ''}</p></div><button class="play-button" data-play-rec="${esc(r.id)}" aria-label="Play recording">${icon('play_fill')}</button><button class="icon-button" data-menu-rec="${esc(r.id)}" aria-label="Recording actions">${icon('more_horiz')}</button></div>`;
   }
-  async function draw() {
+  // A tick changes only what the page keeps itself: the boxes, the count and the buttons, as
+  // draw() below shows them. Nothing is asked of the server for it.
+  function showPicked() {
+    const n = f.selection.count();
+    document
+      .querySelectorAll('.footage-actions .selected-count, .selection-bar .selected-count')
+      .forEach((x) => (x.textContent = `${n.toLocaleString()} selected`));
+    el.querySelectorAll('.selection-bar button').forEach((x) => (x.disabled = !n));
+    el.querySelectorAll('[data-rec]').forEach((x) => (x.checked = f.selection.has(x.dataset.rec)));
+    el.querySelectorAll('[data-day-check]').forEach((x) => {
+      const state = f.selection.dayState(dayIds(x.dataset.dayCheck));
+      x.checked = state === 'all';
+      x.indeterminate = state === 'some';
+      x.dataset.mixed = String(state === 'some');
+    });
+  }
+  /** The recordings a day's box stands for: not those that run on into the next day, if it has others. */
+  function dayIds(day) {
+    const recs = f.dayRecs.get(day) || [],
+      one = ofOneDay(recs).list;
+    return (one.length ? one : recs).map((r) => r.id);
+  }
+  // The days as last read, and what was asked for them. keep: only the selection or an open row
+  // changed, so they are drawn again as they are (a read on its way empties this: it is never lost).
+  let daysRead = null;
+  async function draw(keep = false) {
     const ticket = ++drawSeq;
-    const d = await api(base + '/days?' + params({ limit: 30, offset: f.offset }));
+    const asked = params({ limit: 30, offset: f.offset }).toString();
+    const kept = keep && daysRead?.asked === asked ? daysRead.d : null;
+    if (!kept) daysRead = null;
+    const d = kept || (await api(base + '/days?' + asked));
     if (!valid() || ticket !== drawSeq) return;
+    daysRead = { asked, d };
     const lastOffset = d.total > 0 ? Math.floor((d.total - 1) / 30) * 30 : 0;
     if (f.offset > lastOffset) {
       f.offset = lastOffset;
@@ -368,11 +397,9 @@ async function renderPage(el, ctx) {
     el.innerHTML = `${!v.share?.healthy ? `<div class="card bad">Can't reach your footage share. ${esc(v.share?.lastError || '')}</div>` : ''}<div class="toolbar footage-actions"><a class="index-pill index-desktop" data-index href="#/activity" hidden></a><div class="grow"></div><a class="trips-link" href="#/drives">Trips & map</a>${f.selecting ? `<button data-all>Select all</button><b class="selected-count">${f.selection.count().toLocaleString()} selected</b>` : ''}${admin ? `<button data-select>${f.selecting ? 'Done' : 'Select'}</button>` : ''}</div><div class="toolbar footage-filters"><div class="segments">${['all', 'Recent', 'Sentry', 'Saved', ...(v.inventory?.byCategory?.Other ? ['Other'] : [])].map((k) => `<button data-category="${k}" class="${f.category === k ? 'active' : ''}">${k === 'all' ? 'All' : k === 'Recent' ? 'Driving' : k} <small>${Number(k === 'all' ? v.inventory?.recordings || 0 : v.inventory?.byCategory?.[k]?.recordings || 0).toLocaleString()}</small></button>`).join('')}</div><button data-date>${f.from || f.to ? esc((f.from ? dayLabel(f.from) : 'Any start') + ' – ' + (f.to ? dayLabel(f.to) : 'Any end')) : 'Any date'}</button><select data-prot aria-label="Protected" title="${esc(PROTECTED_HELP)}">${protectedOptions(f.prot)}</select>${f.from || f.to ? '<button data-clear-date aria-label="Clear date range">×</button>' : ''}${pager()}</div><a class="index-pill index-phone" data-index href="#/activity" hidden></a>${driveGone(d.error) ? `<div class="card bad">${esc(d.error)}${admin ? ` <button data-drive-gone>${DRIVE_GONE.button}</button>` : ''}</div>` : ''}${d.days.length ? '' : `<div class="empty">${d.error && !driveGone(d.error) ? esc(d.error) : 'No footage matches these filters.'}</div>`}${d.days
       .map((day) => {
         const recs = f.dayRecs.get(day.day) || [],
-          one = ofOneDay(recs).list,
-          ids = (one.length ? one : recs).map((r) => r.id),
-          selected = f.selection.dayState(ids),
+          selected = f.selection.dayState(dayIds(day.day)),
           limit = f.limits.get(day.day) || 5;
-        return `<article class="card day" data-day="${day.day}"><div class="row day-summary">${f.selecting ? `<input type="checkbox" data-day-check="${day.day}" data-mixed="${selected === 'some'}" ${selected === 'all' ? 'checked' : ''} aria-label="Select ${esc(dayLabel(day.day))}">` : ''}<button class="thumb-play day-thumb" data-play-day="${day.day}" aria-label="Play day"><img alt="" src="${base}/recordings/${encodeURIComponent(day.thumbId)}/thumbnail"><span aria-hidden="true">${icon('play_fill')}</span></button><button class="grow day-toggle" data-expand="${day.day}" aria-expanded="${f.expanded.has(day.day)}"><b>${esc(dayLabel(day.day))}</b><p>${categoryEntries(
+        return `<article class="card day" data-day="${day.day}"><div class="row day-summary">${f.selecting ? `<input type="checkbox" data-day-check="${day.day}" data-mixed="${selected === 'some'}" ${selected === 'all' ? 'checked' : ''} aria-label="Select ${esc(dayLabel(day.day))}">` : ''}<button class="thumb-play day-thumb" data-play-day="${day.day}" aria-label="Play day"><img loading="lazy" alt="" src="${base}/recordings/${encodeURIComponent(day.thumbId)}/thumbnail"><span aria-hidden="true">${icon('play_fill')}</span></button><button class="grow day-toggle" data-expand="${day.day}" aria-expanded="${f.expanded.has(day.day)}"><b>${esc(dayLabel(day.day))}</b><p>${categoryEntries(
           day.byCategory,
         )
           .map(
@@ -407,22 +434,33 @@ async function renderPage(el, ctx) {
         if (await sayDriveGone(v.id, api, confirmDialog)) toast('Looking through the footage again…');
         return;
       }
+      let keep = false; // whether the days read before still answer the page
       if (has('select')) {
         f.selecting = !f.selecting;
         if (!f.selecting) f.selection.clear();
-      } else if (has('all')) await selectRecords(() => allRecords());
-      else if (has('deselect')) f.selection.clear();
-      else if (has('category')) {
+        keep = true;
+      } else if (has('all')) {
+        await selectRecords(() => allRecords());
+        if (valid()) showPicked();
+        return;
+      } else if (has('deselect')) {
+        f.selection.clear();
+        showPicked();
+        return;
+      } else if (has('category')) {
         changeScope(f, { category: b.dataset.category });
       } else if (has('prev')) f.offset = Math.max(0, f.offset - 30);
       else if (has('next')) f.offset += 30;
       else if (has('expand')) {
         if (f.expanded.has(day)) f.expanded.delete(day);
         else f.expanded.add(day);
+        keep = true;
       } else if (has('hours-again')) {
-        // (drawn again below, which asks for them)
-      } else if (has('show-more')) f.limits.set(day, (f.dayRecs.get(day) || []).length);
-      else if (has('date')) {
+        keep = true; // (drawn again below, which asks for them)
+      } else if (has('show-more')) {
+        f.limits.set(day, (f.dayRecs.get(day) || []).length);
+        keep = true;
+      } else if (has('date')) {
         datepicker(b, {
           from: f.from,
           to: f.to,
@@ -462,7 +500,7 @@ async function renderPage(el, ctx) {
                   async () => {
                     f.selecting = true;
                     await selectRecords(() => oneDay(day));
-                    await draw();
+                    await draw(true);
                   },
                 ],
                 ['Protect every recording', () => protect(null, true, day)],
@@ -502,7 +540,7 @@ async function renderPage(el, ctx) {
           ]);
         return;
       } else return;
-      await draw();
+      await draw(keep);
     });
     if (headerActions) headerActions.onclick = el.onclick;
     el.onchange = act(async (e) => {
@@ -512,8 +550,12 @@ async function renderPage(el, ctx) {
         const ids = (await (x.checked ? oneDay : records)(x.dataset.dayCheck)).map((r) => r.id);
         if (!valid() || generation !== f.selection.generation()) return;
         x.checked ? f.selection.add(ids) : f.selection.remove(ids);
+        showPicked();
+        return;
       } else if (x.dataset.rec) {
         x.checked ? f.selection.add([x.dataset.rec]) : f.selection.remove([x.dataset.rec]);
+        showPicked();
+        return;
       } else if (x.dataset.prot !== undefined) {
         changeScope(f, { prot: x.value });
       } else return;
@@ -560,7 +602,7 @@ async function renderPage(el, ctx) {
     f.selecting = true;
     selectRecords(() => oneDay(row.dataset.day))
       .then(() => {
-        return draw();
+        return draw(true);
       })
       .catch((e) => toast(e.message, true));
   });

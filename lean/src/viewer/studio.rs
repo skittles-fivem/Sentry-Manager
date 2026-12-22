@@ -8,13 +8,16 @@
 
 use super::ctx::Ctx;
 use super::js;
+use super::telemetry_api::Limiter;
+use crate::mp4;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// path.resolve of an absolute path: . and .. taken out
@@ -151,22 +154,73 @@ fn converter_part(name: &str) -> bool {
     name.starts_with("TEMP-H265-") || name.starts_with("TEMP-AV1-") || name.starts_with("BACKUP-") || name.find(".sentry-six-").is_some_and(|i| name[i + 12..].ends_with(".partial"))
 }
 
+/// What readDir lists of a folder: a flat RecentClips can hold tens of thousands of clips, and the
+/// Viewer needs only the days there are, then the clips of one.
+pub enum Only {
+    All,
+    /// the files whose name starts with this day
+    Day(String),
+    /// the sub-folders, and the first clip of each day
+    Days,
+}
+
+/// The day of a clip named as the car names it ("2026-01-01_08-00-00-front.mp4").
+fn clip_day(name: &str) -> Option<&str> {
+    let day = name.get(..10).filter(|d| crate::footage::is_day_shape(d))?;
+    (name.as_bytes().get(10) == Some(&b'_') && name.ends_with(".mp4")).then_some(day)
+}
+
 /// readDir: symlinks, the bin and the converter's work files left out
 pub fn read_dir(dir: &Path) -> std::io::Result<Vec<Value>> {
-    let mut out = Vec::new();
-    // (libuv's scandir lists names sorted, byte by byte)
-    let mut list: Vec<std::fs::DirEntry> = std::fs::read_dir(dir)?.collect::<std::io::Result<_>>()?;
-    list.sort_by(|a, b| a.file_name().as_encoded_bytes().cmp(b.file_name().as_encoded_bytes()));
-    for e in list {
+    read_dir_only(dir, &Only::All).map(|(list, _)| list)
+}
+
+/// readDir of what was asked for, and whether the folder holds anything at all (a day without
+/// clips is not an empty folder).
+fn read_dir_only(dir: &Path, only: &Only) -> std::io::Result<(Vec<Value>, bool)> {
+    let mut any = false;
+    let mut kept: Vec<(std::ffi::OsString, String, std::fs::FileType)> = Vec::new();
+    let mut first: HashMap<String, usize> = HashMap::new(); // a day's place in kept
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
         let t = e.file_type()?;
-        let name = e.file_name().to_string_lossy().into_owned();
-        let p = dir.join(&name);
-        if t.is_symlink() || hidden_path(&p) || converter_part(&name) {
+        let raw = e.file_name();
+        let name = raw.to_string_lossy().into_owned();
+        if t.is_symlink() || hidden_path(&dir.join(&name)) || converter_part(&name) {
             continue;
         }
-        out.push(json!({ "name": name, "isDirectory": t.is_dir(), "isFile": t.is_file(), "path": p.to_string_lossy() }));
+        any = true;
+        match only {
+            Only::All => {}
+            Only::Day(day) => {
+                if !t.is_file() || !name.starts_with(day.as_str()) {
+                    continue;
+                }
+            }
+            Only::Days if t.is_dir() => {}
+            Only::Days => {
+                let Some(day) = clip_day(&name).filter(|_| t.is_file()) else { continue };
+                if let Some(i) = first.get(day).copied() {
+                    if raw.as_encoded_bytes() < kept[i].0.as_encoded_bytes() {
+                        kept[i] = (raw, name, t);
+                    }
+                    continue;
+                }
+                first.insert(day.to_string(), kept.len());
+            }
+        }
+        kept.push((raw, name, t));
     }
-    Ok(out)
+    // (libuv's scandir lists names sorted, byte by byte)
+    kept.sort_by(|a, b| a.0.as_encoded_bytes().cmp(b.0.as_encoded_bytes()));
+    let list = kept
+        .into_iter()
+        .map(|(_, name, t)| {
+            let p = dir.join(&name);
+            json!({ "name": name, "isDirectory": t.is_dir(), "isFile": t.is_file(), "path": p.to_string_lossy() })
+        })
+        .collect();
+    Ok((list, any))
 }
 
 pub fn stat(p: &Path) -> Value {
@@ -306,8 +360,14 @@ pub fn read_dir_route(ctx: &dyn Ctx, body: &Value) -> Result<Value, (u16, String
         Err(_) if down() => return Err(away()),
         Err(e) => return Err(e),
     };
-    match read_dir(&real) {
-        Ok(mut list) if !list.is_empty() => {
+    let only = match body.get("day") {
+        None | Some(Value::Null) if body.get("daysOnly") == Some(&json!(true)) => Only::Days,
+        None | Some(Value::Null) => Only::All,
+        Some(Value::String(d)) if crate::footage::is_day_shape(d) => Only::Day(d.clone()),
+        Some(_) => return Err((400, "Give the day as YYYY-MM-DD.".into())),
+    };
+    match read_dir_only(&real, &only) {
+        Ok((mut list, true)) => {
             mark_clock_back(ctx, &real, &mut list);
             Ok(Value::Array(list))
         }
@@ -335,6 +395,102 @@ pub fn stat_route(ctx: &dyn Ctx, body: &Value) -> Value {
         Some(r) if !hidden_path(&r) => stat(&r),
         _ => Value::Null,
     }
+}
+
+/// The most clips one request may ask the length of (web/electronApiShim.js asks for as many).
+const DURATIONS_MOST: usize = 400;
+/// Clip headers read at once, for all requests together: a few small reads each, from a share.
+const DURATIONS_AT_ONCE: usize = 4;
+/// The page waits 30 seconds for its answer: clips not reached before that are null, so it still
+/// gets the lengths there are.
+const DURATIONS_WAIT: Duration = Duration::from_secs(20);
+
+static HEADER_READS: LazyLock<Arc<Limiter>> = LazyLock::new(|| Limiter::new(|| DURATIONS_AT_ONCE));
+
+/// (units a second, length in those units) of an mvhd or mdhd box; None when it does not say.
+fn box_time(p: &[u8]) -> Option<(f64, f64)> {
+    let int = |at: usize, n: usize| p.get(at..at + n).map(|b| b.iter().fold(0u64, |v, x| v << 8 | *x as u64));
+    let (scale, length, unknown) = match *p.first()? {
+        0 => (int(12, 4)?, int(16, 4)?, u32::MAX as u64),
+        1 => (int(20, 4)?, int(24, 8)?, u64::MAX),
+        _ => return None,
+    };
+    (scale > 0 && length > 0 && length != unknown).then_some((scale as f64, length as f64))
+}
+
+/// A clip's length as every browser reports it (video.duration): the movie's own. Browsers differ
+/// in whether they take the movie's, the longest track's or the edit list's, so it is only told
+/// when those are the same but for the movie clock's rounding, and None otherwise: the page then
+/// measures the clip itself.
+fn movie_seconds(tree: &mp4::Tree) -> Option<f64> {
+    let movie_box = match tree.root.find_all(b"mvhd").as_slice() {
+        [one] => *one,
+        _ => return None,
+    };
+    let (scale, length) = box_time(tree.payload(movie_box).ok()?)?;
+    let movie = length / scale;
+    let same = |seconds: f64| (seconds - movie).abs() <= 1.0 / scale + 1e-6;
+    let mut longest = 0f64;
+    for track in tree.root.find_all(b"mdhd") {
+        let (units, length) = box_time(tree.payload(track).ok()?)?;
+        longest = longest.max(length / units);
+    }
+    // (open_tree took only edit lists of one entry from the start, at normal speed)
+    for list in tree.root.find_all(b"elst") {
+        let p = tree.payload(list).ok()?;
+        let width = if *p.first()? == 1 { 8 } else { 4 };
+        let edit = p.get(8..8 + width)?.iter().fold(0u64, |v, x| v << 8 | *x as u64);
+        if edit != 0 && !same(edit as f64 / scale) {
+            return None;
+        }
+    }
+    // (in microseconds, as Chromium counts)
+    same(longest).then(|| (movie.max(longest) * 1e6).round() / 1e6)
+}
+
+/// The length of the clip at a path, from its header alone; None when the path is not allowed or
+/// the length is not certain.
+fn clip_seconds(guard: &Guard, p: &str) -> Option<f64> {
+    let real = guard.resolve(p).filter(|r| !hidden_path(r))?;
+    // (O_NONBLOCK: something that is not a file never keeps the open waiting)
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(real).ok()?;
+    if !f.metadata().ok()?.is_file() || !guard.fd_inside(&f) {
+        return None;
+    }
+    movie_seconds(&mp4::open_tree(&f).ok()?)
+}
+
+/// POST /api/studio/durations: { paths } to { durations }, seconds or null, one for each path in
+/// the order asked.
+pub fn durations_route(ctx: &dyn Ctx, body: &Value) -> Result<Value, (u16, String)> {
+    let none = Vec::new();
+    let paths = body.get("paths").and_then(Value::as_array).unwrap_or(&none);
+    if paths.len() > DURATIONS_MOST {
+        return Err((400, format!("Ask for at most {DURATIONS_MOST} clips at once.")));
+    }
+    let guard = readable(ctx);
+    Ok(json!({ "durations": durations(&guard, paths, Instant::now() + DURATIONS_WAIT) }))
+}
+
+fn durations(guard: &Guard, paths: &[Value], until: Instant) -> Vec<Value> {
+    let next = AtomicUsize::new(0);
+    let out = Mutex::new(vec![Value::Null; paths.len()]);
+    std::thread::scope(|s| {
+        for _ in 0..DURATIONS_AT_ONCE.min(paths.len()) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(p) = paths.get(i) else { break };
+                let _slot = HEADER_READS.take();
+                if Instant::now() >= until {
+                    break;
+                }
+                if let Some(seconds) = p.as_str().and_then(|p| clip_seconds(guard, p)) {
+                    out.lock().unwrap()[i] = json!(seconds);
+                }
+            });
+        }
+    });
+    out.into_inner().unwrap()
 }
 
 pub fn browse(ctx: &dyn Ctx, body: &Value) -> Result<Value, (u16, String)> {
@@ -756,6 +912,93 @@ mod tests {
         assert_eq!(read_file_route(&*car.ctx, &json!({ "path": a })).unwrap(), json!({ "text": "x" }));
         assert_eq!(stat_route(&*car.ctx, &json!({ "path": a }))["size"], json!(1));
         assert_eq!(stat_route(&*car.ctx, &json!({ "path": "/etc/passwd" })), Value::Null);
+    }
+
+    #[test]
+    fn a_folder_can_be_listed_by_its_days_or_for_one_day() {
+        let car = Car::new("readdir-day");
+        let dir = car.root.join("TeslaCam/RecentClips");
+        std::fs::create_dir_all(dir.join("2026-12-10")).unwrap();
+        std::fs::create_dir_all(dir.join("2026-12-12_folder")).unwrap();
+        for name in ["2026-12-12_10-01-00-front.mp4", "2026-12-12_10-00-00-front.mp4", "2026-12-12_10-00-00-back.mp4", "2026-12-12_10-00-00.txt", "2026-12-13_00-00-00-front.mp4", "2026-12-14_00-00-00.txt", "2026-12-15-front.mp4", "other.mp4", "TEMP-H265-2026-12-16_00-00-00-front.mp4"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        std::os::unix::fs::symlink("/etc/hostname", dir.join("2026-12-11_10-00-00-front.mp4")).unwrap();
+        let read = |more: Value| {
+            let mut body = json!({ "path": dir.to_string_lossy() });
+            body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            read_dir_route(&*car.ctx, &body)
+        };
+        let names = |more: Value| read(more).unwrap().as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(json!({ "daysOnly": true })), ["2026-12-10", "2026-12-12_10-00-00-back.mp4", "2026-12-12_folder", "2026-12-13_00-00-00-front.mp4"]);
+        assert_eq!(names(json!({ "day": "2026-12-12" })), ["2026-12-12_10-00-00-back.mp4", "2026-12-12_10-00-00-front.mp4", "2026-12-12_10-00-00.txt", "2026-12-12_10-01-00-front.mp4"]);
+        assert_eq!(names(json!({ "day": null, "daysOnly": false })), names(json!({})));
+        assert_eq!(names(json!({})).len(), 10);
+        // the entries themselves are those of the whole list
+        let whole = read(json!({})).unwrap();
+        for e in read(json!({ "day": "2026-12-12" })).unwrap().as_array().unwrap() {
+            assert!(whole.as_array().unwrap().contains(e), "{e}");
+        }
+        for day in [json!("2026-12"), json!("2026-12-1x"), json!("2026-12-12_10"), json!(""), json!(5)] {
+            assert_eq!(read(json!({ "day": day })).unwrap_err().0, 400, "{day}");
+        }
+        assert_eq!(read_dir_route(&*car.ctx, &json!({ "path": "/etc", "day": "x" })).unwrap_err().0, 403);
+        // a day without clips is none, also while the share is said to be down: the folder was read
+        car.ctx.share_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(read(json!({ "day": "2020-01-01" })), Ok(json!([])));
+    }
+
+    /// A file's bytes with `put` written `at` bytes into the payload of its first box of a type.
+    fn patched(from: &Path, to: &Path, typ: &[u8; 4], at: usize, put: &[u8]) {
+        let mut b = std::fs::read(from).unwrap();
+        let i = b.windows(4).position(|w| w == typ).unwrap() + 4 + at;
+        b[i..i + put.len()].copy_from_slice(put);
+        std::fs::write(to, b).unwrap();
+    }
+
+    #[test]
+    fn clip_lengths_come_from_the_headers_or_are_null() {
+        let car = Car::new("durations");
+        let at = |name: &str| car.root.join("TeslaCam/RecentClips").join(name);
+        let good = at("a-front.mp4");
+        crate::viewer::testkit::drive(&good, &[10.0, 20.0], 37.0, -122.0);
+        let seven = at("b-front.mp4");
+        crate::viewer::testkit::clip(&seven, 4, &[None; 7], 4);
+        // the movie says another length than its track, none at all, or is cut off
+        patched(&good, &at("other.mp4"), b"mvhd", 16, &4000u32.to_be_bytes());
+        patched(&good, &at("rounded.mp4"), b"mvhd", 16, &8001u32.to_be_bytes());
+        patched(&good, &at("none.mp4"), b"mdhd", 16, &0u32.to_be_bytes());
+        patched(&good, &at("unknown.mp4"), b"mvhd", 16, &u32::MAX.to_be_bytes());
+        std::fs::write(at("cut.mp4"), &std::fs::read(&good).unwrap()[..60]).unwrap();
+        std::fs::write(at("c.mp4.binned"), std::fs::read(&good).unwrap()).unwrap();
+        std::os::unix::fs::symlink("/etc", car.root.join("out")).unwrap();
+        let p = |f: PathBuf| json!(f.to_string_lossy());
+        let ask = |paths: Vec<Value>| durations_route(&*car.ctx, &json!({ "paths": paths })).map(|v| v["durations"].clone());
+        let asked = vec![p(good.clone()), p(at("gone.mp4")), p(seven), p(at("other.mp4")), p(at("rounded.mp4")), p(at("none.mp4")), p(at("unknown.mp4")), p(at("cut.mp4")), p(at("c.mp4.binned")), p(car.root.join("out/hostname")), json!("/etc/hostname"), p(car.root.join("TeslaCam")), json!(5), p(good.clone())];
+        // (8 frames of 4 a second, and 7; the last movie is one tick of its clock longer)
+        let want = json!([2.0, null, 1.75, null, 2.00025, null, null, null, null, null, null, null, null, 2.0]);
+        assert_eq!(ask(asked).unwrap(), want);
+        assert_eq!(ask(vec![p(good.clone()); DURATIONS_MOST]).unwrap(), json!(vec![2.0; DURATIONS_MOST]));
+        assert_eq!(ask(vec![p(good.clone()); DURATIONS_MOST + 1]).unwrap_err().0, 400);
+        assert_eq!(durations_route(&*car.ctx, &Value::Null).unwrap(), json!({ "durations": [] }));
+        // no time left: as many answers, none known
+        assert_eq!(durations(&readable(&*car.ctx), &[p(good.clone()), p(good)], Instant::now()), [Value::Null, Value::Null]);
+    }
+
+    #[test]
+    fn the_times_of_both_box_versions_are_read() {
+        let mut v0 = vec![0u8; 24];
+        v0[12..20].copy_from_slice(&[0, 0, 0x27, 0x10, 0, 0, 0x4e, 0x20]);
+        assert_eq!(box_time(&v0), Some((10000.0, 20000.0)));
+        let mut v1 = vec![0u8; 36];
+        v1[0] = 1;
+        v1[20..24].copy_from_slice(&1000u32.to_be_bytes());
+        v1[24..32].copy_from_slice(&60_000u64.to_be_bytes());
+        assert_eq!(box_time(&v1), Some((1000.0, 60000.0)));
+        assert_eq!(box_time(&v1[..30]), None, "cut short");
+        v1[24..32].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(box_time(&v1), None, "not known");
+        assert_eq!(box_time(&[]), None);
     }
 
     #[test]

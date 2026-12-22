@@ -479,6 +479,8 @@ text.tk-hot { fill: #ffb3c2; }
 .track {
   display: grid; grid-template-columns: 44px 26px 46px 72px minmax(160px, 1fr) auto minmax(90px, auto) 168px auto;
   gap: 10px; align-items: center; padding: 6px 12px; border-bottom: 1px solid var(--line-soft);
+  /* a car can have thousands: rows out of sight are not laid out (their height is a guess until then) */
+  content-visibility: auto; contain-intrinsic-size: auto 64px;
 }
 .track:hover { background: rgba(61, 240, 255, 0.05); }
 .track.cur { background: rgba(61, 240, 255, 0.08); box-shadow: inset 3px 0 0 var(--cyan); }
@@ -524,7 +526,7 @@ text.tk-hot { fill: #ffb3c2; }
 /* a narrow track list (the Days column beside it on a mid-size window): two lines a row, the
    time, tags and folder across the whole row on top, codec, length and buttons under them */
 @container tracks (max-width: 860px) {
-  .track { grid-template-columns: 44px 46px 64px minmax(0, 1fr) auto auto; grid-template-areas: "sel play art t t t" "sel play art codec dur acts"; row-gap: 2px; }
+  .track { grid-template-columns: 44px 46px 64px minmax(0, 1fr) auto auto; grid-template-areas: "sel play art t t t" "sel play art codec dur acts"; row-gap: 2px; contain-intrinsic-size: auto 110px; }
   .tk-n, .tk-cams { display: none; }
   .tk-sel { grid-area: sel; }
   .tk-play { grid-area: play; }
@@ -543,7 +545,7 @@ text.tk-hot { fill: #ffb3c2; }
 @media (max-width: 700px) {
   .pl-head { grid-template-columns: 96px minmax(0, 1fr); gap: 12px; padding: 14px; }
   .pl-art { width: 96px; }
-  .track { grid-template-columns: 46px minmax(0, 1fr) auto 44px; grid-template-areas: "play t t sel" "play dur codec codec" "acts acts acts acts"; gap: 4px 10px; padding: 8px 10px; }
+  .track { grid-template-columns: 46px minmax(0, 1fr) auto 44px; grid-template-areas: "play t t sel" "play dur codec codec" "acts acts acts acts"; gap: 4px 10px; padding: 8px 10px; contain-intrinsic-size: auto 150px; }
   .tk-play { grid-area: play; align-self: start; }
   .tk-t { grid-area: t; }
   .tk-sel { grid-area: sel; }

@@ -221,6 +221,16 @@
     return [...new Set([clipDay, wantDay, next])].filter((d) => listed.includes(d) && (d !== next || d === wantDay || startsWithEvent(d)));
   }
 
+  // The day the Viewer opens first when a link names one, so the newest day is
+  // not listed and opened only to be thrown away. Once: a later read of the
+  // folder (after a delete) opens as it does without a link.
+  let linkDayGiven = false;
+  function firstDay(listed, startsWithEvent) {
+    if (linkDayGiven || !listed.length) return null;
+    linkDayGiven = true;
+    return daysToTry(params.get('date'), String(params.get('at') || '').split('~')[0], listed, startsWithEvent)[0] || null;
+  }
+
   const notAvailable = (what) => ({ success: false, error: `${what} is not available in the web version.` });
   const toShell = (msg) => {
     try {
@@ -236,10 +246,10 @@
   // no answer, or the server in trouble (a refusal, such as for a folder that is gone, is an answer)
   const READ_WAITS = [400, 1500];
   const passing = (err) => !err.status || err.status === 429 || err.status >= 500;
-  async function readFolder(dirPath) {
+  async function readFolder(dirPath, only) {
     for (let i = 0; ; i += 1) {
       try {
-        return await post('/api/studio/readDir', { path: dirPath });
+        return await post('/api/studio/readDir', { path: dirPath, day: only?.day, daysOnly: only?.daysOnly });
       } catch (err) {
         // (one that just failed for good: the rest of a day's folders are not each waited for)
         if (!passing(err) || i >= READ_WAITS.length || Date.now() - reads.failedAt < 10000) throw err;
@@ -254,9 +264,12 @@
       window.open(url, '_blank', 'noopener');
       return Promise.resolve();
     },
-    readDir: (dirPath) => {
+    // only: { day } for that day's files, { daysOnly: true } for the folders and
+    // one clip of each day (a flat RecentClips can hold tens of thousands). A
+    // server that does not know them lists everything, so the caller still filters.
+    readDir: (dirPath, only = null) => {
       reads.active++;
-      return readFolder(dirPath).catch((err) => {
+      return readFolder(dirPath, only).catch((err) => {
         reads.error = err;
         if (passing(err)) {
           reads.failed += 1;
@@ -269,6 +282,10 @@
       });
     },
     readsFailed: () => reads.failed,
+    firstDay,
+    // clips' lengths in seconds (null: not known), in the order asked; null when
+    // the server has no such answer
+    clipDurations: (paths) => post('/api/studio/durations', { paths }, { timeoutMs: 30000 }).then((r) => r?.durations || null).catch(() => null),
     readFile: async (filePath) => (await post('/api/studio/readFile', { path: filePath })).text,
     exists: (filePath) => post('/api/studio/exists', { path: filePath }).catch(() => false),
     stat: (filePath) => post('/api/studio/stat', { path: filePath }).catch(() => null),

@@ -6,6 +6,7 @@
 use super::error::{CError, CResult};
 use serde_json::{json, Map, Value};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -124,7 +125,7 @@ pub fn compare_scan_paths(left: &str, right: &str, order: &[&str]) -> Ordering {
     a.len().cmp(&b.len())
 }
 
-/// A clip or event file the scan found.
+/// A clip or event file the scan found (ino 0: not looked at, see [`Light`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Discovered {
     pub value: Value,
@@ -155,6 +156,18 @@ pub struct TidyDir<'a> {
 }
 pub type Tidy<'a> = &'a dyn Fn(&TidyDir) -> bool;
 
+/// What automatic conversion's check already knows (scan_light): in a folder whose modified time
+/// is the one of the last check, a clip that `known` answers for is not looked at.
+pub struct Light<'a> {
+    /// the folders' times at the last whole check, by their path below the source root; None:
+    /// every file is looked at
+    pub times: Option<&'a HashMap<String, f64>>,
+    /// a clip's (sourceBytes, mtimeMs) by its path below the source root; None: look at it
+    pub known: &'a dyn Fn(&str) -> Option<(Value, Value)>,
+    /// the folders' times now, each read before its folder was listed
+    pub now: std::cell::RefCell<HashMap<String, f64>>,
+}
+
 struct Walk<'a> {
     included: Vec<&'static str>,
     order: Vec<&'static str>,
@@ -166,6 +179,7 @@ struct Walk<'a> {
     cancel: Option<&'a AtomicBool>,
     retry: Option<Retry<'a>>,
     tidy: Option<Tidy<'a>>,
+    light: Option<&'a Light<'a>>,
 }
 
 fn vanished(e: &std::io::Error) -> bool {
@@ -240,10 +254,20 @@ impl<'a> Walk<'a> {
         if self.aborted() {
             return Err(cancelled());
         }
+        // (read before the listing: a clip that comes in between changes the time again)
+        let time = self.light.and_then(|_| fs::metadata(dir).ok()).map(|m| super::jobstore::mtime_ms(&m));
         let mut named = match self.listed(dir)? {
             Some(n) => n,
             None => return Ok(true),
         };
+        let mut unchanged = None;
+        if let (Some(light), Some(time)) = (self.light, time) {
+            let key = rel.join("/");
+            if light.times.is_some_and(|t| t.get(&key) == Some(&time)) {
+                unchanged = Some(light);
+            }
+            light.now.borrow_mut().insert(key, time);
+        }
         if let Some(tidy) = self.tidy {
             let found: Vec<super::leftovers::Found> = named
                 .iter()
@@ -324,20 +348,23 @@ impl<'a> Walk<'a> {
             if parsed.is_none() && asset.is_none() {
                 continue;
             }
-            let st = match fs::canonicalize(&child).and_then(|real| {
-                if !same_or_descendant(&self.source_real, &real) {
-                    return Ok(None);
+            let rel_path = child_rel.join("/");
+            let (size, mtime, ino) = match unchanged.and_then(|light| (light.known)(&rel_path)) {
+                Some((size, mtime)) => (size, mtime, 0),
+                None => {
+                    // (the folder's real path was checked before it was listed, and a link put in the
+                    // clip's place is not followed: the clip is in that folder)
+                    let st = match fs::symlink_metadata(&child) {
+                        Ok(st) => st,
+                        Err(e) if vanished(&e) || (dir != self.source_root && denied(&e, dir)) => continue,
+                        Err(e) => return Err(io_err(e)),
+                    };
+                    if !st.is_file() {
+                        continue;
+                    }
+                    (json!(st.len()), super::jobstore::normalize::num(super::jobstore::mtime_ms(&st)), st.ino())
                 }
-                fs::metadata(&child).map(Some)
-            }) {
-                Ok(Some(st)) => st,
-                Ok(None) => continue,
-                Err(e) if vanished(&e) || (dir != self.source_root && denied(&e, dir)) => continue,
-                Err(e) => return Err(io_err(e)),
             };
-            if !st.is_file() {
-                continue;
-            }
             let event_id = match group {
                 Some("SavedClips") | Some("SentryClips") if !group_rel.is_empty() => Value::from(group_rel[0].clone()),
                 _ => Value::Null,
@@ -346,17 +373,17 @@ impl<'a> Walk<'a> {
             item.insert("kind".into(), json!(if parsed.is_some() { "video" } else { "asset" }));
             item.insert("group".into(), group.map(Value::from).unwrap_or(Value::Null));
             item.insert("eventId".into(), event_id);
-            item.insert("relativePath".into(), json!(child_rel.join("/")));
+            item.insert("relativePath".into(), json!(rel_path));
             item.insert("sourcePath".into(), json!(child.to_string_lossy()));
-            item.insert("sourceBytes".into(), json!(st.len()));
-            item.insert("mtimeMs".into(), super::jobstore::normalize::num(super::jobstore::mtime_ms(&st)));
+            item.insert("sourceBytes".into(), size);
+            item.insert("mtimeMs".into(), mtime);
             if let Some((ts, camera)) = parsed {
                 item.insert("timestampKey".into(), json!(ts));
                 item.insert("camera".into(), json!(camera));
             } else {
                 item.insert("assetType".into(), json!(asset.unwrap()));
             }
-            if !out(Discovered { value: Value::Object(item), ino: st.ino() }) {
+            if !out(Discovered { value: Value::Object(item), ino }) {
                 return Ok(false);
             }
         }
@@ -400,6 +427,16 @@ pub fn scan(config: &Value, cancel: Option<&AtomicBool>, retry: Option<Retry>, o
 
 /// scan, with `tidy` shown each folder's BACKUP- names first (replace jobs).
 pub fn scan_tidy(config: &Value, cancel: Option<&AtomicBool>, retry: Option<Retry>, tidy: Option<Tidy>, out: &mut dyn FnMut(Discovered) -> bool) -> CResult<()> {
+    scan_with(config, cancel, retry, tidy, None, out)
+}
+
+/// scan, taking what the last check knows of the clips in unchanged folders ([`Light`]). Such a
+/// clip has no inode number (0).
+pub fn scan_light(config: &Value, cancel: Option<&AtomicBool>, light: &Light, out: &mut dyn FnMut(Discovered) -> bool) -> CResult<()> {
+    scan_with(config, cancel, None, None, Some(light), out)
+}
+
+fn scan_with(config: &Value, cancel: Option<&AtomicBool>, retry: Option<Retry>, tidy: Option<Tidy>, light: Option<&Light>, out: &mut dyn FnMut(Discovered) -> bool) -> CResult<()> {
     let Some(root) = config.get("sourceRoot").and_then(Value::as_str).filter(|s| !s.is_empty()) else { return Err(CError::type_error("sourceRoot is required")) };
     let included: Vec<&'static str> = match config.get("includedGroups") {
         None | Some(Value::Null) => GROUPS.to_vec(),
@@ -434,7 +471,7 @@ pub fn scan_tidy(config: &Value, cancel: Option<&AtomicBool>, retry: Option<Retr
     }
     let dest_abs_inside = destination.as_ref().is_some_and(|(a, _)| same_or_descendant(&source_root, a));
     let dest_real_inside = destination.as_ref().is_some_and(|(_, r)| same_or_descendant(&source_real, r));
-    let w = Walk { included, order, source_root: source_root.clone(), source_real, destination, dest_abs_inside, dest_real_inside, cancel, retry, tidy };
+    let w = Walk { included, order, source_root: source_root.clone(), source_real, destination, dest_abs_inside, dest_real_inside, cancel, retry, tidy, light };
     w.walk(&source_root, &[], root_group, &[], out)?;
     Ok(())
 }
@@ -612,6 +649,42 @@ mod tests {
         }
         assert!(in_system_folder(&format!("#recycle/{clip}")) && in_system_folder("#snapshot/daily/SentryClips/a/b.mp4"));
         assert!(!in_system_folder(clip) && !in_system_folder("clip.mp4"));
+    }
+
+    #[test]
+    fn a_light_scan_looks_only_at_clips_not_known_and_at_every_one_in_a_changed_folder() {
+        let d = crate::converter::testutil::tempdir().unwrap();
+        let root = d.path().join("car");
+        let clip = |ev: &str, n: usize| format!("SentryClips/{ev}/2026-10-20_07-44-1{n}-front.mp4");
+        for rel in [clip("a", 0), clip("a", 1), clip("b", 0)] {
+            fs::create_dir_all(root.join(&rel).parent().unwrap()).unwrap();
+            fs::write(root.join(&rel), b"x").unwrap();
+        }
+        fn look(root: &Path, times: Option<&HashMap<String, f64>>) -> (Vec<(String, u64)>, HashMap<String, f64>) {
+            let known = |rel: &str| (!rel.ends_with("11-front.mp4")).then(|| (json!(77), json!(5)));
+            let light = Light { times, known: &known, now: Default::default() };
+            let mut sizes = Vec::new();
+            scan_light(&json!({ "sourceRoot": root }), None, &light, &mut |c| {
+                sizes.push((c.value["relativePath"].as_str().unwrap().to_string(), c.value["sourceBytes"].as_u64().unwrap()));
+                true
+            })
+            .unwrap();
+            (sizes, light.now.into_inner())
+        }
+        let all = |a0: u64, b0: u64| vec![(clip("a", 0), a0), (clip("a", 1), 1), (clip("b", 0), b0)];
+        let (found, mut times) = look(&root, None);
+        assert_eq!(found, all(1, 1), "every file is looked at");
+        let mut dirs: Vec<&str> = times.keys().map(String::as_str).collect();
+        dirs.sort();
+        assert_eq!(dirs, ["", "SentryClips", "SentryClips/a", "SentryClips/b"]);
+        assert_eq!(look(&root, Some(&times)).0, all(77, 77), "the known ones are not");
+        times.insert("SentryClips/a".into(), 1.0);
+        assert_eq!(look(&root, Some(&times)).0, all(1, 77), "a folder that changed is looked at");
+        // a link put in a clip's place is left out, known or not
+        fs::remove_file(root.join(clip("b", 0))).unwrap();
+        std::os::unix::fs::symlink(root.join(clip("a", 0)), root.join(clip("b", 0))).unwrap();
+        assert_eq!(look(&root, Some(&times)).0.len(), 2);
+        assert_eq!(look(&root, None).0.len(), 2);
     }
 
     #[test]

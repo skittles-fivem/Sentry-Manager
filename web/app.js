@@ -1321,7 +1321,24 @@
         footDays.sayDriveGone(v.id, api, confirmDialog).then((said) => said && toast('Refreshing the inventory…'), (err) => toast(err.message, true));
       };
     }
-    $('sel-clear').onclick = () => { f.selected.clear(); render(); };
+    // Ticking changes only what the page keeps itself: the boxes, the count and the buttons, as
+    // dayCard, recCard and the panel above draw them. Nothing is asked of the server for it.
+    const showPicked = () => {
+      const n = f.selected.size;
+      page.querySelector('.selpanel .count').textContent = `${n} selected`;
+      for (const id of ['sel-trash', 'sel-protect', 'sel-clear']) $(id).disabled = !n;
+      $('sel-unprotect').disabled = !f.data.recordings.some((r) => r.protected && f.selected.has(r.id));
+      page.querySelectorAll('.day').forEach((el) => {
+        const whole = footDays.ofOneDay(f.dayRecs.get(el.dataset.day) || []).list;
+        el.querySelector('[data-select-day]').checked = whole.length > 0 && whole.every((r) => f.selected.has(r.id));
+      });
+      page.querySelectorAll('.rec').forEach((el) => {
+        const on = f.selected.has(el.dataset.id);
+        el.classList.toggle('selected', on);
+        el.querySelector('.rec-top > input').checked = on;
+      });
+    };
+    $('sel-clear').onclick = () => { f.selected.clear(); showPicked(); };
     $('sel-trash').onclick = () => trash(v, [...f.selected]);
     $('sel-protect').onclick = () => protect(v, [...f.selected], true);
     $('sel-unprotect').onclick = () => protect(v, [...f.selected], false);
@@ -1341,6 +1358,7 @@
         const on = e.target.checked;
         try {
           const all = f.dayRecs.get(day) || (await api(`/api/vehicles/${v.id}/recordings?${recQ(day)}`)).recordings;
+          if (current()?.id !== v.id) return; // (another car was picked while the day was read)
           // (never clips of the next day with it)
           const { list, left } = footDays.ofOneDay(all);
           if (on) {
@@ -1350,16 +1368,25 @@
         } catch (err) {
           toast(err.message, true);
         }
-        render();
+        if (seq === renderSeq) showPicked();
+        else if (state.route === 'footage') render(); // (drawn anew while the day was read)
       };
       const again = el.querySelector('[data-day-retry]');
       if (again) again.onclick = () => render();
     });
     page.querySelectorAll('.rec').forEach((el) => {
       const id = el.dataset.id;
-      el.querySelector('input[type=checkbox]').onchange = (e) => { if (e.target.checked) f.selected.add(id); else f.selected.delete(id); render(); };
+      el.querySelector('input[type=checkbox]').onchange = (e) => { if (e.target.checked) f.selected.add(id); else f.selected.delete(id); showPicked(); };
       el.querySelector('[data-play]').onclick = () => play(v, id);
-      el.querySelector('[data-files]').onclick = () => { if (f.expanded.has(id)) f.expanded.delete(id); else f.expanded.add(id); render(); };
+      el.querySelector('[data-files]').onclick = (e) => {
+        const show = !f.expanded.has(id);
+        if (show) f.expanded.add(id); else f.expanded.delete(id);
+        e.currentTarget.textContent = show ? 'Hide files' : 'Show files';
+        document.getElementById(`files-${id}`)?.remove();
+        if (!show) return;
+        el.insertAdjacentHTML('beforeend', filesList(id));
+        loadFiles(v, id);
+      };
       el.querySelector('[data-protect]').onclick = (e) => protect(v, [id], e.currentTarget.dataset.protect !== 'on');
       el.querySelector('[data-trash]')?.addEventListener('click', () => trash(v, [id]));
     });
@@ -1545,7 +1572,7 @@
       : '';
     return `<article class="day${open ? ' open' : ''}" data-day="${esc(d.day)}">
       <div class="day-top">
-        <input type="checkbox" data-select-day aria-label="Select every recording of ${esc(d.day)}"${allSelected ? ' checked' : ''}>
+        <input type="checkbox" id="pick-${esc(d.day)}" data-kept data-select-day aria-label="Select every recording of ${esc(d.day)}"${allSelected ? ' checked' : ''}>
         <div class="day-thumb">${thumb}<span class="count">${plural(d.recordings, 'recording')}</span></div>
         <div class="day-info">
           <span class="date">${esc(dayTitle(d.day))}</span>
@@ -1627,6 +1654,7 @@
     return `<span class="chip blue"><span class="cdot"></span>${e.encoded === e.clips ? `Encoded ${esc(name)}` : `Encoded ${e.encoded}/${e.clips} clips`}</span>`;
   }
 
+  const filesList = (id) => `<ul class="files" id="files-${esc(id)}"><li><span>Loading…</span></li></ul>`;
   function recCard(v, r) {
     const f = state.footage;
     const chip = r.category === 'Saved' ? 'green' : r.category === 'Sentry' ? 'amber' : '';
@@ -1636,7 +1664,7 @@
     const range = r.start && r.end && r.end !== r.start ? ` – ${esc(clockText(r.end.slice(11)))}` : '';
     return `<article class="rec${f.selected.has(r.id) ? ' selected' : ''}" data-id="${esc(r.id)}">
       <div class="rec-top">
-        <input type="checkbox" aria-label="Select ${esc(r.start)}"${f.selected.has(r.id) ? ' checked' : ''}>
+        <input type="checkbox" id="pick-${esc(r.id)}" data-kept aria-label="Select ${esc(r.start)}"${f.selected.has(r.id) ? ' checked' : ''}>
         <div class="thumb">${thumb}</div>
         <div class="rec-info"><span class="when">${esc(r.start ? clockText(r.start) : r.day)}${range}</span>
           <span class="meta"><span class="chip ${chip}">${esc(r.category)}</span>${placeText(r) ? `<span class="chip">${esc(placeText(r))}</span>` : ''}${r.can === true ? `<span class="chip can" title="${CAN_TAG_TITLE}">CAN</span>` : ''}${recEncodedChip(r)}<span>${plural(r.fileCount, 'file')}</span><span>${bytes(r.bytes)}</span>${r.eventAt ? `<span>event ${esc(r.eventAt.slice(11))}</span>` : ''}${r.cameras.length ? `<span>${plural(r.cameras.length, 'camera')}</span>` : ''}${r.protected ? '<span class="chip green">Protected</span>' : ''}</span>
@@ -1645,7 +1673,7 @@
       </div>
       <div class="rec-bottom"><button class="btn${r.protected ? ' green' : ''}" data-protect="${r.protected ? 'on' : 'off'}">${r.protected ? 'Protected · unprotect' : 'Protect recording'}</button>
         ${r.protected ? '' : '<button class="btn ghost" data-trash>Move to trash</button>'}</div>
-      ${f.expanded.has(r.id) ? `<ul class="files" id="files-${esc(r.id)}"><li><span>Loading…</span></li></ul>` : ''}
+      ${f.expanded.has(r.id) ? filesList(r.id) : ''}
     </article>`;
   }
 
@@ -3151,7 +3179,7 @@
     const es = new EventSource('/api/events');
     es.addEventListener('open', () => {
       eventsRetry = 1000;
-      if (eventsOpened) onChanged(['vehicles', 'inventory', 'notifications', 'bin', 'jobs']);
+      if (eventsOpened) heard(['vehicles', 'inventory', 'notifications', 'bin', 'jobs']);
       eventsOpened = true;
     });
     es.addEventListener('error', () => {
@@ -3168,10 +3196,14 @@
     es.addEventListener('changed', (e) => {
       let topics;
       try { topics = JSON.parse(e.data).topics || []; } catch { return; }
-      onChanged(topics);
+      heard(topics);
     });
   }
-  async function onChanged(topics) {
+  // Behind another tab a change is only noted: nobody sees the redraw, and a
+  // conversion sends one for every clip. Shown again, the page catches up on
+  // all of them in one go. The alerts' count stays live.
+  const missed = new Set();
+  async function heard(topics) {
     // the interface was switched (Settings > Interface): its pages, now
     if (topics.includes('interface')) {
       location.reload();
@@ -3179,6 +3211,20 @@
     }
     // every topic for the shared Viewer parts too (web/viewerExtras.js: "Car data in the Viewer")
     window.dispatchEvent(new CustomEvent('sentry:changed', { detail: { topics } }));
+    if (!document.hidden) {
+      await onChanged(topics);
+      return;
+    }
+    for (const t of topics) missed.add(t);
+    if (topics.includes('notifications')) await loadNotes().catch(() => {});
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden || !missed.size) return;
+    const topics = [...missed];
+    missed.clear(); // (before the redraw: what changes meanwhile is a change of its own)
+    onChanged(topics);
+  });
+  async function onChanged(topics) {
     if (topics.includes('vehicles') || topics.includes('inventory') || topics.includes('bin')) await loadVehicles().catch(() => {});
     if (topics.includes('notifications')) await loadNotes().catch(() => {});
     const affects = {

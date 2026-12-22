@@ -250,6 +250,12 @@ fn backup_cleanup_json(job: &str) -> Option<Value> {
     Some(json!({ "removed": c.removed, "restored": c.restored, "binned": c.binned, "kept": c.kept, "unverified": c.unverified, "keptWhy": why }))
 }
 
+/// What a job's snapshot shows that is kept in memory only (its backupCleanup and its clips'
+/// refusal details): it changes without a new revision of the job.
+pub fn memory_facts(job: &str) -> Value {
+    json!([backup_cleanup_json(job), failure_details_of(job)])
+}
+
 impl std::fmt::Display for Fail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.code.as_deref().unwrap_or("ERROR"))

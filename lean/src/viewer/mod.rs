@@ -32,6 +32,7 @@ pub mod work_limits;
 
 use ctx::Ctx;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -50,6 +51,19 @@ pub struct Viewer {
     pub archive: Arc<archive_gap::ArchiveGap>,
     /// CAN Bridge GPS for place tags and drive ends (the CAN index's minute files)
     pub can_gps: recording_place::CanGps,
+}
+
+/// A clip converted in place (Viewer::clip_replaced).
+pub struct ReplacedClip<'a> {
+    pub path: &'a Path,
+    /// the original as it was encoded: its size and time (stat's mtimeMs)
+    pub old_size: u64,
+    pub old_mtime_ms: f64,
+    /// the converted file's size
+    pub new_size: u64,
+    /// every frame and telemetry record verified to be the original's, at the same time: false
+    /// for a clip with frames left out or a lead-in, whose seconds may hold other frames
+    pub same_seconds: bool,
 }
 
 static VIEWER: OnceLock<Arc<Viewer>> = OnceLock::new();
@@ -91,6 +105,7 @@ impl Viewer {
         let speed_index = speed_index::SpeedIndex::new(data.join("speeds"), ctx.clone(), pace.clone(), 100, full);
         let previews = limit("scrubPreviews");
         let scrub = scrub::ScrubFrames::new(data.join("scrub"), ctx.ffmpeg(), ctx.ffprobe(), move || previews() as usize);
+        scrub.know_scans(ctx.clone());
         let (p2, busy2) = (pace.clone(), ctx.clone());
         let prepare = scrub::ScrubPrepare::new(ctx.clone(), scrub.clone(), scrub::ScrubPrepare::days_from_env(), move || !busy2.busy() && !p2.strained() && !p2.viewing());
         let strips = studio::ClipStrips::new(data.join("clip-thumbnails"), ctx.ffmpeg(), ctx.ffprobe().unwrap_or_else(|| "ffprobe".into()), crate::thumbnails::server_slots());
@@ -118,7 +133,7 @@ impl Viewer {
                         let Some(stamp) = w.ctx.scan_stamp(&veh.id) else { continue };
                         if seen.get(&veh.id) != Some(&stamp) {
                             seen.insert(veh.id.clone(), stamp);
-                            w.speed_index.kick();
+                            w.speed_index.scanned(&veh.id);
                             w.prepare.kick();
                             let (a, id) = (w.archive.clone(), veh.id.clone());
                             std::thread::spawn(move || a.check(&id));
@@ -135,6 +150,36 @@ impl Viewer {
             w.speed_index.warm(&ids, 20);
         });
         v
+    }
+
+    /// The converter saved a clip in the place of its original: what was made from the original
+    /// (its timeline preview, its speeds) is kept for it, so neither is read from the share
+    /// again. Anything not as told leaves the clip to be read like a new one. Reads the share a
+    /// little: call it off the converter's own thread.
+    pub fn clip_replaced(&self, c: &ReplacedClip) {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(md) = std::fs::metadata(c.path) else { return };
+        if !md.is_file() || md.len() != c.new_size {
+            return;
+        }
+        let new_mtime = crate::scanner::ms_of(md.mtime(), md.mtime_nsec());
+        let real = std::fs::canonicalize(c.path).unwrap_or_else(|_| c.path.to_path_buf());
+        // (a preview is named by the clip's path: the real one for a clip opened, the vehicle's
+        // folder as it is set for one prepared ahead)
+        let mut paths = vec![c.path.to_path_buf(), real.clone()];
+        for v in self.ctx.vehicles() {
+            let root = std::fs::canonicalize(&v.root).unwrap_or_else(|_| v.root.clone());
+            let Ok(rel) = real.strip_prefix(&root) else { continue };
+            paths.push(v.root.join(rel));
+            if c.same_seconds {
+                self.speed_index.clip_replaced(&v.id, &rel.to_string_lossy(), (c.old_size, c.old_mtime_ms), (c.new_size, new_mtime));
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        for p in &paths {
+            self.scrub.carry_over(p, c.old_size, c.old_mtime_ms);
+        }
     }
 
     /// Footage is playing in the Viewer while this lives: background reading slows to one clip.
@@ -161,6 +206,51 @@ fn thumbnails_at_once(limits: &RwLock<work_limits::Limits>, pace: &pace::Pace) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clip_converted_in_place_keeps_its_preview_and_its_speeds() {
+        let car = testkit::Car::new("viewer-replaced");
+        let (day, rel) = ("2026-10-01", "TeslaCam/RecentClips/2026-10-01_08-00-00-front.mp4");
+        let clip = car.root.join(rel);
+        testkit::drive(&clip, &[10.0, 20.0], 41.88, -87.63);
+        car.scan();
+        let v = Viewer::new(car.ctx.clone());
+        let was = car.ctx.files.lock().unwrap()["v1"].get(rel).cloned().unwrap();
+        v.speed_index.clip(Some("v1"), Some(rel), &clip, was.size, was.mtime_ms);
+        let speeds = v.speed_index.day("v1", day);
+        assert_eq!(speeds, vec![(rel.to_string(), serde_json::json!([10, 20]))]);
+        std::fs::create_dir_all(&v.scrub.dir).unwrap();
+        std::fs::write(v.scrub.cache_path_for(&clip).unwrap(), b"grid").unwrap();
+        // (another file altogether, so what is told of it can only be the original's)
+        testkit::drive(&clip, &[1.0, 2.0, 3.0], 10.0, 10.0);
+        let size = std::fs::metadata(&clip).unwrap().len();
+        let told = |new_size: u64, same_seconds: bool| ReplacedClip { path: &clip, old_size: was.size, old_mtime_ms: was.mtime_ms, new_size, same_seconds };
+        v.clip_replaced(&told(size + 1, true));
+        assert!(v.scrub.cached(&clip).is_none(), "not the file that was told of");
+        v.clip_replaced(&told(size, true));
+        assert_eq!(std::fs::read(v.scrub.cached(&clip).expect("the grid")).unwrap(), b"grid");
+        assert_eq!(v.speed_index.day("v1", day), speeds, "before the next scan");
+        car.scan();
+        assert_eq!(v.speed_index.day("v1", day), speeds, "and after it");
+    }
+
+    #[test]
+    fn a_converted_clip_whose_frames_are_not_all_the_same_is_read_again() {
+        let car = testkit::Car::new("viewer-retimed");
+        let (day, rel) = ("2026-10-01", "TeslaCam/RecentClips/2026-10-01_08-00-00-front.mp4");
+        let clip = car.root.join(rel);
+        testkit::drive(&clip, &[10.0, 20.0], 41.88, -87.63);
+        car.scan();
+        let v = Viewer::new(car.ctx.clone());
+        let was = car.ctx.files.lock().unwrap()["v1"].get(rel).cloned().unwrap();
+        v.speed_index.clip(Some("v1"), Some(rel), &clip, was.size, was.mtime_ms);
+        assert_eq!(v.speed_index.day("v1", day).len(), 1);
+        testkit::drive(&clip, &[1.0, 2.0, 3.0], 10.0, 10.0);
+        let new_size = std::fs::metadata(&clip).unwrap().len();
+        v.clip_replaced(&ReplacedClip { path: &clip, old_size: was.size, old_mtime_ms: was.mtime_ms, new_size, same_seconds: false });
+        car.scan();
+        assert!(v.speed_index.day("v1", day).is_empty());
+    }
 
     #[test]
     fn thumbnails_are_made_one_at_a_time_while_footage_plays() {

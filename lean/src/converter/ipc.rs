@@ -9,7 +9,7 @@
 //!        and `: ping\n\n` every 15 s); it returns false once the client is gone.
 
 use super::contracts;
-use super::ctx::ConverterCtx;
+use super::ctx::{ConverterCtx, ReplacedClip};
 use super::service::{Fail, Listener, SResult, Service};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -67,6 +67,11 @@ pub trait ServiceApi: Send + Sync {
     /// get(id) sanitized for the window (sanitize_snapshot), when the service can do it
     /// without a copy of every clip; None: it cannot (then get is used)
     fn get_sanitized(&self, _id: &str) -> Option<SResult<Result<Value, IpcError>>> {
+        None
+    }
+    /// What get(id) shows that is in no job file, so not in the job's summary (memory_facts of
+    /// the job service). None: not told, and no answer of get is kept
+    fn memory_facts(&self, _id: &str) -> Option<Value> {
         None
     }
     fn list(&self) -> SResult<Vec<Value>>;
@@ -153,6 +158,9 @@ impl ServiceApi for Service {
     }
     fn get_sanitized(&self, id: &str) -> Option<SResult<Result<Value, IpcError>>> {
         Some(Service::get_snap(self, id).map(|s| sanitize_snap(&s)))
+    }
+    fn memory_facts(&self, id: &str) -> Option<Value> {
+        Some(super::service::memory_facts(id))
     }
     fn list(&self) -> SResult<Vec<Value>> {
         Service::list(self)
@@ -676,6 +684,17 @@ pub struct Bridge {
     senders: Arc<Mutex<HashMap<String, Sender>>>,
     vetted: Mutex<HashMap<String, usize>>,
     extras: Arc<Mutex<Extras>>,
+    /// the last answer about a job that has ended (current_job)
+    ended: Mutex<Option<EndedJob>>,
+}
+
+/// A finished job as answered, with what it was made of: the answer stands while both are the same.
+struct EndedJob {
+    /// the job's summary (its revision, state and times among it)
+    summary: Value,
+    /// ServiceApi::memory_facts
+    facts: Value,
+    answer: Value,
 }
 
 /// The snapshot of a job at rest, with why it is (`pause`: Auto::pause_reason), where that is known.
@@ -684,6 +703,19 @@ fn with_pause(auto: Option<&super::auto_convert::Auto>, mut snap: Value) -> Valu
         snap["pause"] = p;
     }
     snap
+}
+
+/// The clip an item_timing event says was converted in place; None for a copy in another folder,
+/// and for anything not told whole.
+fn replaced_clip(event: &Value) -> Option<ReplacedClip> {
+    let was = event.get("replaced")?;
+    Some(ReplacedClip {
+        path: event["outputPath"].as_str()?.to_string(),
+        old_size: event["sourceBytes"].as_u64()?,
+        old_mtime_ms: was["mtimeMs"].as_f64()?,
+        new_size: event["outputBytes"].as_u64().filter(|n| *n > 0)?,
+        same_seconds: was["sameSeconds"] == true,
+    })
 }
 
 /// validateCapabilities(staging.capabilities + destinationContainment)
@@ -702,7 +734,7 @@ pub fn capabilities(staging: &Value) -> Value {
 
 impl Bridge {
     pub fn new(service: Arc<dyn ServiceApi>, ctx: Arc<dyn ConverterCtx>, capabilities: Value) -> Arc<Bridge> {
-        let b = Arc::new(Bridge { service: service.clone(), ctx: ctx.clone(), capabilities, clients: Mutex::new(HashMap::new()), senders: Arc::new(Mutex::new(HashMap::new())), vetted: Mutex::new(HashMap::new()), extras: Default::default() });
+        let b = Arc::new(Bridge { service: service.clone(), ctx: ctx.clone(), capabilities, clients: Mutex::new(HashMap::new()), senders: Arc::new(Mutex::new(HashMap::new())), vetted: Mutex::new(HashMap::new()), extras: Default::default(), ended: Mutex::new(None) });
         let senders = b.senders.clone();
         // (weak: the extras hold the service, which holds this listener)
         let extras = Arc::downgrade(&b.extras);
@@ -712,6 +744,9 @@ impl Bridge {
             if kind == "item_timing" {
                 if let Some(p) = event.get("outputPath").and_then(Value::as_str) {
                     ctx.clip_converted(p);
+                }
+                if let Some(clip) = replaced_clip(event) {
+                    ctx.clip_replaced(&clip);
                 }
             }
             if kind != "snapshot" && kind != "progress" {
@@ -891,9 +926,24 @@ impl Bridge {
         let summaries = self.service.list_summaries()?;
         let Some(chosen) = choose_current(&summaries)? else { return Ok(Value::Null) };
         let id = chosen["id"].as_str().unwrap_or("");
+        // (a job that has ended is read from its whole file: Home Assistant and the pages ask for
+        // it all day, so its answer is kept until the job or what is noted of it changes)
+        let facts = if ACTIVE_STATES.contains(&chosen["state"].as_str().unwrap_or("")) { None } else { self.service.memory_facts(id) };
+        if let Some(facts) = &facts {
+            let kept = self.ended.lock().unwrap_or_else(|p| p.into_inner()).as_ref().filter(|e| e.summary == chosen && e.facts == *facts).map(|e| e.answer.clone());
+            if let Some(answer) = kept {
+                return Ok(self.with_pause(answer));
+            }
+        }
         let got = self.service.get_sanitized(id).unwrap_or_else(|| self.service.get(id).map(|s| sanitize_snapshot(&s)));
         match got {
-            Ok(s) => s.map(|s| self.with_pause(s)),
+            Ok(s) => {
+                let s = s?;
+                if let Some(facts) = facts.filter(|_| s["state"] == chosen["state"] && s["revision"] == chosen["revision"]) {
+                    *self.ended.lock().unwrap_or_else(|p| p.into_inner()) = Some(EndedJob { summary: chosen.clone(), facts, answer: s.clone() });
+                }
+                Ok(self.with_pause(s))
+            }
             Err(_) => Ok(self.with_pause(choose_current(&self.service.list()?)?.unwrap_or(Value::Null))),
         }
     }
@@ -1342,9 +1392,10 @@ mod snap_tests {
 mod tests {
     use super::*;
 
-    /// The stand-in job service of lean/parity/converterBridge.js.
+    /// The stand-in job service of lean/parity/converterBridge.js; then what it notes of its jobs
+    /// in memory (None: not told), and how often a job was read.
     #[derive(Default)]
-    struct Fake(Mutex<(usize, Vec<(String, Value)>)>);
+    struct Fake(Mutex<(usize, Vec<(String, Value)>)>, Mutex<Option<Value>>, std::sync::atomic::AtomicUsize);
 
     impl Fake {
         fn get_(&self, id: &str) -> SResult<Value> {
@@ -1362,7 +1413,11 @@ mod tests {
             Ok(id)
         }
         fn get(&self, id: &str) -> SResult<Value> {
+            self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.get_(id)
+        }
+        fn memory_facts(&self, _id: &str) -> Option<Value> {
+            self.1.lock().unwrap().clone()
         }
         fn list(&self) -> SResult<Vec<Value>> {
             Ok(self.0.lock().unwrap().1.iter().map(|(_, v)| v.clone()).collect())
@@ -1624,6 +1679,49 @@ mod tests {
         assert_eq!(bridge.invoke("pause", Some(json!({ "jobId": "job-1" })), None)["value"]["pause"], why);
         assert_eq!(bridge.invoke("getCurrent", None, None)["value"]["pause"], why);
         assert_eq!(bridge.invoke("getAuto", None, None)["value"]["status"]["paused"], json!({ "job-1": { "why": "owner", "since": 1234, "sourceRoot": "/manual", "automatic": false } }));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn only_a_clip_converted_in_place_is_told_as_replaced() {
+        let mut event = json!({ "type": "item_timing", "outputPath": "/car/a.mp4", "sourceBytes": 1000, "outputBytes": 600 });
+        assert_eq!(replaced_clip(&event), None, "a copy in another folder");
+        event["replaced"] = json!({ "mtimeMs": 5000.25, "sameSeconds": true });
+        let told = ReplacedClip { path: "/car/a.mp4".into(), old_size: 1000, old_mtime_ms: 5000.25, new_size: 600, same_seconds: true };
+        assert_eq!(replaced_clip(&event), Some(told.clone()));
+        event["replaced"] = json!({ "mtimeMs": 5000.25 });
+        assert_eq!(replaced_clip(&event), Some(ReplacedClip { same_seconds: false, ..told }));
+        event["outputBytes"] = json!(0);
+        assert_eq!(replaced_clip(&event), None, "its size is not known");
+    }
+
+    #[test]
+    fn a_finished_job_is_read_once_until_it_or_what_is_noted_of_it_changes() {
+        let base = std::env::temp_dir().join(format!("lean-ended-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let caps = capabilities(&json!({ "separatePublication": "native-atomic", "ownershipCleanup": "atomic-expected-ownership", "replacement": "available" }));
+        let service = Arc::new(Fake::default());
+        let bridge = Bridge::new(service.clone(), Arc::new(Guard(base.clone())), caps);
+        let set = |state: &str, revision: i64| service.0.lock().unwrap().1 = vec![("job-1".into(), json!({ "id": "job-1", "state": state, "revision": revision, "updatedAt": 1234, "config": { "sourceRoot": "/a" }, "items": [] }))];
+        // how many reads two asks take, and the revision answered
+        let ask = || {
+            let before = service.2.load(std::sync::atomic::Ordering::SeqCst);
+            let (a, b) = (bridge.invoke("getCurrent", None, None), bridge.invoke("getCurrent", None, None));
+            assert_eq!(a, b);
+            (service.2.load(std::sync::atomic::Ordering::SeqCst) - before, a["value"]["revision"].as_i64().unwrap())
+        };
+        set("completed", 7);
+        assert_eq!(ask(), (2, 7), "a service that does not tell what it notes: nothing is kept");
+        *service.1.lock().unwrap() = Some(json!([null, {}]));
+        assert_eq!(ask(), (1, 7));
+        *service.1.lock().unwrap() = Some(json!([{ "removed": 1 }, {}]));
+        assert_eq!(ask(), (1, 7), "a tidied name noted");
+        // Retry failed: it runs, then ends again
+        set("encoding", 8);
+        assert_eq!(ask(), (2, 8), "one under way is always read");
+        set("completed", 9);
+        assert_eq!(ask(), (1, 9));
+        assert_eq!(ask(), (0, 9));
         let _ = std::fs::remove_dir_all(&base);
     }
 

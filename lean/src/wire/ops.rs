@@ -43,9 +43,9 @@ pub fn vehicle_info(srv: &Server, id: &str) -> Option<VehicleInfo> {
     });
     // (diagnostics: what manager.db could not give is unknown, not 0; logged once until it can)
     let summary = crate::footage::routes::vehicle_summary(app, &v);
-    let items = app.core.db().bin_items(Some(&v.id));
+    let bin = app.core.db().bin_totals(&v.id);
     let policy = crate::footage::policies::get(app, &v.id);
-    let unread = [summary.as_ref().err().map(|e| e.message.clone()), items.as_ref().err().map(|e| e.to_string()), policy.as_ref().err().map(|e| e.message.clone())].into_iter().flatten().next();
+    let unread = [summary.as_ref().err().map(|e| e.message.clone()), bin.as_ref().err().map(|e| e.to_string()), policy.as_ref().err().map(|e| e.message.clone())].into_iter().flatten().next();
     if app.footage.unread.first(&format!("diagnostics:{}", v.id), unread.is_some()) {
         srv.state.log.warn(format!("Diagnostics of {}: part of what manager.db keeps could not be read: {}", v.id, unread.unwrap_or_default()));
     }
@@ -65,11 +65,11 @@ pub fn vehicle_info(srv: &Server, id: &str) -> Option<VehicleInfo> {
         status,
         footage_bytes: totals.as_ref().and_then(|t| t["bytes"].as_f64()),
         recordings: totals.as_ref().and_then(|t| t["recordings"].as_f64()),
-        bin_bytes: items.as_ref().ok().map(|i| i.iter().map(|x| x.bytes).sum::<u64>() as f64),
+        bin_bytes: bin.as_ref().ok().map(|(_, bytes)| *bytes as f64),
         days_left: summary.as_ref().ok().and_then(|s| s["storage"]["daysLeft"].as_f64()),
         policy: policy.unwrap_or(Value::Null),
         footage_minutes: totals.as_ref().and_then(|t| t["minutes"].as_f64()),
-        bin_items: items.as_ref().ok().map(|i| i.len() as f64),
+        bin_items: bin.as_ref().ok().map(|(items, _)| *items as f64),
     })
 }
 

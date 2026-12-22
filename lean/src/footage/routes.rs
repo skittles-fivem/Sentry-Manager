@@ -13,7 +13,8 @@ use crate::app::App;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// What a route answers.
 pub enum Reply {
@@ -64,42 +65,103 @@ macro_rules! tri {
     };
 }
 
-/// Send the share's events where Node sends them: status to the notifications and the
-/// 'vehicles' topic; a share that becomes healthy settles its Recycle Bin, then is scanned
-/// (the first scan after a start may resume from the catalog).
+/// What the open pages were last told of a share: its status without its times and space, its free
+/// and total bytes, and when.
+struct Told {
+    shown: Value,
+    space: [Option<f64>; 2],
+    at: Instant,
+}
+
+/// Space alone is told once it moved this much, and this long after the last time at the soonest (a
+/// conversion moves it all the time).
+const SPACE_STEP: f64 = (1u64 << 30) as f64;
+const SPACE_EVERY: Duration = Duration::from_secs(300);
+
+/// Whether a share's status is news to the open pages (then it counts as told). A share is checked
+/// every 30 s, and each time they are told, every page loads its vehicles again.
+fn news(told: &mut HashMap<String, Told>, id: &str, status: &Value, now: Instant) -> bool {
+    let space = ["freeBytes", "totalBytes"].map(|k| status[k].as_f64());
+    let mut shown = status.clone();
+    for k in ["checkedAt", "writeCheckedAt", "mountedAt", "freeBytes", "totalBytes"] {
+        shown[k] = Value::Null;
+    }
+    if let Some(t) = told.get(id).filter(|t| t.shown == shown) {
+        let as_known = t.space.iter().zip(&space).all(|(a, b)| a.is_some() == b.is_some());
+        let moved = t.space.iter().zip(&space).any(|(a, b)| a.zip(*b).is_some_and(|(a, b)| (a - b).abs() >= SPACE_STEP));
+        if as_known && (!moved || now.saturating_duration_since(t.at) < SPACE_EVERY) {
+            return false;
+        }
+    }
+    told.insert(id.to_string(), Told { shown, space, at: now });
+    true
+}
+
+/// One part of the Recycle Bin's settling: the open pages are told when it changed something, a
+/// failure is logged. Whether it went through.
+fn settle_bin(app: &App, id: &str, changed: Res<usize>) -> bool {
+    match changed {
+        Ok(n) => {
+            if n > 0 {
+                app.core.announce("bin");
+            }
+            true
+        }
+        Err(e) => {
+            app.core.log("server", Level::Warn, &format!("Recycle Bin check of {id}: {}", e.message));
+            false
+        }
+    }
+}
+
+/// A share became healthy: its Recycle Bin's interrupted moves are settled, its footage is
+/// scanned, and only then is every item of the bin looked up (there can be thousands).
+fn share_back(app: &Arc<App>, id: &str) {
+    // footage mounted read-only has no Recycle Bin to settle: only its scan
+    let read_only = app.vehicles.share(id).is_some_and(|s| s.state().read_only);
+    let settled = !read_only && settle_bin(app, id, bin::settle(app, id).map(|(fixed, adopted)| fixed + adopted));
+    let light = !app.state_of(id).is_some_and(|s| s.scanned);
+    // (a scan that failed changed the vehicle's state too: its error)
+    let _ = app.scan_now(id, light);
+    app.core.announce("inventory");
+    if settled {
+        settle_bin(app, id, bin::check_listed(app, id));
+    }
+}
+
+/// Send the share's events where Node sends them: status to the notifications and, when it is
+/// news, the 'vehicles' topic; a share that becomes healthy settles its Recycle Bin and is
+/// scanned (the first scan after a start may resume from the catalog).
 pub fn wire(app: &Arc<App>) {
     // (what a removed vehicle left behind, in the background)
     let a = app.clone();
     std::thread::spawn(move || a.forget_left_overs());
     let weak = Arc::downgrade(app);
+    let told: Mutex<HashMap<String, Told>> = Mutex::default();
     app.vehicles.on_event(move |e| {
         let Some(app) = weak.upgrade() else { return };
         match e {
-            VehicleEvent::Changed => app.core.announce("vehicles"),
-            VehicleEvent::Status(id) => {
-                if let Some(s) = app.vehicles.share(&id) {
-                    app.core.share_status(&id, &s.status());
-                }
+            VehicleEvent::Changed => {
+                // (a vehicle may be on another share now, or have the id of a removed one: told anew)
+                told.lock().unwrap().clear();
                 app.core.announce("vehicles");
+            }
+            VehicleEvent::Status(id) => {
+                let Some(s) = app.vehicles.share(&id) else { return };
+                let status = s.status();
+                // (at every check: an alert may wait for how long a share is down)
+                app.core.share_status(&id, &status);
+                let is_news = news(&mut told.lock().unwrap(), &id, &status, Instant::now());
+                if is_news {
+                    app.core.announce("vehicles");
+                }
             }
             VehicleEvent::Health(id, healthy) => {
                 if !healthy {
                     return;
                 }
                 let a = app.clone();
-                std::thread::spawn(move || {
-                    // footage mounted read-only has no Recycle Bin to settle: only its scan
-                    let read_only = a.vehicles.share(&id).is_some_and(|s| s.state().read_only);
-                    if !read_only {
-                        if let Err(e) = bin::reconcile(&a, &id) {
-                            a.core.log("server", Level::Warn, &format!("Recycle Bin check of {id}: {}", e.message));
-                        }
-                    }
-                    let light = !a.state_of(&id).is_some_and(|s| s.scanned);
-                    // (a scan that failed changed the vehicle's state too: its error)
-                    let _ = a.scan_now(&id, light);
-                    a.core.announce("inventory");
-                });
+                std::thread::spawn(move || share_back(&a, &id));
             }
         }
     });
@@ -209,9 +271,9 @@ pub fn vehicle_summary(app: &App, v: &Vehicle) -> Res<Value> {
     if let Some(e) = st.as_ref().filter(|s| s.unseen).and_then(|s| s.last_error.as_ref()) {
         out.insert("scanError".into(), json!(e));
     }
-    let items = app.core.db().bin_items(Some(&v.id))?;
-    out.insert("binBytes".into(), json!(items.iter().map(|i| i.bytes).sum::<u64>()));
-    out.insert("binItems".into(), json!(items.len()));
+    let (items, bytes) = app.core.db().bin_totals(&v.id)?;
+    out.insert("binBytes".into(), json!(bytes));
+    out.insert("binItems".into(), json!(items));
     let policy = super::policies::get(app, &v.id)?;
     out.insert("policy".into(), policy.clone());
     out.insert("saved".into(), app.core.saved(&v.id)?);
@@ -489,7 +551,13 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
         ("POST", ["vehicles", id, "trash"]) => {
             tri!(vehicle_or_404(app, id));
             let recs: HashMap<String, Vec<String>> = app.state_of(id).map(|s| s.recordings.iter().map(|r| (r.id.clone(), r.files().map(|(f, _)| f.to_string()).collect())).collect()).unwrap_or_default();
-            let out = tri!(bin::trash(app, id, &ids_of(b), "manual"));
+            let out = bin::trash(app, id, &ids_of(b), "manual");
+            if out.is_err() {
+                // (one that stopped on the way moved some already)
+                app.core.announce("inventory");
+                app.core.announce("bin");
+            }
+            let out = tri!(out);
             let mut v = out.json();
             // "Also delete its CAN data": the logs of the moved recordings' minutes go now, for good
             if b.get("withCan") == Some(&Value::Bool(true)) && !out.moved.is_empty() {
@@ -521,10 +589,11 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
         }
         ("GET", ["bin"]) => ok(json!({ "items": tri!(bin::list(app, qv("vehicle"))) })),
         ("POST", ["bin", item, "restore"]) => {
-            let out = tri!(bin::restore(app, item));
+            // (told also when it failed: files can be back while the list could not be written)
+            let out = bin::restore(app, item);
             app.core.announce("bin");
             app.core.announce("inventory");
-            ok(out)
+            ok(tri!(out))
         }
         ("POST", ["bin", "empty"]) => {
             if b.get("confirm") != Some(&Value::Bool(true)) {
@@ -535,9 +604,11 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
             if let Some(v) = &vid {
                 tri!(vehicle_or_404(app, v));
             }
-            let out = tri!(bin::empty(app, vid.as_deref()));
-            app.core.audit(Level::Info, &format!("Recycle Bin emptied{}: {} item(s), {}: {}", vid.as_ref().map(|v| format!(" for {v}")).unwrap_or_default(), out["deleted"], bin::format_bytes(js::number(out.get("bytes"))), who.by()));
+            let out = bin::empty(app, vid.as_deref());
+            // (told also when it stopped on the way: some items are gone)
             app.core.announce("bin");
+            let out = tri!(out);
+            app.core.audit(Level::Info, &format!("Recycle Bin emptied{}: {} item(s), {}: {}", vid.as_ref().map(|v| format!(" for {v}")).unwrap_or_default(), out["deleted"], bin::format_bytes(js::number(out.get("bytes"))), who.by()));
             ok(out)
         }
         ("POST", ["bin", item, "delete"]) => {
@@ -553,9 +624,10 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
                 app.core.announce("bin");
                 return ok(json!({ "bytes": 0 }));
             }
-            let bytes = tri!(bin::delete_forever(app, item));
-            app.core.audit(Level::Info, &format!("Deleted forever from the Recycle Bin: {label} ({}): {}", bin::format_bytes(bytes as f64), who.by()));
+            let bytes = bin::delete_forever(app, item);
             app.core.announce("bin");
+            let bytes = tri!(bytes);
+            app.core.audit(Level::Info, &format!("Deleted forever from the Recycle Bin: {label} ({}): {}", bin::format_bytes(bytes as f64), who.by()));
             ok(json!({ "bytes": bytes }))
         }
         ("GET", ["vehicles", id, "policy"]) => {
@@ -565,6 +637,8 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
         ("PUT", ["vehicles", id, "policy"]) => {
             let v = tri!(vehicle_or_404(app, id));
             let policy = tri!(super::policies::set(app, who, &v.id, b));
+            // (the other open pages show the rule with the vehicle)
+            app.core.announce("vehicles");
             ok(json!({ "policy": policy, "preview": tri!(super::policies::preview(app, &v.id)) }))
         }
         ("POST", ["vehicles", id, "policy", "preview"]) => {
@@ -580,11 +654,11 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
             }
             let expect = b.get("expect").filter(|e| e.is_object() || e.is_array());
             let out = super::policies::run(app, id, expect);
-            // (a run that stopped at its scan changed the vehicle's state too: its error)
+            // (a run that stopped at its scan changed the vehicle's state too: its error; one that
+            // stopped later moved or deleted some already)
             app.core.announce("inventory");
-            let out = tri!(out);
             app.core.announce("bin");
-            ok(out)
+            ok(tri!(out))
         }
         ("GET", ["vehicles", id, "integrity"]) => {
             let v = tri!(vehicle_or_404(app, id));
@@ -743,8 +817,8 @@ mod tests {
     use super::*;
     use crate::footage::ctx::{Ctx, LocalCore};
     use crate::footage::mdb::ManagerDb;
+    use crate::footage::mdb::{BinFile, BinItem};
     use crate::footage::vehicles::{Options, Vehicles};
-    use std::sync::Mutex;
 
     /// The stand-in core with clips a conversion has in hand.
     struct Converting(LocalCore, Mutex<HashSet<PathBuf>>);
@@ -774,6 +848,105 @@ mod tests {
         fn busy_paths(&self) -> HashSet<PathBuf> {
             self.1.lock().unwrap().clone()
         }
+    }
+
+    #[test]
+    fn a_share_check_is_news_only_when_something_a_page_shows_changed() {
+        let status = |healthy: bool, free: Value, at: u64| json!({ "healthy": healthy, "lastError": null, "totalBytes": 4e12, "freeBytes": free, "checkedAt": at, "writeCheckedAt": at, "mountedAt": 1 });
+        let (mut told, start) = (HashMap::new(), Instant::now());
+        let after = |s: u64| start + Duration::from_secs(s);
+        assert!(news(&mut told, "car", &status(true, json!(1e12), 0), after(0)));
+        for i in 1..10 {
+            assert!(!news(&mut told, "car", &status(true, json!(1e12 - i as f64 * 1e6), i), after(i * 30)), "check {i}");
+        }
+        // another vehicle's share is news of its own
+        assert!(news(&mut told, "van", &status(true, json!(1e12), 9), after(271)));
+        assert!(!news(&mut told, "car", &status(true, json!(1e12), 9), after(271)));
+        // space: only once it moved enough, and not again too soon
+        assert!(news(&mut told, "car", &status(true, json!(9e11), 10), after(301)));
+        assert!(!news(&mut told, "car", &status(true, json!(8e11), 11), after(331)));
+        assert!(news(&mut told, "car", &status(true, json!(8e11), 20), after(602)));
+        // down, back, its space not known, an error, read-only: at once
+        assert!(news(&mut told, "car", &status(false, json!(8e11), 21), after(603)));
+        assert!(news(&mut told, "car", &status(true, json!(8e11), 22), after(604)));
+        assert!(news(&mut told, "car", &status(true, json!(null), 23), after(605)));
+        let mut s = status(true, json!(null), 24);
+        s["lastError"] = json!("Share is not writable");
+        assert!(news(&mut told, "car", &s, after(606)));
+        s["readOnly"] = json!(true);
+        assert!(news(&mut told, "car", &s, after(607)));
+        assert!(!news(&mut told, "car", &s, after(608)));
+    }
+
+    #[test]
+    fn ten_checks_of_a_share_tell_the_pages_once_and_one_that_goes_down_tells_them_again() {
+        let f = crate::footage::testing::on_core("routes-news");
+        let share = f.app.vehicles.share("car").unwrap();
+        // (its first check is over before anyone listens)
+        share.reconnect();
+        wire(&f.app);
+        let told = || f.core.topics.lock().unwrap().iter().filter(|t| *t == "vehicles").count();
+        let before = told();
+        for _ in 0..10 {
+            share.reconnect();
+        }
+        assert_eq!(told(), before + 1);
+        let car = f.dir.join("footage/car");
+        std::fs::rename(&car, f.dir.join("away")).unwrap();
+        share.reconnect();
+        assert!(!share.is_healthy());
+        assert_eq!(told(), before + 2);
+        std::fs::rename(f.dir.join("away"), &car).unwrap();
+        share.reconnect();
+        assert!(share.is_healthy() && told() > before + 2);
+    }
+
+    #[test]
+    fn a_share_that_is_back_is_scanned_after_its_interrupted_moves_and_before_the_look_at_every_bin_item() {
+        let f = crate::footage::testing::on_core("routes-back");
+        let car = f.dir.join("footage/car");
+        let clip = |n: &str| format!("TeslaCam/RecentClips/2020-01-01_{n}-00-00-front.mp4");
+        let put = |rel: &str| {
+            let p = car.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"clip").unwrap();
+        };
+        put(&clip("08"));
+        put(&clip("09"));
+        f.app.scan_now("car", false).unwrap();
+        let ids: Vec<String> = f.app.state_of("car").unwrap().recordings.iter().filter(|r| r.start_key.as_deref().is_some_and(|k| k.contains("09-00-00"))).map(|r| r.id.clone()).collect();
+        bin::trash(&f.app, "car", &ids, "manual").unwrap();
+        let db = f.app.core.db();
+        // one item whose files were deleted from the bin by hand
+        let deleted = db.bin_items(Some("car")).unwrap()[0].id.clone();
+        std::fs::remove_dir_all(car.join(bin::BIN_DIR).join(&deleted)).unwrap();
+        // one whose move was cut short after its file moved, and one of a vehicle removed since,
+        // which protected the clip that is still there
+        let add = |id: &str, vehicle: &str, hour: &str, pending: bool| {
+            let rel = clip(hour);
+            let bin_rel = format!("{}/{id}/{rel}.binned", bin::BIN_DIR);
+            put(&bin_rel);
+            let files = vec![BinFile { rel, bin_rel, size: 4, pending, conflict: false }];
+            db.add_bin_item(&BinItem { id: id.into(), vehicle_id: vehicle.into(), label: id.into(), category: "Recent".into(), start_at: None, bytes: 4, files, trashed_at: 1.0, reason: "manual".into() }).unwrap();
+        };
+        add("mvh7aaaa-0badf00d", "car", "10", true);
+        add("mvh7bbbb-deadbeef", "old", "11", false);
+        db.set_protected("old", &[clip("08")], true).unwrap();
+        f.core.topics.lock().unwrap().clear();
+        share_back(&f.app, "car");
+        assert!(f.app.state_of("car").unwrap().recordings.iter().all(|r| r.protected), "the first scan has the protection taken over");
+        assert!(!db.bin_item("mvh7aaaa-0badf00d").unwrap().unwrap().files[0].pending);
+        assert_eq!(db.bin_item("mvh7bbbb-deadbeef").unwrap().unwrap().vehicle_id, "car");
+        assert_eq!(db.bin_item(&deleted).unwrap(), None);
+        // settled, scanned, then each item looked up
+        let topics = f.core.topics.lock().unwrap().clone();
+        let bins: Vec<usize> = topics.iter().enumerate().filter(|(_, t)| *t == "bin").map(|(i, _)| i).collect();
+        let scan = topics.iter().position(|t| t == "vehicles").unwrap();
+        assert!(bins.len() == 2 && bins[0] < scan && scan < bins[1], "{topics:?}");
+        // nothing to do: the bin is not told of again
+        f.core.topics.lock().unwrap().clear();
+        share_back(&f.app, "car");
+        assert!(!f.core.topics.lock().unwrap().iter().any(|t| t == "bin"));
     }
 
     #[test]

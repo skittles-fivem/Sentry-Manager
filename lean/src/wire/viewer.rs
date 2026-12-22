@@ -222,9 +222,11 @@ pub fn trash_folder(srv: &Arc<Server>, c: &mut CoreCtx) -> Result<Reply, HttpErr
         Ok(ids) => ids,
         Err(why) => return Ok(Reply::json(serde_json::json!({ "success": false, "error": why }))),
     };
-    let out = crate::footage::bin::trash(&app, &v.id, &ids, "manual").map_err(fail)?;
+    // (told also when it failed: one that stopped on the way moved some already)
+    let out = crate::footage::bin::trash(&app, &v.id, &ids, "manual");
     srv.state.announce("inventory");
     srv.state.announce("bin");
+    let out = out.map_err(fail)?;
     Ok(Reply::json(if !out.skipped.is_empty() && out.moved.is_empty() {
         let error = match out.skipped[0].reason {
             "protected" => "This recording is protected.",

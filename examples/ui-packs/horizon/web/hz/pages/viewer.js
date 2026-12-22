@@ -2,14 +2,14 @@
 // car's telemetry drawn over it (speed, gear, blinkers, Autopilot, brake, wheel);
 // the other cameras ride along as picture-in-picture tiles you tap to swap in.
 import { h, ico, api, send, car, pickCar, toast, local, ok, dayName, words, mmss, wall, count, clockPref, CAMS, CAM_NAME, CAM_TAG } from '../core.js';
-import { load as loadTel, at as telAt, rate as telRate } from '../telemetry.js';
+import { load as loadTel, route as telRoute, at as telAt, rate as telRate } from '../telemetry.js';
 import { createViewerMap } from '/web/viewerMap.js';
 import { createExportPanel } from '/web/exportPanel.js';
 import { createScrubber, attachTimelineTip, timeAfter } from '/web/scrub.js';
 import { createMoments } from '/web/moments.js';
 import { attachViewerExtras } from '/web/viewerExtras.js';
 import { createLayoutSlots } from '/web/layouts.js';
-import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, shareAway, whenBack } from '/web/camSync.js';
+import { syncTo, pastEnd, readyTogether, clipAhead, fileAnswers, shareAway, whenBack, whenSeen } from '/web/camSync.js';
 import { inOrder, clipOrder, indexOfKey, eventsOf, wholeDay, missingText } from '/web/playlist.js';
 import { addHoursCss, readHour, hourOf, hourLabel, hourButtonsHtml, wireHours, clipsOfHour, recordingsOf, sameMoment } from '/web/dayHours.js';
 import '/web/units.js';
@@ -154,6 +154,7 @@ export default {
         go(`#/viewer?day=${encodeURIComponent(x.day)}&at=${encodeURIComponent(`${x.clip}~${x.second}`)}&autoplay=0`);
       }
     });
+    const mapSeen = whenSeen($('#vw-map')); // (the day's line is only read once the map is in sight)
     // Export: mark a start and an end, see the clips, render one video on the server
     // the export's stretch on the timeline, and the clip the list last followed
     let xrange = null;
@@ -777,6 +778,7 @@ export default {
       const list = st.clips; // (another hour's list loads its own)
       const left = list.map((_, k) => k);
       const tries = new Map();
+      await mapSeen;
       while (left.length && alive && st.clips === list) {
         left.sort((a, b) => Math.abs(a - st.i) - Math.abs(b - st.i));
         let failed = false;
@@ -784,11 +786,10 @@ export default {
           const c = list[k];
           if (routed.has(c)) return;
           try {
-            const tel = await loadTel(c.files.front || Object.values(c.files)[0]);
+            const line = await telRoute(c.files.front || Object.values(c.files)[0]);
             if (!alive || st.clips !== list || routed.has(c)) return;
             routed.add(c);
-            // (a whole day: a few points a second draw the same line)
-            if (tel) map.addRoute(c.key, tel.r.filter((_, n) => n % 8 === 0 || n === tel.r.length - 1));
+            if (line) map.addRoute(c.key, line);
           } catch {
             failed = true;
             tries.set(k, (tries.get(k) || 0) + 1);

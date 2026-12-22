@@ -120,6 +120,23 @@ export function readyTogether(videos, ms = 1500) {
 }
 
 /**
+ * Resolves once el is on screen or nearly (never while it stays out of sight).
+ * For what only el shows: a day's line on the map is one request per clip,
+ * which a map further down a phone's page does not need while cameras play.
+ */
+export function whenSeen(el) {
+  if (typeof IntersectionObserver !== 'function') return Promise.resolve();
+  return new Promise((done) => {
+    const io = new IntersectionObserver((entries) => {
+      if (!entries.some((e) => e.isIntersecting)) return;
+      io.disconnect();
+      done();
+    }, { rootMargin: '300px' });
+    io.observe(el);
+  });
+}
+
+/**
  * The next clip, loaded ahead: hidden players open the next minute's cameras
  * in its last `lead` seconds, so the change to it starts at once (the
  * browser shares what they loaded with the page's own players of the same
