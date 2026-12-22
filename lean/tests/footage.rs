@@ -1763,5 +1763,7 @@ fn a_page_of_recordings_is_written_as_the_whole_answer_made_at_once_would_be() {
     assert_eq!(body(&[]), made(n, 0.0, 100.0, (0..n).map(public).collect()));
     assert_eq!(body(&[("offset", "1"), ("limit", "2")]), made(n, 1.0, 2.0, vec![public(1), public(2)]));
     assert_eq!(body(&[("offset", "9")]), made(n, 9.0, 100.0, vec![]), "an empty page");
-    assert_eq!(body(&[("date", "1999-01-01")]), made(0, 0.0, 100.0, vec![]));
+    // (one day also has its minutes, before the recordings)
+    let of_a_day = made(0, 0.0, 100.0, vec![]).replace(r#","recordings":"#, r#","dayMinutes":0,"recordings":"#);
+    assert_eq!(body(&[("date", "1999-01-01")]), of_a_day);
 }
