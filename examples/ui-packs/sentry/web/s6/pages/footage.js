@@ -30,6 +30,10 @@ export function lastDay(r) {
 function cameLater(r, day, timezone) {
   return day >= '2018-10-01' && !!r.arrivedMs && dayKey(carNow(timezone, new Date(r.arrivedMs))) > day;
 }
+/** How far a day's speeds are read, for its tag. */
+const unindexed = (x) => !!x?.clips && x.indexed < x.clips;
+const indexText = (x) =>
+  unindexed(x) ? 'Indexing ' + Math.round((100 * x.indexed) / x.clips) + '%' : '✓ Indexed';
 const memories = new Map();
 let lastVehicle;
 export function clearFootageSelections() {
@@ -374,6 +378,8 @@ async function renderPage(el, ctx) {
   // The days as last read, and what was asked for them. keep: only the selection or an open row
   // changed, so they are drawn again as they are (a read on its way empties this: it is never lost).
   let daysRead = null;
+  let lastPass, // the speed index as last seen: 'running', or when it finished
+    tagsAt = 0; // when the days' index tags were last read
   async function draw(keep = false) {
     const ticket = ++drawSeq;
     const asked = params({ limit: 30, offset: f.offset }).toString();
@@ -381,6 +387,7 @@ async function renderPage(el, ctx) {
     if (!kept) daysRead = null;
     const d = kept || (await api(base + '/days?' + asked));
     if (!valid() || ticket !== drawSeq) return;
+    if (!kept) tagsAt = Date.now();
     daysRead = { asked, d };
     const lastOffset = d.total > 0 ? Math.floor((d.total - 1) / 30) * 30 : 0;
     if (f.offset > lastOffset) {
@@ -407,7 +414,7 @@ async function renderPage(el, ctx) {
           )
           .join(
             '',
-          )}${day.archive?.state === 'filling' ? '<span class="tag arriving">Still arriving</span>' : ''}${day.protected ? '<span class="tag">' + Number(day.protected).toLocaleString() + ' protected</span>' : ''}${day.canRecordings ? '<span class="tag">CAN</span>' : ''}${day.speedIndex?.clips ? '<span class="tag">' + (day.speedIndex.indexed >= day.speedIndex.clips ? '✓ Indexed' : 'Indexing ' + Math.round((100 * day.speedIndex.indexed) / day.speedIndex.clips) + '%') + '</span>' : ''}</p><small><span class="value">${duration(day.minutes)}</span> · <span class="value">${plural(day.cameras, 'camera')}</span> · <span class="value">${size(day.bytes)}</span></small></button></div><div class="day-actions"><button class="play-button" data-play-day="${day.day}" aria-label="Play day">${icon('play_fill')}</button><button class="icon-button" data-menu-day="${day.day}" aria-label="Day actions">${icon('more_horiz')}</button></div><button class="expand-count" data-expand="${day.day}" aria-expanded="${f.expanded.has(day.day)}">${icon(f.expanded.has(day.day) ? 'expand_more' : 'chevron_right')}<span>${plural(day.recordings, 'recording')}</span></button>${f.expanded.has(day.day) ? `<div class="day-recs">${dayBody(day.day, recs, limit)}</div>` : ''}</article>`;
+          )}${day.archive?.state === 'filling' ? '<span class="tag arriving">Still arriving</span>' : ''}${day.protected ? '<span class="tag">' + Number(day.protected).toLocaleString() + ' protected</span>' : ''}${day.canRecordings ? '<span class="tag">CAN</span>' : ''}${day.speedIndex?.clips ? `<span class="tag" data-day-index="${day.day}">${indexText(day.speedIndex)}</span>` : ''}</p><small><span class="value">${duration(day.minutes)}</span> · <span class="value">${plural(day.cameras, 'camera')}</span> · <span class="value">${size(day.bytes)}</span></small></button></div><div class="day-actions"><button class="play-button" data-play-day="${day.day}" aria-label="Play day">${icon('play_fill')}</button><button class="icon-button" data-menu-day="${day.day}" aria-label="Day actions">${icon('more_horiz')}</button></div><button class="expand-count" data-expand="${day.day}" aria-expanded="${f.expanded.has(day.day)}">${icon(f.expanded.has(day.day) ? 'expand_more' : 'chevron_right')}<span>${plural(day.recordings, 'recording')}</span></button>${f.expanded.has(day.day) ? `<div class="day-recs">${dayBody(day.day, recs, limit)}</div>` : ''}</article>`;
       })
       .join(
         '',
@@ -575,7 +582,29 @@ async function renderPage(el, ctx) {
             (s.total ? ' · ' + Math.round((100 * s.done) / s.total) + '%' : '…')
           : '';
       }
+      // the days' own tags: once when a pass has finished, and now and then while one runs
+      const pass = s.running ? 'running' : String(s.finishedAt);
+      const due = s.running
+        ? Date.now() - tagsAt >= 30000
+        : lastPass !== undefined && pass !== lastPass;
+      if (due) await indexTags();
+      lastPass = pass; // (not after a read that failed: the next look tries again)
     } catch {}
+  }
+  /** The index tags of the days shown, read again and changed in place. */
+  async function indexTags() {
+    const shown = daysRead;
+    if (!shown?.d.days.some((x) => unindexed(x.speedIndex))) return;
+    tagsAt = Date.now();
+    const fresh = await api(base + '/days?' + shown.asked);
+    if (!valid() || shown.d !== daysRead?.d) return;
+    for (const day of shown.d.days) {
+      const now = fresh.days.find((x) => x.day === day.day)?.speedIndex;
+      if (!now) continue;
+      day.speedIndex = now;
+      const tag = el.querySelector(`[data-day-index="${day.day}"]`);
+      if (tag) tag.textContent = indexText(now);
+    }
   }
   const visible = () => {
     if (!document.hidden) indexStatus();

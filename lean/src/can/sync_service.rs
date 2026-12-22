@@ -123,7 +123,7 @@ impl CanSync {
     fn save(&self, key: &str) {
         let text = self.with_store(key, |d| json::stringify(d));
         let _ = std::fs::create_dir_all(self.dir.join(key));
-        if let Err(e) = super::format::write_atomic(&self.file_of(key), text.as_bytes()) {
+        if let Err(e) = super::format::write_synced(&self.file_of(key), text.as_bytes()) {
             self.ctx.log("warn", &format!("CAN sync: {}", e));
         }
     }

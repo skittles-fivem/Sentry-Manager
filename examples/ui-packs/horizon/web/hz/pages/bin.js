@@ -135,10 +135,11 @@ export default {
     $('#b-empty').onclick = async () => {
       if (!shown) return;
       const { id, name } = shown;
+      const ids = items.map((i) => i.id); // (what comes in while the question is open stays)
       const total = items.reduce((n, i) => n + i.bytes, 0);
       if (!(await ask({ title: 'Empty the Recycle Bin?', body: `<p>${count(items.length, 'item')} (<b>${size(total)}</b>) of ${h(id ? name : 'every vehicle')} are deleted for good. This cannot be undone.</p>`, yes: 'Empty Recycle Bin', danger: true }))) return;
       await act($('#b-empty'), async () => {
-        const out = await api('/api/bin/empty', { body: { confirm: true, vehicle: id } });
+        const out = await api('/api/bin/empty', { body: { confirm: true, vehicle: id, ids } });
         toast(`Deleted ${count(out.deleted, 'item')} (${size(out.bytes)}).`, out.failed ? 'bad' : 'ok');
       });
       await loadCars().catch(() => {});

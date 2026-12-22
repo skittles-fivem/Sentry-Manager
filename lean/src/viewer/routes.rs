@@ -185,8 +185,12 @@ impl Viewer {
 
     fn telemetry(&self, req: &Req) -> Res {
         let p = req.query.get("path").cloned().unwrap_or_default();
-        let Some(real) = studio::readable(&*self.ctx).resolve(&p).filter(|r| !studio::hidden_path(r)) else { return error(403, "Outside the vehicle shares.") };
-        let real = self.telemetry.source(&real);
+        let Some(real) = studio::reach(&*self.ctx).find(&p) else { return error(403, "Outside the vehicle shares.") };
+        let who = self.ctx.who();
+        let real = match self.telemetry.source(&real, &who) {
+            Ok(x) => x,
+            Err(super::telemetry_api::Refused(s, m)) => return error(s, &m),
+        };
         let (md, key) = match self.telemetry.identity(&real) {
             Ok(x) => x,
             Err(super::telemetry_api::Refused(s, m)) => return error(s, &m),
@@ -206,7 +210,7 @@ impl Viewer {
         if crate::ui::http::none_match(req.headers, &etag) {
             return b.status(StatusCode::NOT_MODIFIED).body(Body::empty()).unwrap();
         }
-        let body = match self.telemetry.body(&real, &md, &key) {
+        let body = match self.telemetry.body(&real, &md, &key, &who) {
             Ok(x) => x,
             Err(super::telemetry_api::Refused(s, m)) => return error(s, &m),
         };
@@ -225,7 +229,7 @@ impl Viewer {
 
     fn scrub(&self, req: &Req) -> Res {
         let p = req.query.get("path").cloned().unwrap_or_default();
-        let real = studio::readable(&*self.ctx).resolve(&p).filter(|r| !studio::hidden_path(r) && r.to_string_lossy().to_lowercase().ends_with(".mp4"));
+        let real = studio::reach(&*self.ctx).find(&p).filter(|r| r.to_string_lossy().to_lowercase().ends_with(".mp4"));
         let Some(real) = real else { return error(403, "Outside the vehicle shares.") };
         // (a HEAD, which core sends this raw route as it is, makes nothing: the grid's headers
         // when it is made, else no length)
@@ -236,7 +240,15 @@ impl Viewer {
                 None => b.header(header::CACHE_CONTROL, "no-store").body(Body::empty()).unwrap(),
             };
         }
-        let Some(grid) = self.scrub.get(&real, true, true, true) else { return error(404, "No previews for this clip.") };
+        let grid = match self.scrub.asked(&real, &self.ctx.who()) {
+            Ok(Some(grid)) => grid,
+            Ok(None) => return error(404, "No previews for this clip."),
+            // (503: not that the clip has none, so web/scrub.js asks again)
+            Err(super::scrub::Busy) => {
+                let super::telemetry_api::Refused(s, m) = super::telemetry_api::busy();
+                return error(s, &m);
+            }
+        };
         let Ok(bytes) = std::fs::read(&grid) else { return error(404, "No previews for this clip.") };
         let b = Response::builder()
             .header(header::CONTENT_TYPE, "image/jpeg")
@@ -266,10 +278,17 @@ impl Viewer {
             Err(r) => return r,
         };
         let paths: Vec<String> = body.get("paths").and_then(Value::as_array).map(|a| a.iter().filter_map(|p| p.as_str().map(String::from)).take(40).collect()).unwrap_or_default();
-        let guard = studio::readable(&*self.ctx);
+        let reach = studio::reach(&*self.ctx);
+        let busy = || {
+            let super::telemetry_api::Refused(s, m) = super::telemetry_api::busy();
+            error(s, &m)
+        };
+        // (a clip whose quick read does not do waits in the line of /api/telemetry)
+        let Some(_place) = self.telemetry.waiting.take(&self.ctx.who()) else { return busy() };
+        let until = std::time::Instant::now() + self.telemetry.line_wait;
         let mut speeds = Vec::new();
         for p in paths {
-            let Some(real) = guard.resolve(&p).filter(|r| !studio::hidden_path(r)) else {
+            let Some(real) = reach.find(&p) else {
                 speeds.push(Value::Null);
                 continue;
             };
@@ -280,7 +299,8 @@ impl Viewer {
             use std::os::unix::fs::MetadataExt;
             let owner = self.owner_of(&real);
             let mtime = crate::scanner::ms_of(md.mtime(), md.mtime_nsec());
-            speeds.push(self.speed_index.clip(owner.as_ref().map(|o| o.0.as_str()), owner.as_ref().map(|o| o.1.as_str()), &real, md.size(), mtime));
+            let Some(sp) = self.speed_index.clip_until(owner.as_ref().map(|o| o.0.as_str()), owner.as_ref().map(|o| o.1.as_str()), &real, md.size(), mtime, Some(until)) else { return busy() };
+            speeds.push(sp);
         }
         ok(json!({ "speeds": speeds }))
     }

@@ -10,6 +10,7 @@ use crate::converter::ctx::{ConverterCtx, ReplacedClip};
 use crate::converter::ipc::Bridge;
 use crate::converter::runtime::{Converter, RuntimeOptions};
 use crate::core::db::{JobUpdate, NewJob, NewNotification};
+use crate::core::events::{has_room, Owner};
 use crate::core::http::{error_json, ApiRaw, Res};
 use crate::core::{Ctx as CoreCtx, HttpError, Reply};
 use axum::body::Body;
@@ -31,7 +32,8 @@ pub struct Conv {
     pub bridge: Arc<Bridge>,
     /// convertStats.js: the heartbeat's conversion speed per device
     pub convert_stats: crate::converter::stats::ConvertStats,
-    streams: Mutex<usize>,
+    /// whose live-update streams are open
+    streams: Mutex<Vec<Owner>>,
     /// the Activity lines of the running jobs (mirrorConverterJob's mirroredLines)
     lines: Arc<RowLines>,
     /// the jobs the converter knows: id -> state
@@ -1064,7 +1066,7 @@ pub fn spawn(srv: &Arc<Server>) {
                 runtime,
                 bridge,
                 convert_stats: stats,
-                streams: Mutex::new(0),
+                streams: Mutex::new(Vec::new()),
                 lines: RowLines::new(LINE_EVERY),
                 jobs: Mutex::new(HashMap::new()),
                 snaps: Mutex::new(HashMap::new()),
@@ -1120,12 +1122,16 @@ struct Stream {
     conv: Arc<Conv>,
     client: String,
     alive: Arc<std::sync::atomic::AtomicBool>,
+    owner: Owner,
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
         self.conv.bridge.detach(&self.client, &self.alive);
-        *self.conv.streams.lock().unwrap() -= 1;
+        let mut open = self.conv.streams.lock().unwrap();
+        if let Some(i) = open.iter().position(|o| *o == self.owner) {
+            open.swap_remove(i);
+        }
     }
 }
 
@@ -1165,6 +1171,11 @@ impl EventQueue {
         true
     }
 
+    /// Ends the stream: what is queued is still sent, nothing more is taken.
+    fn close(&self) {
+        *self.tx.lock().unwrap() = None;
+    }
+
     /// one update left the queue
     fn taken(&self, n: usize) {
         let _ = self.queued.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |q| Some(q.saturating_sub(n)));
@@ -1185,6 +1196,16 @@ mod event_queue_tests {
         assert_eq!(rx.try_recv().unwrap(), "12345");
         assert_eq!(rx.try_recv().unwrap(), "12345");
         assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)), "the stream ends after what was queued");
+    }
+
+    #[test]
+    fn a_closed_queue_ends_the_stream() {
+        let (q, mut rx) = EventQueue::new(10);
+        assert!(q.push("1"));
+        q.close();
+        assert!(!q.push("2"));
+        assert_eq!(rx.try_recv().unwrap(), "1");
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
     }
 
     #[test]
@@ -1224,23 +1245,41 @@ impl Zipped {
     }
 }
 
-/// GET /api/converter/events?client=<id>: the live updates (Server-Sent Events).
+/// GET /api/converter/events?client=<id>: the live updates (Server-Sent Events). They end at a
+/// ping once the session is over, or its account is an admin no longer (or is one now: the page
+/// reconnects as what it is).
 pub async fn events(srv: Arc<Server>, a: ApiRaw) -> Res {
     let accept = a.ctx.accept_encoding().to_string();
     let Some(conv) = srv.converter().cloned() else { return error_json(503, "Converter is starting", None, &accept) };
+    let Some(check) = a.check else { return error_json(401, "Sign in first.", None, &accept) };
+    let admin = {
+        let c = check.clone();
+        tokio::task::spawn_blocking(move || c.admin_here()).await.unwrap_or(None)
+    };
+    let owner = check.owner();
     {
-        let mut n = conv.streams.lock().unwrap();
-        if *n >= MAX_STREAMS {
+        let mut open = conv.streams.lock().unwrap();
+        if open.len() >= MAX_STREAMS || !has_room(open.iter(), &owner) {
             return error_json(503, "Too many open connections.", None, &accept);
         }
-        *n += 1;
+        open.push(owner.clone());
     }
     let client: String = a.ctx.query.get("client").map(|c| c.encode_utf16().take(64).collect::<Vec<u16>>()).map(|u| String::from_utf16_lossy(&u)).unwrap_or_default();
     let (queue, rx) = EventQueue::new(MAX_QUEUED_BYTES);
     queue.push("event: hello\ndata: {}\n\n");
     let q = queue.clone();
-    let alive = conv.bridge.attach_events(&client, Box::new(move |text: &str| q.push(text)));
-    let guard = Stream { conv, client, alive };
+    let end = queue.clone();
+    let still = move || {
+        // (a database that cannot be read ends no stream)
+        let same = admin.is_none() || check.admin_here().is_none_or(|now| admin == Some(now));
+        let on = same && check.still_on();
+        if !on {
+            end.close();
+        }
+        on
+    };
+    let alive = conv.bridge.attach_events(&client, Box::new(move |text: &str| q.push(text)), Box::new(still));
+    let guard = Stream { conv, client, alive, owner };
     // (the stream ends when the page goes: the receiver is dropped, the bridge forgets the client;
     // or when the page stops reading: the queue overflows, closes, and the page reconnects)
     let gzip = accept.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "gzip");

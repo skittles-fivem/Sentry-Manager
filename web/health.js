@@ -43,8 +43,11 @@ async function api(url, opts = {}) {
 }
 const size = (b) => (b >= 1024 ** 3 ? `${(b / 1024 ** 3).toFixed(1)} GB` : b >= 1024 ** 2 ? `${(b / 1024 ** 2).toFixed(1)} MB` : `${Math.round((b || 0) / 1024)} KB`);
 const day = (d) => { try { return new Date(`${d}T12:00:00`).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }); } catch { return d; } };
-// a day on this device's calendar (the server reads From and To as local days too)
+// a day on this device's calendar
 const iso = (t) => { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+
+// the start or end of such a day as an instant: the server may be in another time zone
+const instant = (d, time) => { const t = new Date(`${d}T${time}`); return d && !Number.isNaN(t.getTime()) ? t.toISOString() : ''; };
 
 /** What a vehicle's footage check came to. Only a finished one that read every file says "all fine". */
 export function footageCheckText(r) {
@@ -83,7 +86,7 @@ export function createHealthPage(el, { h24 = null } = {}) {
       <p class="sh-muted" style="margin:0">Turn a kind off and it no longer makes a notification (it is still in the logs). The critical-update bar always shows.</p>
       <div data-rules class="sh-row"></div></section>
     <section aria-labelledby="sh-m"><h2 id="sh-m">Metrics for your own monitoring</h2>
-      <p class="sh-muted" style="margin:0">For Prometheus, Grafana or Home Assistant on your network: free space, footage size, shares up or down, conversions, open alerts. <b>Off unless you turn it on</b>; then <code>/metrics</code> on this same address answers only with the token made here (read-only numbers, no paths or names). No new port is opened.</p>
+      <p class="sh-muted" style="margin:0">For Prometheus, Grafana or Home Assistant on your network: free space, footage size, shares up or down, conversions, open alerts. <b>Off unless you turn it on</b>; then <code>/metrics</code> on this same address answers only with the token made here (read-only numbers, no paths; each vehicle is labelled with its id, which is made from the name it was first given). No new port is opened.</p>
       <div data-metrics></div></section>
     <section aria-labelledby="sh-s"><div class="sh-row"><h2 id="sh-s">Database snapshots</h2><button type="button" class="sh-btn" data-snap>Make one now</button></div>
       <p class="sh-muted" style="margin:0">A copy of the accounts, vehicles, settings, policies and starred moments, made every day; the newest 7 are kept in data/snapshots. Restoring one restarts the app and turns the cleanup policies off until you turn them on again; footage is not touched.</p>
@@ -136,7 +139,7 @@ export function createHealthPage(el, { h24 = null } = {}) {
 
   function logQuery(download) {
     const f = new FormData($('[data-logform]'));
-    const q = new URLSearchParams({ from: f.get('from') || '', to: f.get('to') || '', q: f.get('q') || '', level: f.get('level') || 'info' });
+    const q = new URLSearchParams({ from: instant(f.get('from'), '00:00:00'), to: instant(f.get('to'), '23:59:59.999'), q: f.get('q') || '', level: f.get('level') || 'info' });
     if (download) q.set('download', '1');
     return `/api/logs/search?${q}`;
   }
@@ -162,7 +165,7 @@ export function createHealthPage(el, { h24 = null } = {}) {
       const form = $('[data-confirm]');
       form.hidden = false;
       form.dataset.name = r.dataset.restore;
-      form.querySelector('[data-what]').textContent = `Restore ${r.closest('tr').cells[0].textContent}? Changes since then (accounts, settings, stars) are lost, and passwords are those of that day. Devices signed out since then stay signed out; one that signed in since then signs in again. Cleanup policies are turned off: check them afterwards, then turn them on again.`;
+      form.querySelector('[data-what]').textContent = `Restore ${r.closest('tr').cells[0].textContent}? Changes since then (accounts, settings, stars) are lost, and accounts, their roles and passwords are those of that day. Two-step sign-in, the security rules and bans stay as they are now, and helper servers removed since then stay removed. Devices signed out since then stay signed out; one that signed in since then signs in again. Cleanup policies are turned off: check them afterwards, then turn them on again.`;
       form.querySelector('input').focus();
       return;
     }
@@ -190,6 +193,8 @@ export function createHealthPage(el, { h24 = null } = {}) {
   // ---- footage check, per vehicle
   let vehicles = [];
   const polls = new Map();
+  // the vehicles whose check ran at the last good read: one failed read does not end the polling
+  const checking = new Set();
   async function drawIntegrity() {
     if (!alive) return;
     const rows = await Promise.all(vehicles.map(async (v) => {
@@ -200,10 +205,11 @@ export function createHealthPage(el, { h24 = null } = {}) {
     if (!alive) return;
     $('[data-integrity]').innerHTML = rows.map(({ v, r }) => {
       const busy = r?.running;
+      if (r) checking[busy ? 'add' : 'delete'](v.id);
       const state = !r ? 'Could not be read.' : busy ? `Checking: ${r.done} of ${r.total} files…`
         : r.problems?.length ? `<b>${esc(footageCheckText(r))}</b>` : esc(footageCheckText(r));
       const list = r?.problems?.length ? `<table>${r.problems.slice(0, 100).map((p) => `<tr><td>${esc(p.day || '')}</td><td>${esc(p.rel.split('/').pop())}</td><td class="sh-muted">${esc(p.problem)}</td></tr>`).join('')}</table>${r.problems.length + (r.more || 0) > 100 ? '<p class="sh-muted">… and more: <a href="/api/support-bundle" download>download a support bundle</a> for the full list (broken-clips.txt).</p>' : ''}` : '';
-      if (busy && !polls.has(v.id)) polls.set(v.id, setTimeout(() => { polls.delete(v.id); drawIntegrity(); }, 2000));
+      if (checking.has(v.id) && !polls.has(v.id)) polls.set(v.id, setTimeout(() => { polls.delete(v.id); drawIntegrity(); }, r ? 2000 : 5000));
       return `<div class="sh-group">${esc(v.name)}</div><div class="sh-row"><span>${state}</span><button type="button" class="sh-btn" data-check="${esc(v.id)}"${busy ? ' disabled' : ''}>${r?.checked ? 'Check again' : 'Check now'}</button></div>${list}`;
     }).join('') || '<p class="sh-muted">No vehicles yet.</p>';
   }

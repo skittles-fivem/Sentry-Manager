@@ -276,18 +276,39 @@ document.addEventListener('visibilitychange', () => {
   missed.clear(); // (before the redraw: what changes meanwhile is a change of its own)
   onChanged(topics);
 });
+const onOverview = () => location.hash.startsWith('#/overview') || !location.hash;
+// The Overview shows the jobs. A long job sends news all the time: one redraw at a time, and
+// what came meanwhile is one more after it.
+let jobsDraw = null,
+  jobsAgain = false;
+function drawJobs() {
+  if (!onOverview()) return;
+  if (jobsDraw) {
+    jobsAgain = true;
+    return;
+  }
+  jobsDraw = render(false, { quiet: true }).finally(() => {
+    jobsDraw = null;
+    if (!jobsAgain) return;
+    jobsAgain = false;
+    drawJobs();
+  });
+}
 function onChanged(topics) {
   // a share's status changes come as 'vehicles'
-  if (topics.some((t) => ['inventory', 'notifications', 'vehicles'].includes(t)))
+  if (topics.some((t) => ['inventory', 'notifications', 'vehicles'].includes(t))) {
     refresh()
       .then(() => {
         window.dispatchEvent(new CustomEvent('s6:changed', { detail: topics }));
-        if (location.hash.startsWith('#/overview') || !location.hash) render(false, { quiet: true });
+        if (onOverview()) render(false, { quiet: true });
       })
       // a live update the server could not answer: the next one tries again
       .catch((e) => offline(e) || toast(e.message, true));
+    return;
+  }
   // (the Recycle Bin page reads its list again)
-  else if (topics.includes('bin')) window.dispatchEvent(new CustomEvent('s6:changed', { detail: topics }));
+  if (topics.includes('bin')) window.dispatchEvent(new CustomEvent('s6:changed', { detail: topics }));
+  if (topics.includes('jobs')) drawJobs();
 }
 let eventsRetry = 1000;
 // The server keeps no replay: after every reconnect (the browser's own or the
@@ -297,7 +318,7 @@ function connectEvents() {
   const events = new EventSource('/api/events');
   events.addEventListener('open', () => {
     eventsRetry = 1000;
-    if (eventsOpened) heard(['inventory', 'notifications', 'vehicles', 'bin']);
+    if (eventsOpened) heard(['inventory', 'notifications', 'vehicles', 'bin', 'jobs']);
     eventsOpened = true;
   });
   events.addEventListener('error', () => {

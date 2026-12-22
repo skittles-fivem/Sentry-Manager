@@ -178,14 +178,22 @@ async function trashDays(v, day, through) {
 }
 
 // ---------- the calendar ----------
+/** Today on the car's own clock (its footage is named by it); the device's day without a known zone. */
+function carToday(timezone, at = new Date()) {
+  const day = { year: 'numeric', month: '2-digit', day: '2-digit' };
+  try {
+    return new Intl.DateTimeFormat('en-CA', { ...day, timeZone: timezone || undefined }).format(at);
+  } catch {
+    return new Intl.DateTimeFormat('en-CA', day).format(at);
+  }
+}
 function calendar(dates, month, selected) {
   const have = new Set(dates);
   const [y, m] = month.split('-').map(Number);
   const first = new Date(y, m - 1, 1);
   const startDow = (first.getDay() + 6) % 7; // Monday first
   const daysIn = new Date(y, m, 0).getDate();
-  const today = new Date();
-  const todayKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+  const todayKey = carToday(vehicle()?.timezone);
   const cells = [];
   for (let i = 0; i < startDow; i++) cells.push('<span></span>');
   for (let d = 1; d <= daysIn; d++) {

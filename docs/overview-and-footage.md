@@ -199,7 +199,8 @@ a time (slower while a conversion runs), boiled down to a few numbers per
 clip and kept under the data folder (`drive-data/`), and read again only
 when its size or time changes. A file changed in the last seconds is left
 to settle first; a read that fails (a copy cut short, not JSON) keeps the
-last good one and the page says so. Until a first read is done the drives
+last good one and the page says so; one the share cut off is tried again
+after a minute, the next time Drives is opened. Until a first read is done the drives
 come from the clips. Manager never writes to the file. In the API the
 response has `source` (`"sentry-usb"` or `"clips"`), `driveData` (`file`,
 `updatedAt`, `readAt`, `routes`, `reading`, `progress`, `error`, or null

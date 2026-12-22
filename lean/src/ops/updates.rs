@@ -281,8 +281,12 @@ impl ImageUpdates {
             return;
         }
         let checked = self.state.lock().unwrap()["checkedAt"].as_f64().unwrap_or(0.0) as i64;
-        let since = now_ms() - checked;
-        let first_since_start = checked < self.started_at;
+        let now = now_ms();
+        // (a time still to come, from a clock that was ahead: never checked)
+        let checked = if checked > now { 0 } else { checked };
+        let since = now - checked;
+        // (nor does a start still to come make every check the first one since)
+        let first_since_start = checked < self.started_at && self.started_at <= now;
         if since >= CHECK_MS || (first_since_start && since >= STARTUP_CHECK_MS) {
             let _ = self.check();
         }
@@ -296,10 +300,12 @@ impl ImageUpdates {
         }
         {
             let mut last = self.last_check.lock().unwrap();
-            if now_ms() - *last < MIN_CHECK_GAP_MS {
+            let now = now_ms();
+            // (a last check still to come, from a clock that was ahead, holds nothing up)
+            if (0..MIN_CHECK_GAP_MS).contains(&(now - *last)) {
                 return self.status();
             }
-            *last = now_ms();
+            *last = now;
         }
         let got = self.fetch_latest();
         {
@@ -850,6 +856,31 @@ mod tests {
         u.forget_last_check();
         u.tick();
         assert_eq!(r.calls.lock().unwrap().len(), n);
+    }
+
+    #[test]
+    fn a_clock_that_was_ahead_does_not_stop_the_checks() {
+        const YEAR_MS: i64 = 365 * 86_400_000;
+        let ctx = FakeCtx::new();
+        store::set(&ctx.db(), "image-updates", &json!({ "latest": null, "checkedAt": now_ms() + YEAR_MS, "error": null })).unwrap();
+        let r = reg(Release::default());
+        let mut u = ImageUpdates::new(ctx, None, r.clone(), &build(json!({})), true, 0);
+        // (the clock was put right while the server runs)
+        u.started_at = now_ms() + YEAR_MS;
+        *u.last_check.lock().unwrap() = now_ms() + YEAR_MS;
+        u.tick();
+        let n = r.calls.lock().unwrap().len();
+        assert!(n > 0, "checked at once");
+        assert!(u.status().unwrap()["checkedAt"].as_i64().unwrap() <= now_ms());
+        // eleven minutes after that check: the next one is due in half a day, not now
+        u.state.lock().unwrap()["checkedAt"] = json!(now_ms() - 11 * 60 * 1000);
+        u.forget_last_check();
+        u.tick();
+        assert_eq!(r.calls.lock().unwrap().len(), n);
+        // a check asked for goes on too
+        *u.last_check.lock().unwrap() = now_ms() + YEAR_MS;
+        u.check().unwrap();
+        assert!(r.calls.lock().unwrap().len() > n);
     }
 
     #[test]

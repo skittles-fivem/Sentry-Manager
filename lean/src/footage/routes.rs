@@ -187,6 +187,11 @@ fn day_bytes(vid: &str, list: &Arc<crate::scanner::FileList>) -> Arc<Vec<(String
     days
 }
 
+/// The footage a vehicle has, in bytes.
+fn bytes_now(app: &App, vid: &str) -> f64 {
+    app.state_of(vid).map_or(0.0, |inv| day_bytes(vid, &inv.file_list).iter().map(|(_, b)| *b as f64).sum())
+}
+
 /// The footage a vehicle got a day lately, in bytes.
 fn bytes_a_day(app: &App, vid: &str) -> f64 {
     let days = app.state_of(vid).map(|inv| day_bytes(vid, &inv.file_list));
@@ -194,12 +199,13 @@ fn bytes_a_day(app: &App, vid: &str) -> f64 {
 }
 
 /// The bytes a day of the last 14 days, from each day's (oldest first); of fewer days only when the
-/// archive itself began in them, not when the car stood for a while.
+/// archive itself began in them, not when the car stood for a while. (A day from before the car set
+/// its clock is not when it began.)
 fn rate_of(days: &[(String, u64)], now: f64) -> f64 {
     const DAY: f64 = 86_400_000.0;
     let since = chrono::DateTime::from_timestamp_millis((now - 14.0 * DAY) as i64).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
     let bytes: u64 = days.iter().filter(|(d, _)| !d.is_empty() && *d >= since).map(|(_, b)| b).sum();
-    let span = match days.iter().map(|(d, _)| d).find(|d| !d.is_empty()) {
+    let span = match days.iter().map(|(d, _)| d).find(|d| d.as_str() >= super::inventory::FIRST_DAY) {
         Some(d) if *d >= since => {
             let t = js::day_ms(d);
             ((now - t) / DAY).round().max(1.0).min(14.0)
@@ -224,19 +230,29 @@ fn same_disk(a: &super::share::Share, b: &super::share::Share) -> bool {
     server(a).is_some() && server(a) == server(b) && x.total_bytes == y.total_bytes && x.total_bytes.is_some_and(|t| near(x.free_bytes, y.free_bytes, t))
 }
 
+/// Whether a cleanup rule keeps the disk from filling, and the bytes the footage may still grow
+/// before its size limit is reached. None: it frees no space. A rule only moves footage to the
+/// Recycle Bin, on the same disk: space is free once the bin is emptied after some days.
+fn room_to_limit(policy: &Value, used: f64) -> Option<f64> {
+    let set = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0);
+    if !js::truthy(policy.get("enabled")) || set(policy.get("binDays")).is_none() {
+        return None;
+    }
+    if policy.get("keepDays").is_some_and(|k| super::policies::CATEGORIES.iter().all(|c| set(k.get(*c)).is_some())) {
+        return Some(0.0);
+    }
+    set(policy.get("maxGB")).map(|gb| (gb * 1024f64.powi(3) - used).max(0.0))
+}
+
 /// index.js storageOf: days until full, from the free space and the footage a day lately, of
 /// every vehicle on the same disk (`sharedPerDay` says their sum, when others add to it).
 fn storage_of(app: &App, v: &Vehicle, policy: &Value) -> Value {
     let Some(share) = app.vehicles.share(&v.id) else { return Value::Null };
     let st = share.state();
     let (Some(free), total) = (st.free_bytes, st.total_bytes) else { return Value::Null };
-    let is_capped = |policy: &Value| {
-        js::truthy(policy.get("enabled"))
-            && policy.get("keepDays").and_then(Value::as_object).is_some_and(|k| k.values().all(|d| d.as_f64().is_some_and(|x| x.is_finite() && x > 0.0)))
-    };
     let per_day = bytes_a_day(app, &v.id);
     let mut all = per_day;
-    let mut capped = is_capped(policy);
+    let mut room = room_to_limit(policy, bytes_now(app, &v.id));
     for other in app.vehicles.list().iter().filter(|o| o.id != v.id) {
         if !app.vehicles.share(&other.id).is_some_and(|s| same_disk(&share, &s)) {
             continue;
@@ -245,13 +261,15 @@ fn storage_of(app: &App, v: &Vehicle, policy: &Value) -> Value {
         if more > 0.0 {
             all = if all.is_nan() { more } else { all + more };
             // (the disk fills when one of them has no limit)
-            capped = capped && super::policies::get(app, &other.id).is_ok_and(|p| is_capped(&p));
+            let its = super::policies::get(app, &other.id).ok().and_then(|p| room_to_limit(&p, bytes_now(app, &other.id)));
+            room = room.zip(its).map(|(a, b)| a + b);
         }
     }
     let mut out = json!({
         "free": free, "total": total, "perDay": js::num(per_day.round()),
         "daysLeft": if all > 0.0 { js::num((free as f64 / all).floor()) } else { Value::Null },
-        "capped": capped
+        // (a size limit the disk is full before is none)
+        "capped": room.is_some_and(|r| r <= free as f64)
     });
     if all > 0.0 && all != per_day {
         out["sharedPerDay"] = js::num(all.round());
@@ -270,6 +288,10 @@ pub fn vehicle_summary(app: &App, v: &Vehicle) -> Res<Value> {
     // (the folder answers, but the last scan could not see the footage)
     if let Some(e) = st.as_ref().filter(|s| s.unseen).and_then(|s| s.last_error.as_ref()) {
         out.insert("scanError".into(), json!(e));
+    }
+    // (or could see only part of it)
+    if let Some(e) = st.as_ref().filter(|s| s.scanned && !s.unseen).and_then(|s| s.last_error.as_ref()) {
+        out.insert("scanPartial".into(), json!(e));
     }
     let (items, bytes) = app.core.db().bin_totals(&v.id)?;
     out.insert("binBytes".into(), json!(bytes));
@@ -604,7 +626,13 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
             if let Some(v) = &vid {
                 tri!(vehicle_or_404(app, v));
             }
-            let out = bin::empty(app, vid.as_deref());
+            // (the items the question was about: what reached the bin since stays; a list that is
+            // none never means all)
+            if b.get("ids").is_some_and(|i| !i.is_array()) {
+                return fail(Fail::new(400, "ids is a list of Recycle Bin items."));
+            }
+            let ids = b.get("ids").map(|_| ids_of(b));
+            let out = bin::empty(app, vid.as_deref(), ids.as_deref());
             // (told also when it stopped on the way: some items are gone)
             app.core.announce("bin");
             let out = tri!(out);
@@ -958,6 +986,26 @@ mod tests {
         assert_eq!(rate_of(&days(&[("2026-12-14", 400), ("2026-12-18", 400)]), now), 160.0);
         assert_eq!(rate_of(&days(&[("2026-10-19", 500)]), now), 0.0);
         assert_eq!(rate_of(&[], now), 0.0);
+        // a clip from before the car set its clock does not make a new archive an old one
+        assert_eq!(rate_of(&days(&[("", 3), ("1970-01-01", 5), ("2026-12-18", 1400)]), now), 1400.0);
+    }
+
+    #[test]
+    fn only_a_rule_that_empties_the_bin_keeps_the_disk_from_filling() {
+        let f = crate::footage::testing::on_core("routes-capped");
+        let v = f.app.vehicle("car").unwrap();
+        let gib = 1024u64.pow(3);
+        f.app.vehicles.share("car").unwrap().set_state(|s| (s.free_bytes, s.total_bytes) = (Some(100 * gib), Some(200 * gib)));
+        let capped = |rule: Value| storage_of(&f.app, &v, &rule)["capped"].clone();
+        let days = json!({ "Recent": 7, "Sentry": 7, "Saved": 7, "Other": 7 });
+        let some = json!({ "Recent": 7, "Sentry": 7, "Saved": null, "Other": 7 });
+        assert_eq!(capped(json!({ "enabled": true, "keepDays": days, "binDays": null })), false, "the bin is on the same disk");
+        assert_eq!(capped(json!({ "enabled": true, "keepDays": days, "binDays": 7 })), true);
+        assert_eq!(capped(json!({ "enabled": false, "keepDays": days, "binDays": 7 })), false);
+        assert_eq!(capped(json!({ "enabled": true, "keepDays": some, "binDays": 7 })), false);
+        assert_eq!(capped(json!({ "enabled": true, "keepDays": some, "maxGB": 50, "binDays": 7 })), true);
+        assert_eq!(capped(json!({ "enabled": true, "keepDays": some, "maxGB": 50, "binDays": null })), false);
+        assert_eq!(capped(json!({ "enabled": true, "keepDays": some, "maxGB": 500, "binDays": 7 })), false, "more than the disk holds");
     }
 
     #[test]
@@ -969,7 +1017,9 @@ mod tests {
             std::fs::write(clips.join(format!("{n}-front.mp4")), b"clip").unwrap();
         }
         // (dated 1970 here too: every look at it goes by when it came)
-        f.app.scan_now("car", false).unwrap();
+        let st = f.app.scan_now("car", false).unwrap();
+        let totals = crate::footage::inventory::totals(&st.recordings, st.files, 0.0);
+        assert_eq!((&totals["recordings"], &totals["days"], &totals["firstDay"]), (&json!(2), &json!(1), &json!("2020-01-01")));
         let who = Caller { user: Some("admin".into()), client: "127.0.0.1".into(), admin_here: true, confirmed: true };
         let preview = |day: &str, through: bool| match handle(&f.app, &who, "POST", &["vehicles", "car", "trash-days"], &HashMap::new(), Some(&json!({ "day": day, "through": through, "preview": true }))).unwrap().unwrap() {
             Reply::Json(v) => (v["recordings"].as_u64().unwrap(), v["oldest"].clone(), v["protected"].clone(), v.get("arrivedLater").cloned()),

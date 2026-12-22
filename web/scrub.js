@@ -37,6 +37,8 @@ const REST_MS = 140;
 const AHEAD = 3;
 // One that could not be made is not asked for again for this long
 const FAILED_MS = 120000;
+// The server too busy to make one now (503): asked again after this, while it is still wanted
+const BUSY_MS = 5000;
 
 const images = new Map(); // path -> { img, ready, last, lit }
 const failed = new Map(); // path -> when
@@ -127,10 +129,21 @@ function look(img) {
   } catch { return { last: COLS * ROWS - 1, lit: new Array(COLS * ROWS).fill(true) }; /* drawn as it is */ }
 }
 
+/** Whether a picture that did not load is one the server was only too busy to make (an image does not say why). */
+async function wasBusy(url, signal) {
+  try {
+    const res = await fetch(url, { credentials: 'same-origin', signal });
+    res.body?.cancel?.().catch(() => { /* not needed */ });
+    return res.status === 503 || (res.ok ? 'made' : false); // (made: while it was asked)
+  } catch { return false; }
+}
+
 function load(path) {
   const img = new Image();
   img.decoding = 'async';
-  const e = { img, ready: false, last: COLS * ROWS - 1, lit: [] };
+  const url = `/api/scrub?v=2&path=${encodeURIComponent(path)}`; // v: previews made exact (server/scrubFrames.js)
+  const e = { img, ready: false, last: COLS * ROWS - 1, lit: [], stop: new AbortController() };
+  let made = false;
   const fail = () => {
     if (images.get(path) !== e) return;
     images.delete(path);
@@ -148,8 +161,15 @@ function load(path) {
     tell(path, true);
     loadAhead();
   };
-  img.onerror = fail;
-  img.src = `/api/scrub?v=2&path=${encodeURIComponent(path)}`; // v: previews made exact (server/scrubFrames.js)
+  img.onerror = async () => {
+    const busy = await wasBusy(url, e.stop.signal);
+    if (images.get(path) !== e) return;
+    // (one that is there and still does not load is damaged: loaded once more, not for ever)
+    if (!busy || (busy === 'made' && made)) { fail(); return; }
+    made = busy === 'made';
+    setTimeout(() => { if (images.get(path) === e) img.src = url; }, made ? 0 : BUSY_MS);
+  };
+  img.src = url;
   images.set(path, e);
   while (images.size > MAX_IMAGES) drop(images.keys().next().value);
 }
@@ -159,6 +179,7 @@ function drop(path) {
   images.delete(path);
   if (!e || e.ready) return;
   waiters.delete(path);
+  e.stop.abort();
   e.img.onload = null;
   e.img.onerror = null;
   e.img.removeAttribute('src');

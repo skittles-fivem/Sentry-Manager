@@ -18,6 +18,7 @@ export default {
     let statErr = null;
     let timer = 0;
     let logTimer = 0;
+    let agoTimer = 0;
     let dayInfo = null;
     const hist = { cpu: [], mem: [], gpu: [], power: [], rx: [], tx: [], dr: [], dw: [], temp: [] };
     const log = { level: local.get('log.level', 'problems'), text: '', scope: '', follow: local.get('log.follow', true), lines: [] };
@@ -85,6 +86,14 @@ export default {
       const s = String(value).padStart(n, ' ').slice(-Math.max(n, String(value).length));
       return `<span class="odo" aria-hidden="true">${[...s].map((c) => `<i>${c === ' ' ? '0' : h(c)}</i>`).join('')}</span>`;
     };
+    // an age that drawAges keeps right between two redraws
+    const age = (at) => `<span data-ago="${h(at || '')}">${h(since(at))}</span>`;
+    function drawAges() {
+      for (const x of el.querySelectorAll('[data-ago]')) {
+        const text = since(Number(x.dataset.ago));
+        if (x.textContent !== text) x.textContent = text;
+      }
+    }
     function drawCluster() {
       const v = car();
       const sh = v?.share || {};
@@ -97,7 +106,7 @@ export default {
       // what the trip counters cover when there are more days than one page
       const span = dayInfo && dayInfo.days > dayInfo.shown ? `last ${dayInfo.shown} days` : '';
       $('#d-trip').innerHTML = `
-        <div class="trip-h"><span>${ico('car')}${h(v ? v.name : 'No vehicle')}</span><span class="faint tiny">${v ? (v.scanning ? 'scanning…' : `inventory ${since(inv.scannedAt)}`) : ''}</span></div>
+        <div class="trip-h"><span>${ico('car')}${h(v ? v.name : 'No vehicle')}</span><span class="faint tiny">${v ? (v.scanning ? 'scanning…' : `inventory ${age(inv.scannedAt)}`) : ''}</span></div>
         <div class="trips">
           <div class="tr"><span class="tr-l">TRIP A · footage hours${span ? `, ${span}` : ''}</span>${digits(ok(hours) ? hours.toFixed(1) : '0.0', 6)}<span class="sr-only">${ok(hours) ? hours.toFixed(1) : 0} hours of footage</span></div>
           <div class="tr"><span class="tr-l">TRIP B · clips${span ? `, ${span}` : ''}</span>${digits(dayInfo?.clips ?? 0, 6)}<span class="sr-only">${dayInfo?.clips ?? 0} clips</span></div>
@@ -280,7 +289,7 @@ export default {
           ${(() => { const f = fullIn(v.storage); return f ? `<p class="small num ${f.tone === 'bad' ? 'badtx' : f.tone === 'warn' ? 'warm' : 'dim'}">${h(f.text)}</p>` : ''; })()}
           <div class="row">${cats}</div>
           <div data-savings-chart="${h(v.id)}"></div>
-          ${sh.warning ? `<p class="small warm">${h(sh.warning)}</p>` : ''}${sh.lastError ? `<p class="small badtx">${h(sh.lastError)}</p>` : v.scanError ? `<p class="small badtx">${h(v.scanError)}</p>` : ''}
+          ${sh.warning ? `<p class="small warm">${h(sh.warning)}</p>` : ''}${sh.lastError ? `<p class="small badtx">${h(sh.lastError)}</p>` : v.scanError ? `<p class="small badtx">${h(v.scanError)}</p>` : v.scanPartial ? `<p class="small warm">Part of the footage can’t be read. ${h(v.scanPartial)}</p>` : ''}
           <div class="row"><button class="btn sm" type="button" data-scan="${h(v.id)}">${ico('refresh')}Refresh inventory</button>${sh.healthy ? '' : `<button class="btn sm" type="button" data-recon="${h(v.id)}">Reconnect</button>`}</div></div>`;
       }).join('');
       box.querySelectorAll('[data-scan]').forEach((b) => { b.onclick = () => act(b, async () => { await api(`/api/vehicles/${encodeURIComponent(b.dataset.scan)}/scan`, { body: {} }); toast('Refreshing the inventory. Jobs shows the progress.'); }); });
@@ -288,7 +297,7 @@ export default {
     }
     function drawAttn() {
       const open = app.notes.filter((n) => !n.resolvedAt).slice(0, 5);
-      $('#d-attn').innerHTML = open.length ? open.map((n) => `<div class="attn ${h(n.level)}"><span class="attn-dot" aria-hidden="true"></span><div><b>${h(unitText(n.title))}</b><p class="small dim">${h(unitText(n.message || ''))}</p><p class="tiny faint">${h(since(n.createdAt))}</p></div></div>`).join('') : '<p class="dim small">All clear. Nothing needs you right now.</p>';
+      $('#d-attn').innerHTML = open.length ? open.map((n) => `<div class="attn ${h(n.level)}"><span class="attn-dot" aria-hidden="true"></span><div><b>${h(unitText(n.title))}</b><p class="small dim">${h(unitText(n.message || ''))}</p><p class="tiny faint">${age(n.createdAt)}</p></div></div>`).join('') : '<p class="dim small">All clear. Nothing needs you right now.</p>';
     }
 
     // ---------- black box ----------
@@ -349,6 +358,7 @@ export default {
       timer = setTimeout(poll, 2000);
     }
     logTimer = setInterval(() => { if (log.follow && document.visibilityState === 'visible') loadLog(); }, 5000);
+    agoTimer = setInterval(() => { if (document.visibilityState === 'visible') liveDraw([el.querySelector('.cluster'), $('#d-attn')], drawAges); }, 30000);
 
     await loadDays();
     drawCluster();
@@ -359,7 +369,7 @@ export default {
     loadLog();
 
     return {
-      unmount() { alive = false; clearTimeout(timer); clearInterval(logTimer); },
+      unmount() { alive = false; clearTimeout(timer); clearInterval(logTimer); clearInterval(agoTimer); },
       async onTopics(t) {
         if (t.some((x) => ['vehicles', 'inventory', 'bin'].includes(x))) { await loadDays(); liveDraw(el.querySelector('.cluster'), drawCluster); liveDraw($('#d-cars'), drawCars); }
         if (t.includes('notifications')) { liveDraw($('#d-attn'), drawAttn); liveDraw($('#d-lamps'), drawLamps); }

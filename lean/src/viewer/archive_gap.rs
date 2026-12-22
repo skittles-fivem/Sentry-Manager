@@ -641,7 +641,8 @@ pub fn analyze(files: &Files, inp: &Input) -> Analysis {
     // late: clips still reaching the share hours after they were recorded
     let mut bulk = 0;
     for c in &clips {
-        if in_window(c.s) {
+        // (a converted clip is a new file: it was made here, it did not just arrive)
+        if in_window(c.s) || encoded.contains(c.rel) {
             continue;
         }
         if let Some(a) = c.arrival {
@@ -1756,6 +1757,21 @@ mod tests {
         assert_eq!(res.signals["speed"], json!(true));
         assert_eq!(res.signals["recent"], json!(true));
         assert!(res.stalled.is_null());
+    }
+
+    #[test]
+    fn old_clips_converted_in_place_do_not_hide_the_late_clips_of_a_day() {
+        let now = js::utc_seconds(2026, 11, 10, 12, 0, 0) * 1000.0;
+        let arrival = now - 3600.0 * 1000.0;
+        let late: Vec<String> = (0..4).map(|m| format!("TeslaCam/RecentClips/2026-11-09_20-{m:02}-00-front.mp4")).collect();
+        let old: Vec<String> = (0..BULK_FILES).map(|m| format!("TeslaCam/RecentClips/2026-10-21_08-{m:02}-00-front.mp4")).collect();
+        let list: Vec<(&str, &str, f64)> = late.iter().chain(&old).map(|r| (r.as_str(), "front", arrival)).collect();
+        let fs = files(&list);
+        let run = |encoded: HashSet<String>| analyze(&fs, &Input { now_ms: now, tz: "UTC", encoded, ..Default::default() }).days.get("2026-11-09").cloned();
+        let day = run(old.iter().cloned().collect()).expect("clips still arriving");
+        assert_eq!((day["state"].clone(), day["lateClips"].clone()), (json!("filling"), json!(4)));
+        // the same files not converted: a bulk copy, which says nothing of late clips
+        assert!(run(HashSet::new()).is_none());
     }
 
     #[test]

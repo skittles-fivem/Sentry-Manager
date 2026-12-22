@@ -248,6 +248,14 @@ fn days(app: &App, v: &Vehicle, q: &HashMap<String, String>) -> Res {
     state_fields(st.as_ref(), &mut out);
     out.insert("dates".into(), json!(dates(&recs)));
     out.insert("days".into(), json!(shown));
+    // (days whose footage was deleted here or is in the Recycle Bin: not missing)
+    match crate::footage::bin::removed_days(app, &v.id) {
+        Ok(d) if !d.is_empty() => {
+            out.insert("removedDays".into(), json!(d));
+        }
+        Ok(_) => {}
+        Err(e) => return failed(app, &format!("GET /api/vehicles/{}/days", v.id), &e.message),
+    }
     ok(Value::Object(out))
 }
 
@@ -536,14 +544,15 @@ fn roots(app: &App) -> Vec<PathBuf> {
 /// when that guard refuses, the vehicles' folders alone as before. Never the Recycle Bin.
 #[cfg(test)]
 fn media_target(p: &str, vehicle_roots: &[PathBuf], guard: Option<crate::viewer::studio::Guard>) -> Option<(PathBuf, Vec<PathBuf>)> {
-    media_target_real(p, vehicle_roots, &media::RealRoots::of(vehicle_roots), guard)
+    media_target_real(p, vehicle_roots, &media::RealRoots::of(vehicle_roots), guard, None)
 }
 
-/// media_target with the vehicles' real paths found already.
-fn media_target_real(p: &str, vehicle_roots: &[PathBuf], real_roots: &media::RealRoots, guard: Option<crate::viewer::studio::Guard>) -> Option<(PathBuf, Vec<PathBuf>)> {
+/// media_target with the vehicles' real paths found already. `only`: a watch-only caller, who
+/// gets nothing but the footage of the vehicles' folders.
+fn media_target_real(p: &str, vehicle_roots: &[PathBuf], real_roots: &media::RealRoots, guard: Option<crate::viewer::studio::Guard>, only: Option<&crate::viewer::studio::FootageOnly>) -> Option<(PathBuf, Vec<PathBuf>)> {
     let found = guard.and_then(|g| g.resolve(p).map(|real| (real, g.roots)));
     let found = found.or_else(|| media::resolve_inside_real(p, real_roots).map(|real| (real, vehicle_roots.to_vec())));
-    found.filter(|(real, _)| !media::hidden_path(&path_str(real)))
+    found.filter(|(real, _)| !media::hidden_path(&path_str(real)) && only.is_none_or(|o| o.serves(real, false)))
 }
 
 fn media(app: &App, method: &Method, headers: &HeaderMap, q: &HashMap<String, String>) -> Res {
@@ -553,7 +562,8 @@ fn media(app: &App, method: &Method, headers: &HeaderMap, q: &HashMap<String, St
     let real_roots = media::RealRoots::of(&vehicle_roots);
     let viewer = crate::viewer::get();
     let guard = viewer.map(|v| crate::viewer::studio::readable(&*v.ctx));
-    match media_target_real(&p, &vehicle_roots, &real_roots, guard) {
+    let only = viewer.and_then(|v| crate::viewer::studio::FootageOnly::of(&*v.ctx));
+    match media_target_real(&p, &vehicle_roots, &real_roots, guard, only.as_ref()) {
         // footage playing (bytes of a clip sent, not a HEAD or a refusal): background reading
         // slows to one clip at a time while they go out, and for a while after (not for a
         // filmstrip, thumbnail or other file outside the vehicles' folders)
@@ -913,7 +923,37 @@ mod tests {
         assert!(allowed.contains(&data.join("clip-thumbnails")), "the open is checked against the same roots");
         assert!(media_target(&path_str(&files[0]), &vehicles, None).is_some(), "without the viewer: the vehicles' folders");
         assert!(media_target(&path_str(&files[2]), &vehicles, None).is_none());
+        // the bin under another spelling, as a share that ignores letter case opens it
+        let spelled = car.join(".Sentry-Recycle-BIN/b.mp4");
+        std::fs::create_dir_all(spelled.parent().unwrap()).unwrap();
+        std::fs::write(&spelled, b"x").unwrap();
+        assert!(ok(&spelled).is_none() && media_target(&path_str(&spelled), &vehicles, None).is_none(), "the bin in another letter case");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn media_gives_a_watch_only_caller_only_footage_of_a_vehicles_folder() {
+        use crate::viewer::studio::{readable, FootageOnly};
+        let car = crate::viewer::testkit::Car::new("media-watch-only");
+        std::fs::create_dir_all(car.data.join("clip-thumbnails")).unwrap();
+        let (clip, thumb, other, strip) = (car.root.join("a.mp4"), car.root.join("thumb.png"), car.root.join("notes.txt"), car.data.join("clip-thumbnails/s.jpg"));
+        for f in [&clip, &thumb, &other, &strip] {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let vehicles = vec![car.root.clone()];
+        let real = media::RealRoots::of(&vehicles);
+        // (with the viewer's guard, and with the vehicles' folders alone)
+        let gives = |p: &Path, guarded: bool| {
+            let only = FootageOnly::of(&*car.ctx);
+            media_target_real(&path_str(p), &vehicles, &real, guarded.then(|| readable(&*car.ctx)), only.as_ref()).is_some()
+        };
+        assert!(gives(&other, true) && gives(&other, false), "an admin: as before");
+        car.ctx.watch_only.store(true, std::sync::atomic::Ordering::SeqCst);
+        for guarded in [true, false] {
+            assert!(gives(&clip, guarded) && gives(&thumb, guarded));
+            assert!(!gives(&other, guarded));
+        }
+        assert!(gives(&strip, true), "a filmstrip");
     }
 
     #[test]

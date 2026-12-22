@@ -147,7 +147,8 @@
     vehicleId: store.get('vehicle', null),
     notes: [],
     // open: the days the reader opened (none opens by itself)
-    footage: { category: 'all', date: '', offset: 0, data: null, selected: new Set(), expanded: new Set(), open: new Set(), vehicleId: null, dayRecs: new Map() },
+    // pickedRecs: the recordings read so far, by filter (view) and day: a closed day keeps its tick
+    footage: { category: 'all', date: '', offset: 0, data: null, selected: new Set(), expanded: new Set(), open: new Set(), vehicleId: null, dayRecs: new Map(), pickedRecs: new Map(), view: '' },
     system: null
   };
   const current = () => state.vehicles.find((v) => v.id === state.vehicleId) || state.vehicles[0] || null;
@@ -302,6 +303,9 @@
   // what a poll redraws in Overview > Server: the head's line and chips, and
   // the tiles (a highlight in the vehicle tiles or the logs holds no numbers)
   const monitorSelecting = (root) => Boolean(root) && (selecting(root.querySelector('.nd-head')) || selecting(root.querySelector('.nd-body')));
+  // a window is open, or the reader fills in a field: a redraw of the page would get in the way
+  // (a switch the page keeps itself, data-kept, is redrawn as it is)
+  const occupied = () => policyEdited() || Boolean(document.querySelector('dialog[open]')) || Boolean(document.activeElement?.matches('input:not([data-kept]), select, textarea'));
   function catchUp() {
     if (held.monitor && !monitorSelecting($('nd-server'))) {
       held.monitor = false;
@@ -311,15 +315,18 @@
       held.logs = false;
       drawLogs();
     }
-    if (held.page && !selecting(page)) {
+    if (held.page && !selecting(page) && !occupied()) {
       held.page = false;
-      if (!policyEdited()) render();
+      render();
     }
   }
   document.addEventListener('pointerdown', (e) => { pressing = e.button === 0 ? e.target : null; }, true);
   document.addEventListener('pointerup', () => { pressing = null; setTimeout(catchUp, 0); }, true);
   document.addEventListener('pointercancel', () => { pressing = null; setTimeout(catchUp, 0); }, true);
   document.addEventListener('selectionchange', () => { if (!pressing) catchUp(); });
+  // a window closed (close does not bubble) or a field left: what changed meanwhile is drawn now
+  document.addEventListener('close', () => { setTimeout(catchUp, 0); }, true);
+  document.addEventListener('focusout', () => { setTimeout(catchUp, 0); });
 
   // The Overview is one window, the Server section: the selected vehicle's
   // archive and free space at its top (with Nerd stats off too), then what
@@ -823,7 +830,7 @@
     const problem = !s.healthy ? '<span class="chip red">Share unavailable</span>' : v.scanError ? '<span class="chip red">Footage not readable</span>' : s.writable === false ? `<span class="chip amber">${s.full ? 'Share full' : 'Read-only share'}</span>` : '';
     const scanned = v.scanning ? 'scanning…' : inv ? sinceText(inv.scannedAt, at) || '—' : 'not yet';
     // (the folder answers, but the footage is not there: its drive is not mounted)
-    const unread = s.healthy && v.scanError ? `<div class="note amber">${esc(v.scanError)}</div>` : '';
+    const unread = !s.healthy ? '' : v.scanError ? `<div class="note amber">${esc(v.scanError)}</div>` : v.scanPartial ? `<div class="note amber">Part of the footage can’t be read. ${esc(v.scanPartial)}</div>` : '';
     const inventory = ndTile('Inventory', 'last discovered', unread + ndBig(inv && fin(inv.bytes) ? size(inv.bytes) : '—', 'all categories')
       + ndKv([
         ['Recordings', inv ? Number(inv.recordings || 0).toLocaleString() : '—'],
@@ -1237,7 +1244,7 @@
       page.innerHTML = `${html}<div class="empty">Add a vehicle in Settings first.</div>`;
       return;
     }
-    if (f.vehicleId !== v.id) Object.assign(f, { vehicleId: v.id, open: new Set(), offset: 0 });
+    if (f.vehicleId !== v.id) Object.assign(f, { vehicleId: v.id, open: new Set(), offset: 0, pickedRecs: new Map() });
     const q = new URLSearchParams({ category: f.category, offset: String(f.offset), limit: String(DAYS_PER_PAGE) });
     if (f.date) q.set('date', f.date);
     if (f.prot) q.set('protected', f.prot);
@@ -1273,7 +1280,10 @@
     }
     f.dayHours = byHour;
     const sel = [...f.selected];
-    const selRecs = f.data.recordings.filter((r) => f.selected.has(r.id));
+    const view = `${f.category}|${f.prot || ''}|`;
+    f.view = view;
+    for (const [day, list] of loaded) if (list) f.pickedRecs.set(view + day, list);
+    const selRecs = knownRecs(f, sel);
     html += `<div class="filters">
         <label class="field">Category<select class="input" id="f-cat">
           ${['all', 'Recent', 'Sentry', 'Saved', 'Other'].map((c) => `<option value="${c}"${f.category === c ? ' selected' : ''}>${c === 'all' ? 'All categories' : `${c}`}</option>`).join('')}</select></label>
@@ -1327,9 +1337,9 @@
       const n = f.selected.size;
       page.querySelector('.selpanel .count').textContent = `${n} selected`;
       for (const id of ['sel-trash', 'sel-protect', 'sel-clear']) $(id).disabled = !n;
-      $('sel-unprotect').disabled = !f.data.recordings.some((r) => r.protected && f.selected.has(r.id));
+      $('sel-unprotect').disabled = !knownRecs(f, [...f.selected]).some((r) => r.protected);
       page.querySelectorAll('.day').forEach((el) => {
-        const whole = footDays.ofOneDay(f.dayRecs.get(el.dataset.day) || []).list;
+        const whole = footDays.ofOneDay(f.dayRecs.get(el.dataset.day) || f.pickedRecs.get(f.view + el.dataset.day) || []).list;
         el.querySelector('[data-select-day]').checked = whole.length > 0 && whole.every((r) => f.selected.has(r.id));
       });
       page.querySelectorAll('.rec').forEach((el) => {
@@ -1357,8 +1367,10 @@
       el.querySelector('[data-select-day]').onchange = async (e) => {
         const on = e.target.checked;
         try {
-          const all = f.dayRecs.get(day) || (await api(`/api/vehicles/${v.id}/recordings?${recQ(day)}`)).recordings;
+          // (unticked: what the tick selected; ticked: read now)
+          const all = f.dayRecs.get(day) || (!on && f.pickedRecs.get(view + day)) || (await api(`/api/vehicles/${v.id}/recordings?${recQ(day)}`)).recordings;
           if (current()?.id !== v.id) return; // (another car was picked while the day was read)
+          f.pickedRecs.set(view + day, all);
           // (never clips of the next day with it)
           const { list, left } = footDays.ofOneDay(all);
           if (on) {
@@ -1564,7 +1576,7 @@
     const open = f.open.has(d.day);
     const failed = f.dayRecs.get(d.day) === null;
     const recs = f.dayRecs.get(d.day) || [];
-    const whole = footDays.ofOneDay(recs).list;
+    const whole = footDays.ofOneDay(f.dayRecs.get(d.day) || f.pickedRecs.get(f.view + d.day) || []).list;
     const allSelected = whole.length > 0 && whole.every((r) => f.selected.has(r.id));
     const cat = (name, chip, word) => (d.byCategory[name] ? `<span class="chip ${chip}">${plural(d.byCategory[name], word)}</span>` : '');
     const thumb = d.thumbId
@@ -1711,9 +1723,18 @@
     }
   }
 
+  /** The recordings of these ids the Footage page has read, those of closed days too. */
+  function knownRecs(f, ids) {
+    const byId = new Map([...f.pickedRecs.values(), f.data?.recordings || []].flat().map((r) => [r.id, r]));
+    return ids.map((id) => byId.get(id)).filter(Boolean);
+  }
+
   async function protect(v, ids, on) {
     if (!ids.length) return;
     await api(`/api/vehicles/${v.id}/protect`, { body: { ids, protected: on } }).then((out) => {
+      // (a closed day is not read again: what the page knows of it follows)
+      const done = new Set(ids);
+      for (const r of [...state.footage.pickedRecs.values()].flat()) if (done.has(r.id)) r.protected = on;
       // (missing: recordings that changed since the page was loaded, so their ids are gone)
       const gone = Number(out.missing) || 0;
       toast(`${on ? 'Protected: policies and Move to trash will skip it.' : 'Protection removed.'}${gone ? ` ${gone.toLocaleString()} changed since the page was loaded and ${gone === 1 ? 'stays as it was' : 'stay as they were'}: refresh and try again.` : ''}`, gone > 0);
@@ -1723,7 +1744,7 @@
 
   async function trash(v, ids) {
     if (!ids.length) return;
-    const recs = (state.footage.data?.recordings || []).filter((r) => ids.includes(r.id));
+    const recs = knownRecs(state.footage, ids);
     const total = recs.reduce((n, r) => n + r.bytes, 0);
     // how many CAN logs would go with it (null: no CAN Bridge key mapped to the car)
     const can = await api(`/api/vehicles/${v.id}/trash-preview`, { body: { ids } }).then((x) => x.can, () => null);
@@ -1955,10 +1976,19 @@
       const fd = new FormData(form);
       return { enabled: fd.get('enabled') === 'on', runAt: fd.get('runAt'), keepDays: Object.fromEntries(['Recent', 'Sentry', 'Saved', 'Other'].map((c) => [c, fd.get(`keep-${c}`) || null])), binDays: fd.get('binDays') || null, maxGB: fd.get('maxGB') || null };
     };
+    // only what was changed here is sent: a change made on another device meanwhile is never undone
+    const loaded = read();
+    const changes = () => {
+      const now = read();
+      const out = Object.fromEntries(['enabled', 'runAt', 'binDays', 'maxGB'].filter((k) => now[k] !== loaded[k]).map((k) => [k, now[k]]));
+      const kept = Object.entries(now.keepDays).filter(([c, n]) => n !== loaded.keepDays[c]);
+      if (kept.length) out.keepDays = Object.fromEntries(kept);
+      return out;
+    };
     form.onsubmit = async (e) => {
       e.preventDefault();
       try {
-        await api(`/api/vehicles/${v.id}/policy`, { method: 'PUT', body: read() });
+        await api(`/api/vehicles/${v.id}/policy`, { method: 'PUT', body: changes() });
         toast('Policy saved.');
         render();
       } catch (err) {
@@ -1966,9 +1996,10 @@
       }
     };
     $('pol-run').onclick = async () => {
+      let saved = false;
       try {
         // (counted for the form as it is; nothing is saved before the yes)
-        const body = read();
+        const body = changes();
         const p = await api(`/api/vehicles/${v.id}/policy/preview`, { body });
         // (a run with nothing to move still empties the Recycle Bin of old items, when set to)
         const n = p.preview.recordings;
@@ -1976,13 +2007,16 @@
         if (p.preview.known === false) return toast('The footage could not be read yet, so nothing can be moved.', true);
         if (!n && !bin) return toast('Nothing to move right now.');
         const { emptyLine, ranText } = await import('/web/cleanupNotes.js');
-        if (!(await confirmDialog({ title: 'Run the policy now?', body: `${n ? `<p>${plural(n, 'recording')} (${bytes(p.preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}<p>The policy is also saved as it is on the page.</p>`, ok: 'Run now', danger: bin > 0 }))) return;
-        const { policy: saved } = await api(`/api/vehicles/${v.id}/policy`, { method: 'PUT', body });
-        const out = await api(`/api/vehicles/${v.id}/policy/run`, { body: { expect: saved } });
-        toast(ranText(out.moved.length, bin, out.binWaits));
+        if (!(await confirmDialog({ title: 'Run the policy now?', body: `${n ? `<p>${plural(n, 'recording')} (${bytes(p.preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}<p>What you changed on the page is saved too.</p>`, ok: 'Run now', danger: bin > 0 }))) return;
+        await api(`/api/vehicles/${v.id}/policy`, { method: 'PUT', body });
+        saved = true;
+        // (the rule the question was about: changed elsewhere since, it does not run)
+        const out = await api(`/api/vehicles/${v.id}/policy/run`, { body: { expect: p.policy } });
+        toast(ranText(out.moved.length, bin, out.binWaits, out), out.binFailed > 0);
         render();
       } catch (err) {
         toast(err.message, true);
+        if (saved) render(); // (saved but not run: the form as the policy is now)
       }
     };
   };
@@ -2096,9 +2130,11 @@
     });
     if ($('bin-empty')) {
       $('bin-empty').onclick = async () => {
+        // only what the question counts: what arrives while it is open stays in the bin
+        const ids = items.map((i) => i.id);
         if (!(await confirmDialog({ title: 'Empty the Recycle Bin?', body: `<p>${plural(items.length, 'item')} (${bytes(total)}) of ${esc(v ? v.name : 'all vehicles')} will be permanently deleted. This cannot be undone.</p>`, ok: 'Empty Recycle Bin', danger: true }))) return;
         try {
-          const out = await api('/api/bin/empty', { body: { confirm: true, vehicle: v?.id || null } });
+          const out = await api('/api/bin/empty', { body: { confirm: true, vehicle: v?.id || null, ids } });
           toast(`Deleted ${plural(out.deleted, 'item')} (${bytes(out.bytes)}).`, out.failed > 0);
         } catch (err) {
           toast(err.message, true);
@@ -3231,11 +3267,10 @@
       overview: ['vehicles', 'inventory', 'notifications', 'bin'], footage: ['inventory'], jobs: ['jobs'],
       bin: ['bin'], notifications: ['notifications'], policies: policiesTab === 'per-car' ? [] : ['inventory']
     }[state.route] || [];
-    // (not while the reader fills in a field: the redraw would take it
-    // away; a switch the page keeps itself, data-kept, is redrawn as it is)
-    if (topics.some((t) => affects.includes(t)) && !policyEdited() && !document.querySelector('dialog[open]') && !document.activeElement?.matches('input:not([data-kept]), select, textarea')) {
-      // a highlight on the page: the update waits until it is gone
-      if (selecting(page)) held.page = true;
+    if (topics.some((t) => affects.includes(t))) {
+      // an open window, a field being filled in or a highlight on the page:
+      // the update waits until it is gone (catchUp)
+      if (occupied() || selecting(page)) held.page = true;
       else render();
     }
     if (topics.includes('jobs') && state.route !== 'jobs') {

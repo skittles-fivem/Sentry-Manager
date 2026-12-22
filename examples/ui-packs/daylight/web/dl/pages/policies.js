@@ -41,6 +41,7 @@ async function renderRetention(ctx) {
           ${policy.lastTryAt && policy.lastResult?.error ? `<br><span class="small">The last try, ${esc(when(policy.lastTryAt))}, did not run: ${esc(policy.lastResult.error)}</span>` : policy.lastRunAt ? `<br><span class="muted small">Last run ${esc(when(policy.lastRunAt))}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} kept`}.${policy.lastResult?.binWaits ? BIN_WAITS : ''}</span>` : policy.lastResult?.error ? `<br><span class="small">The last try did not run: ${esc(policy.lastResult.error)}</span>` : firstRunText(policy) ? `<br><span class="muted small">${esc(firstRunText(policy))}</span>` : ''}</span></div>
         <div class="row"><button class="btn btn-primary" type="submit">Save rules</button><button class="btn" type="button" id="run">${icon('play')} Run now</button></div>
       </form></div>`;
+    was = read();
     wire();
   };
   const read = () => {
@@ -53,7 +54,16 @@ async function renderRetention(ctx) {
       maxGB: f.get('maxGB') ? Number(f.get('maxGB')) : null
     };
   };
-  const save = async (body = read()) => {
+  // only what was changed here is sent: a change made on another device meanwhile is never undone
+  let was = {};
+  const changes = () => {
+    const now = read();
+    const out = Object.fromEntries(['enabled', 'runAt', 'binDays', 'maxGB'].filter((k) => now[k] !== was[k]).map((k) => [k, now[k]]));
+    const kept = Object.entries(now.keepDays).filter(([c, n]) => n !== was.keepDays[c]);
+    if (kept.length) out.keepDays = Object.fromEntries(kept);
+    return out;
+  };
+  const save = async (body) => {
     const out = await api(`/api/vehicles/${enc(v.id)}/policy`, { method: 'PUT', body });
     policy = out.policy;
     preview = out.preview;
@@ -78,22 +88,23 @@ async function renderRetention(ctx) {
     view.querySelector('#pol').onsubmit = (e) => {
       e.preventDefault();
       busy(e.submitter, async () => {
-        try { await save(); toast('Rules saved.', { kind: 'good' }); draw(); } catch (err) { fail(err); }
+        try { await save(changes()); toast('Rules saved.', { kind: 'good' }); draw(); } catch (err) { fail(err); }
       });
     };
     view.querySelector('#run').onclick = (e) => busy(e.currentTarget, async () => {
       try {
         // (counted for the form as it is; nothing is saved before the yes)
-        const wanted = read();
+        const wanted = changes();
         const would = await api(`/api/vehicles/${enc(v.id)}/policy/preview`, { body: wanted });
         // (a run with nothing to move still empties the Recycle Bin of old items, when set to)
         const bin = Number(would.policy.binDays) || 0;
         if (would.preview.known === false) return toast('The footage couldn’t be read yet, so nothing can be moved.', { kind: 'bad' });
         if (!would.preview.recordings && !bin) return toast('Nothing needs moving right now.');
-        if (!(await confirmDialog({ title: 'Run the rules now?', body: `${would.preview.recordings ? `<p>${plural(would.preview.recordings, 'recording')} (${bytes(would.preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}<p>The rules are also saved as they are on the page.</p>`, ok: 'Run now', danger: bin > 0 }))) return undefined;
+        if (!(await confirmDialog({ title: 'Run the rules now?', body: `${would.preview.recordings ? `<p>${plural(would.preview.recordings, 'recording')} (${bytes(would.preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}<p>What you changed on the page is saved too.</p>`, ok: 'Run now', danger: bin > 0 }))) return undefined;
         await save(wanted);
-        const out = await api(`/api/vehicles/${enc(v.id)}/policy/run`, { body: { expect: policy } });
-        toast(ranText(out.moved?.length, bin, out.binWaits), { kind: 'good' });
+        // (the rule the question was about: changed elsewhere since, it does not run)
+        const out = await api(`/api/vehicles/${enc(v.id)}/policy/run`, { body: { expect: would.policy } }).catch((err) => { fail(err); });
+        if (out) toast(ranText(out.moved?.length, bin, out.binWaits, out), { kind: out.binFailed ? 'bad' : 'good' });
         ({ policy, preview } = await api(`/api/vehicles/${enc(v.id)}/policy`));
         draw();
       } catch (err) { fail(err); }

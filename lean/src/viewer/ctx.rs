@@ -75,6 +75,11 @@ pub trait Ctx: Send + Sync + 'static {
     fn refuse_admin(&self, _headers: &axum::http::HeaderMap) -> Option<(u16, String)> {
         None
     }
+    /// the caller may only watch footage here: a watch-only account, or an admin away from home
+    /// where admin pages are for the home network only
+    fn watch_only(&self) -> bool {
+        false
+    }
     /// who made a change, for an audit line (index.js by(req, user))
     fn who(&self) -> String {
         "local".into()

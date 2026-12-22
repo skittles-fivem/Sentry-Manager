@@ -15,6 +15,10 @@ export async function render(ctx) {
   // whose list is on the page (a vehicle id, or null for all): Empty acts on that one only
   let shown = null;
   let asked = 0;
+  // a change that came while the vehicle picker or a question was open: the list is read again after it
+  let held = false;
+  // an answered Delete forever or Empty is under way: it reads the list again itself
+  let working = false;
   // (false: a newer load is under way, its answer counts)
   const load = async () => {
     const mine = ++asked;
@@ -54,6 +58,8 @@ export async function render(ctx) {
   };
   // (when it fails, the list and the picker go back to the vehicle still shown)
   const refresh = async () => {
+    held = false;
+    working = false;
     const mine = asked + 1;
     try {
       if (!(await load())) return undefined;
@@ -66,6 +72,7 @@ export async function render(ctx) {
     if (ctx.alive()) draw();
     return undefined;
   };
+  const catchUp = () => { if (held && !working && ctx.alive()) refresh(); };
   const wire = () => {
     view.querySelector('#bin-vehicle')?.addEventListener('change', (e) => { filter = e.target.value || null; refresh(); });
     view.querySelectorAll('[data-item]').forEach((row) => {
@@ -80,7 +87,8 @@ export async function render(ctx) {
         refresh();
       });
       row.querySelector('[data-delete]').onclick = async (e) => {
-        if (!(await confirmDialog({ title: 'Delete forever?', body: `<p><b>${esc(item.label)}</b> (${bytes(item.bytes)}) will be permanently deleted from the storage.</p><p class="muted">This can’t be undone.</p>`, ok: 'Delete forever', danger: true }))) return;
+        if (!(await confirmDialog({ title: 'Delete forever?', body: `<p><b>${esc(item.label)}</b> (${bytes(item.bytes)}) will be permanently deleted from the storage.</p><p class="muted">This can’t be undone.</p>`, ok: 'Delete forever', danger: true }))) { catchUp(); return; }
+        working = true;
         await busy(e.currentTarget, async () => {
           try {
             await api(`/api/bin/${enc(item.id)}/delete`, { body: { confirm: true } });
@@ -97,11 +105,13 @@ export async function render(ctx) {
     view.querySelector('#empty')?.addEventListener('click', async (e) => {
       const total = items.reduce((n, i) => n + i.bytes, 0);
       const whose = shown;
+      const ids = items.map((i) => i.id); // (what the question counts: later arrivals stay in the bin)
       const v = whose ? vehicleById(whose) : null;
-      if (!(await confirmDialog({ title: 'Empty the Recycle Bin?', body: `<p>${plural(items.length, 'item')} (${bytes(total)})${v ? ` of ${esc(v.name)}` : ''} will be permanently deleted.</p><p class="muted">This can’t be undone.</p>`, ok: 'Empty Recycle Bin', danger: true }))) return;
+      if (!(await confirmDialog({ title: 'Empty the Recycle Bin?', body: `<p>${plural(items.length, 'item')} (${bytes(total)})${v ? ` of ${esc(v.name)}` : ''} will be permanently deleted.</p><p class="muted">This can’t be undone.</p>`, ok: 'Empty Recycle Bin', danger: true }))) { catchUp(); return; }
+      working = true;
       await busy(e.currentTarget, async () => {
         try {
-          const out = await api('/api/bin/empty', { body: { confirm: true, vehicle: whose } });
+          const out = await api('/api/bin/empty', { body: { confirm: true, vehicle: whose, ids } });
           toast(`Deleted ${plural(out.deleted, 'item')} and freed ${bytes(out.bytes)}.${out.failed ? ` ${out.failed} couldn’t be deleted.` : ''}`, { kind: out.failed ? 'bad' : 'good' });
         } catch (err) { fail(err); }
       });
@@ -111,14 +121,16 @@ export async function render(ctx) {
   };
   draw();
   // (a refresh while the vehicle picker is open closed it: wait until it is left)
-  let held = false;
   const picking = () => Boolean(document.activeElement?.matches('select, input, textarea') && view.contains(document.activeElement));
+  const asking = () => Boolean(document.querySelector('dialog[open]'));
   // (on the shared #view, so it goes when the page is left)
-  const onOut = () => setTimeout(() => { if (held && ctx.alive() && !picking()) { held = false; refresh(); } }, 0);
+  const onOut = () => setTimeout(() => { if (!picking() && !asking()) catchUp(); }, 0);
   view.addEventListener('focusout', onOut);
-  ctx.cleanup(() => view.removeEventListener('focusout', onOut));
+  // (any window that closes, such as What's new; close does not bubble)
+  document.addEventListener('close', onOut, true);
+  ctx.cleanup(() => { view.removeEventListener('focusout', onOut); document.removeEventListener('close', onOut, true); });
   ctx.on('topics', (t) => {
-    if (!t.includes('bin') || document.querySelector('dialog[open]')) return;
-    if (picking()) held = true; else liveDraw(view.firstElementChild || view, () => ctx.alive() && refresh(), 'dl:bin');
+    if (!t.includes('bin')) return;
+    if (picking() || asking()) held = true; else liveDraw(view.firstElementChild || view, () => ctx.alive() && refresh(), 'dl:bin');
   });
 }

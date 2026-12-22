@@ -315,7 +315,8 @@ fn changed() -> Fail {
 }
 
 /// Run the vehicle's policy now. `expect`: the policy the person confirmed; when the saved
-/// one has changed since, nothing runs. The answer is the Recycle Bin move's.
+/// one has changed since, nothing runs. The answer is the Recycle Bin move's, with how many old
+/// items of the bin were deleted for good (`emptied`) and could not be (`binFailed`).
 pub fn run(app: &Arc<App>, vid: &str, expect: Option<&Value>) -> Res<Value> {
     run_as(app, vid, expect, false)
 }
@@ -368,7 +369,10 @@ fn run_as(app: &Arc<App>, vid: &str, expect: Option<&Value>, daily: bool) -> Res
     let result = moved?;
     let mut last = json!({ "moved": result.moved.len(), "skipped": result.skipped.len(), "bytes": result.bytes });
     let mut answer = result.json();
-    if let Some((deleted, freed, waits)) = emptied {
+    // (old items of the bin deleted for good, and those that could not be: also when 0)
+    answer["emptied"] = json!(emptied.map_or(0, |e| e.0));
+    answer["binFailed"] = json!(emptied.map_or(0, |e| e.1));
+    if let Some((deleted, _, freed, waits)) = emptied {
         last["emptied"] = json!(deleted);
         last["freed"] = json!(freed);
         if waits {
@@ -472,19 +476,20 @@ fn undated(app: &App, vid: &str, items: &[super::mdb::BinItem], now_ms: f64) -> 
     Ok(met)
 }
 
-/// Delete for good what has been in the vehicle's Recycle Bin longer than `days`: (deleted, bytes,
-/// whether old items wait until the server's date can be trusted).
+/// Delete for good what has been in the vehicle's Recycle Bin longer than `days`: (deleted, could
+/// not be deleted, bytes, whether old items wait until the server's date can be trusted).
 /// An error when manager.db failed (what is left stays in the bin). `still`: whether the rule is
 /// the one this began with, asked before each item: what is left stays once it is not.
-fn empty_old(app: &App, vid: &str, days: f64, now_ms: f64, still: &dyn Fn() -> Res<bool>) -> Res<(usize, u64, bool)> {
+fn empty_old(app: &App, vid: &str, days: f64, now_ms: f64, still: &dyn Fn() -> Res<bool>) -> Res<(usize, usize, u64, bool)> {
     let before = now_ms - days * DAY_MS;
     let mut deleted = 0;
+    let mut failed = 0;
     let mut bytes = 0;
     let mut stopped = None;
     let items = app.core.db().bin_items(Some(vid))?;
     if !clock_settled(app, now_ms)? {
         app.core.log("policies", Level::Info, &format!("Recycle Bin of {vid}: the server's date is days ahead of when it was last seen, so nothing is deleted for good until the server has run for a day"));
-        return Ok((0, 0, items.iter().any(|i| i.trashed_at < before)));
+        return Ok((0, 0, 0, items.iter().any(|i| i.trashed_at < before)));
     }
     let met = undated(app, vid, &items, now_ms)?;
     for item in items {
@@ -504,7 +509,10 @@ fn empty_old(app: &App, vid: &str, days: f64, now_ms: f64, still: &dyn Fn() -> R
                 }
                 deleted += 1;
             }
-            Err(e) => app.core.log("policies", Level::Warn, &format!("Recycle Bin: could not empty {}: {}", item.label, e.message)),
+            Err(e) => {
+                failed += 1;
+                app.core.log("policies", Level::Warn, &format!("Recycle Bin: could not empty {}: {}", item.label, e.message));
+            }
         }
     }
     if deleted > 0 {
@@ -513,7 +521,7 @@ fn empty_old(app: &App, vid: &str, days: f64, now_ms: f64, still: &dyn Fn() -> R
     if let Some(e) = stopped {
         return Err(e.into());
     }
-    Ok((deleted, bytes, false))
+    Ok((deleted, failed, bytes, false))
 }
 
 /// A run that met footage that cannot be reached now is tried again after this long.
@@ -1049,7 +1057,7 @@ mod tests {
         assert_eq!(f.kept("policy:gone"), None);
         // emptying stops at the next item once the rule changed
         old_item(&f);
-        assert_eq!(empty_old(&f.app, "car", 7.0, js::now(), &|| Ok(false)).unwrap(), (0, 0, false));
+        assert_eq!(empty_old(&f.app, "car", 7.0, js::now(), &|| Ok(false)).unwrap(), (0, 0, 0, false));
         assert!(f.app.core.db().bin_item("old-00000000").unwrap().is_some());
         assert_eq!(empty_old(&f.app, "car", 7.0, js::now(), &|| Ok(true)).unwrap().0, 1);
     }
@@ -1065,6 +1073,23 @@ mod tests {
         assert_eq!((&out["restored"], &out["protected"]), (&json!(1), &json!(true)));
         assert!(run(&f.app, "car", None).unwrap()["moved"].as_array().unwrap().is_empty());
         assert!(f.dir.join(CLIP).exists(), "not moved back");
+    }
+
+    #[test]
+    fn a_run_says_how_many_old_bin_items_were_deleted_and_could_not_be() {
+        let f = with_a_clip("policy-bin-failed");
+        let told = |v: Value| (v["moved"].as_array().unwrap().len(), v["emptied"].clone(), v["binFailed"].clone());
+        on_since_long(&f, json!({}));
+        assert_eq!(told(run(&f.app, "car", None).unwrap()), (0, json!(0), json!(0)), "the bin is not emptied by this rule");
+        on_since_long(&f, json!({ "binDays": 7 }));
+        old_item(&f);
+        let writable = |on: bool| f.app.vehicles.share("car").unwrap().set_state(|s| s.writable = Some(on));
+        writable(false);
+        assert_eq!(told(run(&f.app, "car", None).unwrap()), (0, json!(0), json!(1)));
+        assert!(f.app.core.db().bin_item("old-00000000").unwrap().is_some(), "still listed");
+        writable(true);
+        assert_eq!(told(run(&f.app, "car", None).unwrap()), (0, json!(1), json!(0)));
+        assert!(f.app.core.db().bin_item("old-00000000").unwrap().is_none());
     }
 
     #[test]

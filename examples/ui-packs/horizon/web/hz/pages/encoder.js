@@ -681,11 +681,9 @@ export default {
     }
     function connect() {
       es = new EventSource(`/api/converter/events?client=${encodeURIComponent(me)}`);
-      let first = true;
       es.addEventListener('hello', async () => {
         await call('subscribeProgress');
-        if (!first) refresh();
-        first = false;
+        refresh(); // (the job may have changed while no events came)
       });
       es.addEventListener('converter:progress', (e) => {
         let p;

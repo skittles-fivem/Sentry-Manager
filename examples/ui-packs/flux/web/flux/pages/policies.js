@@ -13,7 +13,8 @@ const retention = {
   async mount(el) {
     // what was typed and not saved yet, per vehicle: a redraw (another car saved, new footage) puts it back
     const typed = new Map();
-    const fields = (form) => [...form.querySelectorAll('[name]')].map((i) => [i.name, i.type === 'checkbox' ? i.checked : i.value]);
+    // (only what differs from the saved policy: a change made on another device meanwhile shows, and is never undone)
+    const fields = (form) => [...form.querySelectorAll('[name]')].filter((i) => (i.type === 'checkbox' ? i.checked !== i.defaultChecked : i.value !== i.defaultValue)).map((i) => [i.name, i.type === 'checkbox' ? i.checked : i.value]);
     const keepTyped = (e) => { const form = e.target.closest('form.pol'); if (form) typed.set(form.dataset.v, fields(form)); };
     el.addEventListener('input', keepTyped);
     el.addEventListener('change', keepTyped);
@@ -54,11 +55,20 @@ const retention = {
           const fd = new FormData(form);
           return { enabled: fd.get('enabled') === 'on', runAt: fd.get('runAt') || '03:30', keepDays: Object.fromEntries(CATS.map((c) => [c, fd.get(`keep-${c}`) ? Number(fd.get(`keep-${c}`)) : null])), binDays: fd.get('binDays') ? Number(fd.get('binDays')) : null, maxGB: fd.get('maxGB') ? Number(fd.get('maxGB')) : null };
         };
+        // what was changed here, as it is sent
+        const changes = () => {
+          const own = new Set(fields(form).map(([name]) => name));
+          const now = read();
+          const out = Object.fromEntries(['enabled', 'runAt', 'binDays', 'maxGB'].filter((k) => own.has(k)).map((k) => [k, now[k]]));
+          const kept = Object.entries(now.keepDays).filter(([c]) => own.has(`keep-${c}`));
+          if (kept.length) out.keepDays = Object.fromEntries(kept);
+          return out;
+        };
         form.onsubmit = (e) => {
           e.preventDefault();
           busy(form.querySelector('[type=submit]'), async () => {
             const was = typed.get(id);
-            await api(url, { method: 'PUT', body: read() });
+            await api(url, { method: 'PUT', body: changes() });
             savedNow(id, was);
             toast('Policy saved.');
             await draw();
@@ -66,7 +76,7 @@ const retention = {
         };
         form.querySelector('[data-run]').onclick = (e) => busy(e.currentTarget, async () => {
           // (counted for the form as it is; nothing is saved before the yes)
-          const body = read();
+          const body = changes();
           const was = typed.get(id);
           const d = await api(`${url}/preview`, { body });
           // (a run with nothing to move still empties the Recycle Bin of old items, when set to)
@@ -74,12 +84,14 @@ const retention = {
           const bin = Number(d.policy?.binDays) || 0;
           if (d.preview?.known === false) { toast('The footage could not be read yet, so nothing can be moved.', 'bad'); return; }
           if (!n && !bin) { toast('Nothing to move right now.'); return; }
-          if (!(await confirmDialog({ title: 'Run the policy now?', body: `${n ? `<p>${plural(n, 'recording')} (<b class="num">${bytes(d.preview.bytes)}</b>) move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}<p>The policy is also saved as it is on the page.</p>`, ok: 'Run now', danger: bin > 0 }))) return;
-          const { policy } = await api(url, { method: 'PUT', body });
+          if (!(await confirmDialog({ title: 'Run the policy now?', body: `${n ? `<p>${plural(n, 'recording')} (<b class="num">${bytes(d.preview.bytes)}</b>) move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(bin)}<p>What you changed on the page is saved too.</p>`, ok: 'Run now', danger: bin > 0 }))) return;
+          await api(url, { method: 'PUT', body });
           savedNow(id, was);
-          const out = await api(`${url}/run`, { body: { expect: policy } });
-          toast(ranText(out.moved?.length, bin, out.binWaits));
-          await draw();
+          try {
+            // (the rule the question was about: changed elsewhere since, it does not run)
+            const out = await api(`${url}/run`, { body: { expect: d.policy } });
+            toast(ranText(out.moved?.length, bin, out.binWaits, out), out.binFailed ? 'bad' : 'ok');
+          } finally { await draw(); }
         });
       });
     };

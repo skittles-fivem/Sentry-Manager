@@ -418,7 +418,9 @@ fn register(srv: &Arc<Server>, r: &mut Router) {
         let s = s.clone();
         Box::pin(async move {
             let c = a.ctx;
-            tokio::task::spawn_blocking(move || crate::api::media_route(s.app(), &c.method, &c.headers, &c.query)).await.unwrap_or_else(|_| internal())
+            // (as the one who asks: a watch-only account gets footage alone)
+            let run = move || as_who(Who::of(&c), || crate::api::media_route(s.app(), &c.method, &c.headers, &c.query));
+            tokio::task::spawn_blocking(run).await.unwrap_or_else(|_| internal())
         })
     });
     let s = srv.clone();

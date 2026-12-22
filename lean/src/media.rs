@@ -71,9 +71,11 @@ pub fn base36(mut n: u64) -> String {
     String::from_utf8(s).unwrap()
 }
 
-/// Paths the viewer must never read: the Recycle Bin and binned files.
+/// Paths the viewer must never read: the Recycle Bin and binned files, in any letter case (a
+/// Windows or NAS share opens a file whatever the case its name is asked in).
 pub fn hidden_path(p: &str) -> bool {
-    p.contains("/.sentry-recycle-bin/") || p.ends_with("/.sentry-recycle-bin") || p.ends_with(".binned")
+    let p = p.to_uppercase();
+    p.ends_with(".BINNED") || p.split('/').any(|part| part == ".SENTRY-RECYCLE-BIN")
 }
 
 /// The real path of p when it lies inside one of the roots (after symlinks), else None.

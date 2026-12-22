@@ -74,7 +74,7 @@ const ADDED = [
   ['GET /api/changelog', "What's new (2026-11): the changelog the image carries, read-only, for any signed-in account, and the builds this account has not been shown"],
   ['POST /api/changelog/seen', "What's new (2026-11): records, in the account's record, the newest build whose changes the account has seen"],
   ['GET /api/mqtt', 'Home Assistant (2026-12): the MQTT settings (the password only as passwordSet) and the connection state, admins only'],
-  ['PUT /api/mqtt', 'Home Assistant (2026-12): saves the MQTT settings and connects or disconnects; a password left out is kept, admins only'],
+  ['PUT /api/mqtt', 'Home Assistant (2026-12): saves the MQTT settings and connects or disconnects; a password left out is kept for the same broker, admins only'],
   ['POST /api/vehicles/:id/policy/preview', 'Run now (2026-12): what the cleanup rule as the page shows it would move, nothing saved, admins only'],
   ['GET /api/vehicles/:id/hours', 'Footage by the hour (2026-12): one entry per clock hour of a day with footage, for any signed-in account'],
   ['POST /api/studio/durations', "The Viewer's clip lengths (2026-12): the seconds of each clip asked for, from its header, or null, for any signed-in account"]

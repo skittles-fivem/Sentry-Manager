@@ -39,15 +39,33 @@ async function renderPage(page, ctx) {
       maxGB: fd.get('maxGB') || null,
     };
   };
+  // Only what was changed on this page is sent (and what it sent before): a change made on another
+  // device since the page was opened is never undone.
+  const loaded = read(),
+    sent = new Set();
+  const changes = () => {
+    const now = read(),
+      out = {},
+      keepDays = {};
+    for (const k of ['enabled', 'runAt', 'binDays', 'maxGB'])
+      if (now[k] !== loaded[k] || sent.has(k)) out[k] = now[k];
+    for (const c of Object.keys(now.keepDays))
+      if (now.keepDays[c] !== loaded.keepDays[c] || sent.has(c)) keepDays[c] = now.keepDays[c];
+    return Object.keys(keepDays).length ? { ...out, keepDays } : out;
+  };
+  const noteSent = (body) =>
+    [...Object.keys(body), ...Object.keys(body.keepDays || {})].forEach((k) => sent.add(k));
   let running = null;
   form.oninput = form.onchange = () => running?.abort();
   form.onsubmit = async (e) => {
     e.preventDefault();
     running?.abort();
     try {
+      const body = changes();
+      noteSent(body);
       await api(`/api/vehicles/${v.id}/policy`, {
         method: 'PUT',
-        body: read(),
+        body,
       });
       toast('Policy saved.');
       if (ctx.alive()) render();
@@ -59,9 +77,10 @@ async function renderPage(page, ctx) {
     if (running?.alive()) return;
     const flow = scope(read, { signal: ctx.scope.signal });
     running = flow;
+    let saved = false;
     try {
       // (counted for the form as it is; nothing is saved before the yes)
-      const body = read();
+      const body = changes();
       const p = await flow.api(`/api/vehicles/${v.id}/policy/preview`, { body });
       const wanted = p.policy;
       if (p.preview.known === false) return toast('The footage could not be read yet, so nothing can be moved.', true);
@@ -69,18 +88,24 @@ async function renderPage(page, ctx) {
       if (
         !(await flow.confirmDialog({
           title: 'Run the policy now?',
-          body: `${p.preview.recordings ? `<p>${plural(p.preview.recordings, 'recording')} (${bytes(p.preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(wanted.binDays)}<p>The policy is also saved as it is on the page.</p>`,
+          body: `${p.preview.recordings ? `<p>${plural(p.preview.recordings, 'recording')} (${bytes(p.preview.bytes)}) will move to the Recycle Bin. You can restore them from there.</p>` : ''}${emptyLine(wanted.binDays)}${Object.keys(body).length ? '<p>Your changes on this page are also saved.</p>' : ''}`,
           ok: 'Run now',
           danger: !!wanted.binDays,
         }))
       )
         return;
-      const { policy: saved } = await flow.api(`/api/vehicles/${v.id}/policy`, { method: 'PUT', body });
-      const out = await flow.api(`/api/vehicles/${v.id}/policy/run`, { body: { expect: saved } });
-      toast(ranText(out.moved.length, wanted.binDays, out.binWaits));
+      noteSent(body);
+      await flow.api(`/api/vehicles/${v.id}/policy`, { method: 'PUT', body });
+      saved = true;
+      // (the rule the question was about: the server refuses when it is another by now)
+      const out = await flow.api(`/api/vehicles/${v.id}/policy/run`, { body: { expect: wanted } });
+      toast(ranText(out.moved.length, wanted.binDays, out.binWaits, out), out.binFailed > 0);
       if (ctx.alive()) render();
     } catch (err) {
-      if (err.name !== 'AbortError') flow.toast(err.message, true);
+      if (err.name === 'AbortError') return;
+      flow.toast(err.message, true);
+      // (refused after the save: the form shows the policy as it is now)
+      if (saved && ctx.alive()) render();
     } finally {
       flow.abort();
       if (running === flow) running = null;

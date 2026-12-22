@@ -6,6 +6,65 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): Lighter, safer, and fewer surprises
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### Improved
+
+- While videos are being converted, open pages no longer reload their lists after every clip. The space saved can be up to a minute behind.
+- Long conversions write far less to the data disk: the list of converted clips is no longer rewritten after nearly every clip, and the Activity line is saved about every 10 seconds. Pauses, failed clips and the end still show at once.
+- Clips converted in place keep their timeline preview, and also their speeds and moments when every frame is confirmed to be in the same second as before, so these are not read from the share again.
+- Automatic conversion's regular checks skip folders that have not changed, and use less memory while a big job runs. Every sixth check still looks at everything.
+- The regular share check updates open pages only when something changed: a share going down, coming back, turning read-only or filling up still shows at once.
+- A Sentry Manager tab in the background no longer reloads for every change. It catches up when you come back to it, and new alerts are still counted meanwhile.
+- The Viewer asks for less when a day opens: only that day's clips, each folder once, and the clip lengths in one request where the clips allow it. A link to an older day goes straight to that day.
+- Viewer in Original and Sentry: the map is only downloaded when a clip has a location to show and the map is on.
+- Playing a whole day in Aurora, Daylight, Flux or Horizon downloads much less for the line on the map, and only once the map is in sight.
+- Viewer in Flux, Aurora and Daylight: with one camera large, the hidden cameras are no longer downloaded and played behind it. Going back to all cameras, the others join at the same second and can take a moment to appear.
+- Footage in Original and Sentry: ticking recordings no longer reloads the days, and the page stays where you scrolled.
+- Footage in Horizon and Flux: All days shows the newest 500 recordings right away and fills in the rest while you look.
+- The footage scan after a restart no longer waits for the check of every Recycle Bin item, and the vehicle list no longer reads every file in the bin to show its size.
+- Deleting many CAN logs opens only the minutes that hold them. Protect, Star and Restore no longer wait while "Also delete its CAN data" is working.
+- Exports: one account can have up to 10 exports waiting or being made, and all accounts together 30. Exports leave some room free on the server's data disk, and only the 10 newest finished ones are kept.
+
+### Fixed
+
+- Emptying the Recycle Bin deletes only the items the question was about. Recordings that arrive in the bin while the question is open stay there.
+- Horizon and Flux: two delete questions can no longer share one window. Each waits for its own answer, so one Yes never also moves "this day and older".
+- Horizon Footage: when new clips arrive, the keyboard stays on the recording you were on. Protect, Delete and the other keys no longer act on its neighbour.
+- "Days until full" no longer says "Never" when your cleanup rules only move footage to the Recycle Bin and nothing empties it. Where a rule does keep the share from filling, the Sentry Overview and Home Assistant no longer count down the days.
+- Cleanup policies: a page left open sends only what you changed on it, so it no longer undoes a change made on another device.
+- Encoding per vehicle: saving a page that was left open no longer puts back old conversion hours or old GPU and node settings.
+- A power cut can no longer empty the energy, cost, data-used and graph history, or the file with the CAN Bridge's paired key. Certificate keys, database snapshots and uploaded interfaces are now saved the same safe way.
+- When only part of the footage could be read, the first page now says so with the reason, instead of telling you everything is safe.
+- Sentry interface: days whose footage you or a cleanup rule deleted are no longer reported as footage that never reached the share. Days deleted for good well before this update may still be named.
+- Run now on a cleanup rule says how many old Recycle Bin items were deleted and how many could not be, instead of always saying they were cleared.
+- Automatic conversion no longer loses track of a running job when its file cannot be read for a moment.
+- Drives: if the Wi-Fi or NAS dropped while Sentry USB's drive data was being read, it is tried again after a minute, so new trips and tags no longer stay missing until a restart.
+- Export: typing a time outside the hour or recording that is open says which times are open, instead of saying there is no footage. A time before the first clip goes to the first clip, not to the end of the day.
+- Logs: the newest lines are no longer missing when the server runs in another time zone than your browser. The days you pick are your own days.
+- Original interface: a change that arrives while a window is open or you are typing is no longer lost. The page catches up when you close the window or leave the field.
+- Original interface, Footage: a ticked closed day stays ticked and can be unticked, and the Move to trash question shows its right size.
+- Help & feedback and Settings > Places: what you typed is no longer wiped when the page draws itself again.
+- The Nodes page in Horizon, Flux and Aurora, the Encoder page in Horizon and Flux, and the footage check go on by themselves after a short connection loss.
+- After you free space on a share or make it writable again, the old warning goes away within about a minute.
+- Clocks: a clip from before the car set its clock no longer makes the Overview say "since January 1, 1970", and a server whose clock was once far ahead checks for updates by itself again.
+- Daylight's calendar outlines today by the car's time zone, and the original Encoder's automatic conversion line follows the 24-hour clock setting.
+
+### Security
+
+- Removing an account, changing its password, making it watch-only or signing a device out now also stops what that device had already begun. Live updates to it end within about 20 seconds.
+- Two-step sign-in is better protected against guessing: after 10 wrong codes an account has to wait before the next try, whatever device they come from, and an alert is shown. A recovery code still works during the wait.
+- Requests from strangers can no longer freeze the app, use up its memory or take every connection. Paired helper servers stay paired and work as before.
+- Watch-only accounts see only footage in a car's folder: videos and Tesla's event files. Other files on the same share are no longer listed or opened for them, and they can no longer hold up the app with many previews or exports at once.
+- Home Assistant: when you change the MQTT broker's address or port, or turn its TLS off, type the broker's password again. When you stop sending the car's data, its last location and values are removed from the broker too.
+- A CAN Bridge token that has not been used yet can no longer attach itself to another car's logs. Bridges already in use keep working.
+- Restoring a database snapshot keeps today's two-step sign-in, security rules and bans, and helper servers you removed stay removed. Check afterwards who is an admin: roles are those of the snapshot's day.
+- The support bundle and anonymous reports leave out more: what was typed as the user name in a failed sign-in, and earlier names of vehicles and helper servers.
+- Your own HTTPS certificate is checked more strictly, dismissing an alert follows "Admin changes only from the home network", and Health warns when a reverse proxy is trusted without naming its address.
+- The Docker build tools that make the app's image are fixed to exact versions, so a change made to them elsewhere can't slip into an update.
+
 ## Build 192: The list of days stays put
 
 _December 21, 2026_

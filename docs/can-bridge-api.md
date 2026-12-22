@@ -120,6 +120,11 @@ key (`vehicleKey`, the first part of the file names), and from then on:
   `"state": "forbidden"`, so a token cannot even see what another car sent);
 - it can do nothing else: no footage, no settings, no deleting.
 
+A token not used yet cannot take a key that already belongs to another car
+(the owner mapped the key to it, or that car's token has it): uploads answer
+`403 wrong_car` and `status` answers `forbidden`, until the owner gives the key
+to the token's car in the Nerd settings or makes a token for the right car.
+
 Several cars, several tokens (at most 20). A token can be revoked on its own
 (the others keep working). Turning uploads off closes port 10000 and makes
 every token unusable until they are turned on again; the tokens are kept.
@@ -330,7 +335,8 @@ Up to 2000 names per request (the app asks about up to 500). Answer `200`:
 - `forbidden`: another car key's file (a token is for one car). A token not
   tied to a car yet is tied by a `status` whose names are all one car key's;
   asked about two or more car keys' names at once, it stays untied and every
-  valid name answers `forbidden` (the first upload ties it).
+  valid name answers `forbidden` (the first upload ties it). A key that already
+  belongs to another car is `forbidden` too.
 
 Every entry has `size`: the whole file's size in bytes once it is known (the
 same as `length`: a `complete` file, or a `partial` one whose upload said its
@@ -696,7 +702,7 @@ them, which names the new copy of its previous index, is not a mismatch.
 | 400 | `bad_name`, `bad_offset`, `bad_length`, `bad_sha256`, `past_end`, `bad_request` | The request is wrong; fix it, do not retry as is. |
 | 401 | `bad_token` | No token, or a revoked one: ask the owner for a new token. |
 | 403 | `https_only` | Plain HTTP was used. |
-| 403 | `wrong_car` | This token is for another car key. |
+| 403 | `wrong_car` | This token is for another car key, or was not used yet and the key belongs to another car: the owner checks the key in the Nerd settings. |
 | 429 | `slow_down` | Too many wrong tokens from this address (20 in 10 minutes), or more than 1,200 uploads in 10 minutes with one token (`ping` and `status` do not count): wait `Retry-After` seconds (the rest of the 10 minutes). A right token is never refused because of wrong ones. |
 | 429 | `too_many_partial` | 16 unfinished uploads for this car already (sidecars count; checked when an upload starts at offset 0): finish or wait (unfinished uploads are dropped after two days). |
 | 408 | `timed_out` | The body sent nothing for 2 minutes, or was not all there within 10 minutes; the connection is closed. Resume (ask `status`). |

@@ -402,7 +402,7 @@ fn days_until_full_counts_every_vehicle_on_the_disk() {
         let list = call(&f, "GET", "vehicles", json!(null)).unwrap();
         list["vehicles"].as_array().unwrap().iter().find(|v| v["id"] == id).unwrap()["storage"].clone()
     };
-    let keep = json!({ "enabled": true, "keepDays": { "Recent": 30, "Sentry": 30, "Saved": 30, "Other": 30 } });
+    let keep = json!({ "enabled": true, "binDays": 30, "keepDays": { "Recent": 30, "Sentry": 30, "Saved": 30, "Other": 30 } });
     call(&f, "PUT", "vehicles/car/policy", keep.clone()).unwrap();
     let alone = storage("car");
     assert!(alone.get("sharedPerDay").is_none() && alone["capped"] == true, "{alone}");
@@ -1682,6 +1682,21 @@ fn days_and_recordings_answer_500_when_their_can_tags_or_the_vehicles_cannot_be_
     f.core.can_unread.store(false, std::sync::atomic::Ordering::SeqCst);
     unreadable_in_db(&f, "settings");
     assert_eq!(get("/api/vehicles/car/days"), 500, "not \"no such vehicle\"");
+}
+
+#[test]
+fn the_days_answer_names_the_days_whose_footage_was_removed_here() {
+    let f = fixture("removed-days", &[(A, b"clip"), (B, b"clip")]);
+    let days = || {
+        let res = sentry_lean::api::slice_route(&f.app, &axum::http::Method::GET, "/api/vehicles/car/days", &HashMap::new(), &axum::http::HeaderMap::new()).unwrap();
+        let b = futures_util::FutureExt::now_or_never(http_body_util::BodyExt::collect(res.into_body())).unwrap().unwrap().to_bytes();
+        serde_json::from_slice::<Value>(&b).unwrap()
+    };
+    assert!(days().get("removedDays").is_none(), "only when there are any");
+    call(&f, "POST", "vehicles/car/trash", json!({ "ids": [id_at(&f.app, "2020-01-01 08:00:00")] })).unwrap();
+    assert_eq!(days()["removedDays"], json!(["2020-01-01"]), "in the Recycle Bin");
+    call(&f, "POST", "bin/empty", json!({ "confirm": true })).unwrap();
+    assert_eq!(days()["removedDays"], json!(["2020-01-01"]), "deleted for good");
 }
 
 #[test]

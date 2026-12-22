@@ -87,7 +87,7 @@ async function start() {
     // after 25 s the page shows, with the notice; a late start still shows the encoder)
     // why a paused job is: the words every interface shows, in the chosen clock
     const pauseWords = Promise.all([import('/web/autoStatus.js'), Promise.resolve(api?.getSetting?.('timeFormat')).catch(() => null)])
-        .then(([words, clock]) => ({ line: (job) => words.pausedLine(job, clock === '24h'), fresh: words.freshPause }));
+        .then(([words, clock]) => ({ line: (job) => words.pausedLine(job, clock === '24h'), fresh: words.freshPause, h24: clock === '24h' }));
     const init = initFootageConverter({ api, root: document, notify, t, onLanguageChange, pauseWords });
     const timedOut = Symbol('timeout');
     const failed = (error) => {

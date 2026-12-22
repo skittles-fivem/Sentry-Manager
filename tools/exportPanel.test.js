@@ -234,6 +234,30 @@ test('a time of day finds its clip, past midnight, in a gap and in the hour that
   const back = [...clips('2026-11-01_01-10-00'), { key: '2026-11-01_01-09-50', len: 60, clockBack: true }];
   assert.deepEqual(marksAt(back, h(1, 10, 5)), { marks: [{ index: 0, t: 5 }, { index: 1, t: 15 }], exact: true });
   assert.equal(marksAt([], 5), null);
+  // the nearest is never looked for over midnight, on a day without footage
+  const long = clips('2026-11-03_08-00-00', '2026-11-03_12-00-00', '2026-11-03_17-59-00');
+  assert.deepEqual(marksAt(long, 0), { marks: [{ index: 0, t: 0 }], exact: false });
+  assert.deepEqual(marksAt(long, h(20)), { marks: [{ index: 2, t: 60 }], exact: false });
+});
+
+test('a typed time outside the footage that is open is not called a time without footage', async (t) => {
+  const { outside } = await load('web/exportPanel.js');
+  const h = (a, b = 0) => a * 3600 + b * 60;
+  const hour = [at('2026-11-03_15-00-00'), at('2026-11-03_15-30-00'), at('2026-11-03_15-59-00')];
+  assert.deepEqual(outside(hour, h(14, 50)), { first: { index: 0, t: 0 }, last: { index: 2, t: 60 } });
+  assert.ok(outside(hour, h(16, 10)));
+  assert.equal(outside(hour, h(15, 10)), null, 'a gap inside');
+  assert.equal(outside([at('2026-11-03_23-00-00'), at('2026-11-04_01-00-00')], h(0, 30)), null, 'past midnight');
+  assert.equal(outside([], 5), null);
+  const page = await panelOn(t, () => ({ exports: [] }), { clips: hour });
+  const { panel, $, click } = await page.open();
+  const type = async (text) => { $('start-time').value = text; await click('type', { which: 'start' }); };
+  await type('2:50 PM');
+  assert.match($('note').innerHTML, /2:50 PM is outside the footage open here \(3:00:00 PM to 4:00:00 PM\)\. The nearest is 3:00:00 PM\./);
+  assert.doesNotMatch($('note').innerHTML, /There is no footage/);
+  await type('3:10 PM');
+  assert.match($('note').innerHTML, /There is no footage at 3:10 PM/);
+  panel.destroy();
 });
 
 test('an hour a few seconds over the most an export can be is cut to it; a longer stretch is not', async () => {

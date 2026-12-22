@@ -165,8 +165,9 @@ test('original: a tick changes the boxes, the count and the buttons in place', (
   const recs = [rec('a'), rec('b')];
   const page = { querySelector: () => count, querySelectorAll: (s) => (s === '.day' ? [day] : recs) };
   const list = [{ id: 'a', protected: false }, { id: 'b', protected: true }];
-  const f = { selected: new Set(['a']), data: { recordings: list }, dayRecs: new Map([['d', list]]) };
-  const show = new Function('page', '$', 'f', 'footDays', `${code}; return showPicked;`)(page, $, f, { ofOneDay: (l) => ({ list: l, left: 0 }) });
+  const f = { selected: new Set(['a']), data: { recordings: list }, dayRecs: new Map([['d', list]]), pickedRecs: new Map(), view: 'all||' };
+  const known = between(src, '  function knownRecs(f, ids) {', '  async function protect(');
+  const show = new Function('page', '$', 'f', 'footDays', `${known}${code}; return showPicked;`)(page, $, f, { ofOneDay: (l) => ({ list: l, left: 0 }) });
   show();
   assert.equal(count.textContent, '1 selected');
   assert.deepEqual([$('sel-trash').disabled, $('sel-unprotect').disabled, day.box.checked], [false, true, false]);
@@ -177,9 +178,73 @@ test('original: a tick changes the boxes, the count and the buttons in place', (
   f.selected.clear();
   show();
   assert.deepEqual([count.textContent, $('sel-clear').disabled, day.box.checked], ['0 selected', true, false]);
+  // a closed day (read only for its tick) keeps the tick, and its protected recordings count
+  f.dayRecs.clear();
+  f.data = { recordings: [] };
+  f.pickedRecs.set('all||d', list);
+  for (const r of list) f.selected.add(r.id);
+  show();
+  assert.deepEqual([day.box.checked, $('sel-unprotect').disabled], [true, false]);
+  // under another filter it was not read: no tick
+  f.view = 'Sentry||';
+  show();
+  assert.equal(day.box.checked, false);
   // and no tick, clear or Files loads the page again
   const wired = between(src, "    $('sel-clear').onclick", '    for (const id of f.expanded) loadFiles(v, id);');
   assert.doesNotMatch(wired, /f\.selected\.(add|delete|clear)\([^)]*\); render\(\)|f\.expanded\.(add|delete)\(id\); render\(\)/);
+});
+
+test('original: an update that comes while a window is open or a field is filled in is drawn afterwards', async () => {
+  const src = read('web/app.js');
+  const code = between(src, '  const held = {', '  // The Overview is one window') + between(src, '  async function onChanged(topics) {', '\n  (async () => {');
+  const on = {};
+  const doc = { dialog: null, activeElement: null, addEventListener(t, f) { (on[t] ||= []).push(f); }, querySelector() { return this.dialog; } };
+  let draws = 0;
+  const changed = new Function('document', 'draw', `
+    let pressing = null; const page = {}; const $ = () => null; const state = { route: 'bin' }; let policiesTab = '';
+    const selecting = () => false; const policyEdited = () => false; const drawMonitor = () => {}; const drawLogs = () => {};
+    const loadVehicles = async () => {}; const loadNotes = async () => {}; const api = async () => ({ jobs: [] }); const setBadge = () => {};
+    const render = () => { held.page = false; draw(); };
+    ${code}; return onChanged;`)(doc, () => { draws++; });
+  const fire = async (type) => { for (const f of on[type]) f({}); await new Promise((done) => setTimeout(done, 5)); };
+  doc.dialog = {};
+  await changed(['bin']);
+  await fire('selectionchange');
+  assert.equal(draws, 0, 'the window is open');
+  doc.dialog = null;
+  await fire('close');
+  assert.equal(draws, 1);
+  await fire('close');
+  assert.equal(draws, 1, 'only once');
+  doc.activeElement = { matches: () => true };
+  await changed(['bin']);
+  await fire('focusout');
+  assert.equal(draws, 1, 'on to the next field');
+  doc.activeElement = null;
+  await fire('focusout');
+  assert.equal(draws, 2);
+  await changed(['jobs']);
+  await fire('close');
+  assert.equal(draws, 2, 'not a change of this page');
+});
+
+test('original: Empty Recycle Bin sends the items its question counted', () => {
+  const click = between(read('web/app.js'), "$('bin-empty').onclick = async () => {", '  // Nodes: other servers');
+  assert.ok(click.indexOf('const ids = items.map((i) => i.id);') < click.indexOf('await '));
+  assert.match(click, /'\/api\/bin\/empty', \{ body: \{ confirm: true, vehicle: v\?\.id \|\| null, ids \} \}/);
+});
+
+test('original: only what was changed in the cleanup rule is sent, and Run now runs the rule it asked about', () => {
+  const src = read('web/app.js');
+  let form = { enabled: true, runAt: '03:30', keepDays: { Recent: '30', Saved: null }, binDays: null, maxGB: null };
+  const changes = new Function('read', `${between(src, '    const loaded = read();', '    form.onsubmit = async (e) => {')} return changes;`)(() => form);
+  assert.deepEqual(changes(), {});
+  form = { ...form, binDays: '7', keepDays: { ...form.keepDays, Recent: null } };
+  assert.deepEqual(changes(), { binDays: '7', keepDays: { Recent: null } });
+  const page = between(src, '    form.onsubmit = async (e) => {', '  pages.jobs = async');
+  assert.doesNotMatch(page, /read\(\)/);
+  assert.match(page, /expect: p\.policy/);
+  assert.match(page, /ranText\(out\.moved\.length, bin, out\.binWaits, out\)/);
 });
 
 test('sentry: a tick asks nothing, and only the filters and changes read the days again', () => {

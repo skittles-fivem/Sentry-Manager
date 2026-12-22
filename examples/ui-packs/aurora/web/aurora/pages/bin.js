@@ -59,9 +59,10 @@ export default {
     });
     $('#b-empty', actions).addEventListener('click', async () => {
       const total = items.reduce((n, i) => n + (i.bytes || 0), 0);
+      const ids = items.map((i) => i.id); // (what the question counts: later arrivals stay in the bin)
       if (!(await confirmDialog({ title: 'Empty the Recycle Bin?', body: `<p>${plural(items.length, 'item')} (${bytes(total)})${scope === 'all' ? '' : ` of ${esc(name(scope))}`} will be deleted for good. This can’t be undone.</p>`, ok: 'Empty the Bin', danger: true }))) return;
       try {
-        const out = await api('/api/bin/empty', { body: { confirm: true, vehicle: scope === 'all' ? null : scope } });
+        const out = await api('/api/bin/empty', { body: { confirm: true, vehicle: scope === 'all' ? null : scope, ids } });
         toast(`Deleted ${plural(out.deleted, 'item')} (${bytes(out.bytes)}).`, out.failed > 0 ? 'bad' : 'ok');
       } catch (err) { toast(err.message, 'bad'); }
       await loadVehicles().catch(() => {});

@@ -67,6 +67,8 @@ pub struct State {
     pub smb_test: Mutex<(bool, Vec<f64>)>,
     /// cleanups that met footage that cannot be read now: when each is tried again
     pub policy_retry: Mutex<HashMap<String, f64>>,
+    /// the days of each Recycle Bin item's clips, by vehicle and item id (bin::removed_days)
+    pub bin_days: Mutex<HashMap<String, HashMap<String, std::collections::BTreeSet<String>>>>,
     /// what manager.db could not read lately (a policy, a check to go on with): logged once until it can
     pub unread: crate::core::db::LogOnce,
 }

@@ -85,6 +85,13 @@ impl Ctx for CoreViewer {
         // rule, before the route ran: accounts.js viewerMay, access.js)
         None
     }
+    fn watch_only(&self) -> bool {
+        // (as the pages show it: an admin away from home counts as watch-only where admin pages are
+        // for the home network only; one who cannot be told gets the footage alone)
+        let Some(who) = current() else { return true };
+        let Some(user) = who.user else { return true };
+        !self.state.role_for(&who.client, &user).is_ok_and(|r| r.as_deref() == Some("admin"))
+    }
     fn who(&self) -> String {
         current().map(|w| w.by()).unwrap_or_else(|| "someone from ?".into())
     }

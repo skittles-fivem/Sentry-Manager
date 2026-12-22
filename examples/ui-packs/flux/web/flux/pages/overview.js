@@ -324,6 +324,14 @@ export default {
       ].join('');
     }
 
+    // an age that drawAges keeps right between two redraws
+    const age = (at) => `<span data-ago="${esc(at || '')}">${esc(ago(at))}</span>`;
+    function drawAges() {
+      for (const x of el.querySelectorAll('[data-ago]')) {
+        const text = ago(Number(x.dataset.ago));
+        if (x.textContent !== text) x.textContent = text;
+      }
+    }
     function drawVehicles() {
       const box = $('#ov-vehicles');
       if (!state.vehicles.length) {
@@ -340,8 +348,8 @@ export default {
           <div class="small muted num">${bytes(s.freeBytes)} free of ${bytes(s.totalBytes)} · ${bytes(v.inventory?.bytes)} footage · ${fin(v.inventory?.days) ? plural(v.inventory.days, 'day') : '— days'} · saved by conversions ${v.saved?.bytes ? `${bytes(v.saved.bytes)} · ${plural(v.saved.clips, 'clip')} replaced` : 'none yet'}</div>
           <div class="cats">${cats}</div>
           <div data-savings-chart="${esc(v.id)}"></div>
-          ${s.warning ? `<p class="small amber-text">${esc(s.warning)}</p>` : ''}${s.lastError ? `<p class="small bad-text">${esc(s.lastError)}</p>` : v.scanError ? `<p class="small bad-text">${esc(v.scanError)}</p>` : ''}
-          <div class="small faint">${v.scanning ? 'scanning…' : `scanned ${ago(v.inventory?.scannedAt)}`} · ${esc(v.timezone || '')}</div>
+          ${s.warning ? `<p class="small amber-text">${esc(s.warning)}</p>` : ''}${s.lastError ? `<p class="small bad-text">${esc(s.lastError)}</p>` : v.scanError ? `<p class="small bad-text">${esc(v.scanError)}</p>` : v.scanPartial ? `<p class="small amber-text">Part of the footage can’t be read. ${esc(v.scanPartial)}</p>` : ''}
+          <div class="small faint">${v.scanning ? 'scanning…' : `scanned ${age(v.inventory?.scannedAt)}`} · ${esc(v.timezone || '')}</div>
           <div class="row-actions"><button class="btn sm" type="button" data-scan="${esc(v.id)}">${icon('refresh')}Refresh inventory</button>${s.healthy ? '' : `<button class="btn sm" type="button" data-reconnect="${esc(v.id)}">Reconnect</button>`}<a class="btn sm" href="#/footage">Footage</a></div></div>`;
       }).join('');
       box.querySelectorAll('[data-scan]').forEach((b) => {
@@ -354,7 +362,7 @@ export default {
 
     function drawAttention() {
       const open = state.notes.filter((n) => !n.resolvedAt).slice(0, 6);
-      $('#ov-attn').innerHTML = open.length ? open.map((n) => `<div class="attn ${n.level}"><i></i><div><b>${esc(unitText(n.title))}</b><div class="small muted">${esc(unitText(n.message || ''))}</div><div class="faint small">${ago(n.createdAt)}</div></div></div>`).join('') : '<p class="muted small">All clear. Nothing needs you.</p>';
+      $('#ov-attn').innerHTML = open.length ? open.map((n) => `<div class="attn ${n.level}"><i></i><div><b>${esc(unitText(n.title))}</b><div class="small muted">${esc(unitText(n.message || ''))}</div><div class="faint small">${age(n.createdAt)}</div></div></div>`).join('') : '<p class="muted small">All clear. Nothing needs you.</p>';
     }
 
     // ---- logs ----
@@ -430,6 +438,7 @@ export default {
     logs.timer = setInterval(() => {
       if (logs.auto && document.visibilityState === 'visible' && ++logTick % 2 === 0) loadLogs();
     }, 2500);
+    const agoTimer = setInterval(() => { if (document.visibilityState === 'visible') liveDraw([$('#ov-vehicles'), $('#ov-attn')], drawAges); }, 30000);
     wireSeg(el, 'range', (v) => { range = v; store.set('ov:range', v); hist24At = 0; if (v === '24h') { chain++; clearTimeout(timer); poll(); } else drawCharts(); });
 
     drawKpis();
@@ -446,6 +455,7 @@ export default {
         chain++;
         clearTimeout(timer);
         clearInterval(logs.timer);
+        clearInterval(agoTimer);
         Object.values(charts).forEach((c) => c.destroy());
       },
       onTopics(topics) {

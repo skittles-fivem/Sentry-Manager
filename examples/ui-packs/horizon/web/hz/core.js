@@ -111,8 +111,10 @@ export function toast(text, tone = 'ok') {
 }
 
 // ---------- dialogs ----------
+// The one window asks one question at a time: a new one waits for the open one's answer.
+let dlgTurn = Promise.resolve();
 function modal(html, { wide = false, cls = '', onOpen } = {}) {
-  return new Promise((resolve) => {
+  const show = () => new Promise((resolve) => {
     const dlg = qs('#hz-dlg');
     const form = qs('#hz-dlg-form');
     dlg.className = `dlg hud${wide ? ' wide' : ''}${cls ? ` ${cls}` : ''}`;
@@ -129,6 +131,11 @@ function modal(html, { wide = false, cls = '', onOpen } = {}) {
     dlg.showModal();
     onOpen?.(form, dlg);
   });
+  const asked = dlgTurn.then(show);
+  // (the pause lets the asker read the ticks of its question before the next one fills the window)
+  const next = () => new Promise((r) => setTimeout(r, 0));
+  dlgTurn = asked.then(next, next);
+  return asked;
 }
 
 export async function ask({ title, body = '', yes = 'OK', no = 'Cancel', danger = false }) {

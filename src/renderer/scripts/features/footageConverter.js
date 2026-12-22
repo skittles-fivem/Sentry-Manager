@@ -1680,7 +1680,7 @@ function createFootageConverterController(options = {}) {
     }
 
     // Since when and why the job is paused, in the words every interface has
-    // (web/autoStatus.js, handed in by encoder.js: { line, fresh }).
+    // (web/autoStatus.js, handed in by encoder.js: { line, fresh, h24 }).
     let pauseWords = null;
     function renderPausedLine() {
         const line = pauseWords?.line(snapshot) || '';
@@ -2158,7 +2158,8 @@ function createFootageConverterController(options = {}) {
 
     function clockTime(ms) {
         try {
-            return new Date(ms).toLocaleTimeString(getLocale(), { hour: 'numeric', minute: '2-digit' });
+            // the 24-hour clock of Settings, else as the language writes it
+            return new Date(ms).toLocaleTimeString(getLocale(), pauseWords?.h24 ? { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' } : { hour: 'numeric', minute: '2-digit' });
         } catch (_) {
             return new Date(ms).toLocaleTimeString();
         }
@@ -2661,6 +2662,7 @@ function createFootageConverterController(options = {}) {
         Promise.resolve(options.pauseWords).then((words) => {
             pauseWords = words || null;
             renderPausedLine();
+            renderAutoStatus(); // (its times too, in the chosen clock)
         }, () => {});
         if (typeof api.onConverterProgress === 'function') unsubscribe = api.onConverterProgress(handleProgress);
         if (subscribeLanguage) {

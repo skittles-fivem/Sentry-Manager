@@ -12,7 +12,7 @@
 //!   <DATA>/can-index/done.json, packed.json, checked.json
 
 use super::dbc::{self, decode_frame, Dbc, Message, DEFAULT_PROFILE};
-use super::format::{self, write_atomic, write_synced, Minute, Raw, RawMinute, Signals};
+use super::format::{self, write_synced, Minute, Raw, RawMinute, Signals};
 use super::json::{self, n};
 use super::logs::parse_name;
 use super::models::{decode_vin, Vin, VinCollector};
@@ -403,7 +403,7 @@ impl CanIndex {
         }
         let c = json!({ "vin": found.vin, "model": found.model, "year": found.year, "plant": found.plant, "via": found.via, "seenAt": n((self.now)()) });
         let _ = std::fs::create_dir_all(self.dir.join(key));
-        if write_atomic(&self.dir.join(key).join("car.json"), json::stringify(&c).as_bytes()).is_err() {
+        if write_synced(&self.dir.join(key).join("car.json"), json::stringify(&c).as_bytes()).is_err() {
             return false;
         }
         self.cars.lock().unwrap().insert(key.to_string(), Some(c));
@@ -423,7 +423,7 @@ impl CanIndex {
     fn save_done(&self) -> bool {
         let text = self.with_done(|d| json::stringify(&Value::Object(d.clone())));
         let _ = std::fs::create_dir_all(&self.dir);
-        write_atomic(&self.dir.join("done.json"), text.as_bytes()).is_ok()
+        write_synced(&self.dir.join("done.json"), text.as_bytes()).is_ok()
     }
 
     /// Once per start: the minute files a power cut left empty are dropped and the logs of their
@@ -537,7 +537,7 @@ impl CanIndex {
             (self.log)("info", &format!("CAN index: {} log(s) marked as read without all of their minutes are decoded again", count));
         }
         if count == 0 || self.save_done() {
-            let _ = write_atomic(&self.dir.join("checked.json"), json::stringify(&json!({ "v": n(CHECKED_V) })).as_bytes());
+            let _ = write_synced(&self.dir.join("checked.json"), json::stringify(&json!({ "v": n(CHECKED_V) })).as_bytes());
         }
         count > 0 || !by_key.is_empty()
     }
@@ -1351,7 +1351,7 @@ impl CanIndex {
         }
         if *self.day_gen.lock().unwrap().get(&dk).unwrap_or(&0) == gen {
             let v = json!({ "v": ID_DAY, "ids": ids.iter().map(|(k, e)| (k.clone(), json!([n(e.0), n(e.1), n(e.2)]))).collect::<Map<String, Value>>() });
-            let _ = write_atomic(&file, json::stringify(&v).as_bytes());
+            let _ = write_synced(&file, json::stringify(&v).as_bytes());
         }
         ids
     }
@@ -1507,7 +1507,7 @@ impl CanIndex {
                     self.day_changed(&key, minute);
                     let m = data.minute.clone().filter(|v| !v.is_null()).unwrap_or(Value::String(minute.into()));
                     let text = encode_any(&m, data.trust.as_deref(), logs.as_ref(), &signals, data.ids.as_ref());
-                    let _ = write_atomic(&file, &format::gzip(&text));
+                    let _ = write_synced(&file, &format::gzip(&text));
                     self.changed(&key, minute);
                 } else {
                     let rm = raw_minute.unwrap();
@@ -1515,7 +1515,7 @@ impl CanIndex {
                         continue;
                     }
                     let Some(data) = self.raw_now(&key, &rm) else { continue };
-                    let _ = write_atomic(&file, &format::gzip(&data.encode()));
+                    let _ = write_synced(&file, &format::gzip(&data.encode()));
                     self.raw_drop(&key, &rm);
                 }
                 count += 1;
@@ -1526,7 +1526,7 @@ impl CanIndex {
             if finished {
                 packed.insert(key.clone(), Value::String(stamp));
                 let _ = std::fs::create_dir_all(&self.dir);
-                let _ = write_atomic(&pack_file, json::stringify(&Value::Object(packed.clone())).as_bytes());
+                let _ = write_synced(&pack_file, json::stringify(&Value::Object(packed.clone())).as_bytes());
             } else {
                 break;
             }

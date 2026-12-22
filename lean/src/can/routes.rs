@@ -273,6 +273,8 @@ pub struct Can {
     /// upload threads stamp tokens while an admin revokes one or turns uploads off: an update
     /// read before must never be written back over it)
     cfg_lock: Mutex<()>,
+    /// the tokens (ids) the log told of that they asked for another car's key (once each)
+    told_other_car: Mutex<HashSet<String>>,
 }
 
 /// Logs judged at a time by the background checks (then a pause, so uploads and the
@@ -391,6 +393,7 @@ impl Can {
                 now_cache: Mutex::new(indexmap::IndexMap::new()),
                 backfilling: AtomicBool::new(false),
                 cfg_lock: Mutex::new(()),
+                told_other_car: Mutex::new(HashSet::new()),
             }
         })
         .with_footage_hook()
@@ -2340,13 +2343,54 @@ impl Can {
         found
     }
 
-    /// claimToken/bindToken: the car key a token is for (tied now when it is not yet); an error
-    /// when the settings cannot be read or the tie was not kept (a token is tied to one car once).
+    /// Whether a token that is not tied yet may not take this key, because it is another car's:
+    /// the owner's map says so, or (not mapped) another car's token has it. A car that is gone
+    /// holds no key. A token made for no car takes only a key nobody has, but for the one token of
+    /// an old version, whose bridge has been using it.
+    fn other_cars_key(&self, tokens: &[Value], tok: &Value, key: &str) -> Result<bool, String> {
+        let cars = self.ctx.vehicles();
+        let car_of = |v: Option<&Value>| v.filter(|v| json::truthy(Some(v))).map(|v| logs::js_string(v)).filter(|id| cars.iter().any(|c| c.id == *id));
+        let id_of = |t: &Value| t.get("id").and_then(|i| i.as_str()).map(String::from);
+        let made_for_a_car = json::truthy(tok.get("vehicleId"));
+        if !made_for_a_car && id_of(tok).as_deref() == Some("first") {
+            return Ok(false);
+        }
+        let own = car_of(tok.get("vehicleId"));
+        if let Some(mapped) = car_of(self.can_map()?.get(key)) {
+            return Ok(own.as_ref() != Some(&mapped));
+        }
+        Ok(tokens.iter().filter(|&t| id_of(t) != id_of(tok) && t.get("key").and_then(|k| k.as_str()) == Some(key)).any(|t| {
+            let theirs = car_of(t.get("vehicleId"));
+            !made_for_a_car || (theirs.is_some() && theirs != own)
+        }))
+    }
+
+    /// 403 wrong_car: the token is tied to another key, or (`tied` none) not tied and may not take
+    /// this one.
+    fn wrong_car(tied: Option<String>, asked: &str) -> Res {
+        let msg = match tied {
+            Some(key) => format!("This token is for car key {key}, not {asked}."),
+            None => format!("This token cannot be used for car key {asked}: that key belongs to another car. The owner can say which car the key is in the Nerd settings, or make a new token for this car."),
+        };
+        Self::fail(403, "wrong_car", &msg, None)
+    }
+
+    /// claimToken/bindToken: the car key a token is for (tied now when it is not yet; none when
+    /// the key is another car's); an error when the settings cannot be read or the tie was not
+    /// kept (a token is tied to one car once).
     fn claim(&self, tok_id: &str, key: &str, bind: bool) -> Result<Option<String>, String> {
         // read, changed and written back under the lock: a token revoked meanwhile stays gone
         let _guard = self.cfg_guard();
         let (enabled, at, mut tokens) = self.can_cfg()?;
-        let Some(t) = tokens.iter_mut().find(|x| x.get("id").and_then(|i| i.as_str()) == Some(tok_id)) else { return Ok(None) };
+        let Some(at_token) = tokens.iter().position(|x| x.get("id").and_then(|i| i.as_str()) == Some(tok_id)) else { return Ok(None) };
+        if !json::truthy(tokens[at_token].get("key")) && self.other_cars_key(&tokens, &tokens[at_token], key)? {
+            if self.told_other_car.lock().unwrap().insert(tok_id.to_string()) {
+                let label = tokens[at_token].get("label").map(|l| json::js_str(Some(l))).unwrap_or_default();
+                self.ctx.log("warn", &format!("CAN Bridge token \"{label}\" was refused: car key {key} belongs to another car. If it is this token's car, choose the car for that key in the Nerd settings, or make a new token for the right car."));
+            }
+            return Ok(None);
+        }
+        let t = &mut tokens[at_token];
         let mut tied = None;
         if !json::truthy(t.get("key")) {
             t["key"] = json!(key);
@@ -2479,7 +2523,7 @@ impl Can {
             Err(e) => return Err(self.upload_failed(&e)),
         };
         if key.as_deref() != Some(nm.vehicle_key.as_str()) {
-            return Err(Self::fail(403, "wrong_car", &format!("This token is for car key {}, not {}.", key.unwrap_or_else(|| "null".into()), nm.vehicle_key), None));
+            return Err(Self::wrong_car(key, &nm.vehicle_key));
         }
         if body_len.is_some_and(|l| l > logs::MAX_CHUNK) {
             return Err(Self::fail(413, "error", "That file is too large.", None));
@@ -2557,7 +2601,7 @@ impl Can {
                 Err(e) => return self.upload_failed(&e),
             };
             if key.as_deref() != Some(nm.vehicle_key.as_str()) {
-                return Self::fail(403, "wrong_car", &format!("This token is for car key {}, not {}.", key.unwrap_or_else(|| "null".into()), nm.vehicle_key), None);
+                return Self::wrong_car(key, &nm.vehicle_key);
             }
             if req.body.len() as u64 > logs::MAX_CHUNK {
                 return Self::fail(413, "error", "That file is too large.", None);
@@ -2710,6 +2754,7 @@ mod token_tests {
         data: PathBuf,
         settings: Mutex<HashMap<String, Value>>,
         announced: Mutex<Vec<String>>,
+        cars: Vec<&'static str>,
     }
     impl CanCtx for SlowCtx {
         fn data_dir(&self) -> PathBuf {
@@ -2724,7 +2769,7 @@ mod token_tests {
             Ok(())
         }
         fn vehicles(&self) -> Vec<Car> {
-            vec![Car { id: "car".into(), name: "Car".into(), timezone: String::new(), root: None, studio_root: None, car: None }]
+            self.cars.iter().map(|id| Car { id: (*id).into(), name: "Car".into(), timezone: String::new(), root: None, studio_root: None, car: None }).collect()
         }
         fn scan_of(&self, _: &str) -> Option<super::super::ctx::Scan> {
             None
@@ -2744,7 +2789,7 @@ mod token_tests {
         let data = std::env::temp_dir().join(format!("can-map-told-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        let ctx = Arc::new(SlowCtx { data: data.clone(), settings: Mutex::new(HashMap::new()), announced: Mutex::new(Vec::new()) });
+        let ctx = Arc::new(SlowCtx { data: data.clone(), settings: Mutex::new(HashMap::new()), announced: Mutex::new(Vec::new()), cars: vec!["car"] });
         let token = json!({ "id": "t1", "hash": util::sha256_hex(b"x"), "key": null, "vehicleId": "car", "label": "One", "lastUsedAt": null });
         ctx.settings.lock().unwrap().insert("can".into(), json!({ "enabled": true, "at": null, "tokens": [token] }));
         let can = Can::new(ctx.clone());
@@ -2780,12 +2825,65 @@ mod token_tests {
     }
 
     #[test]
+    fn a_token_not_used_yet_does_not_take_another_cars_key() {
+        let data = std::env::temp_dir().join(format!("can-other-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let (a, b) = ("aaaaaaaaaaaa", "bbbbbbbbbbbb");
+        let token = |id: &str, car: Value, key: Value| json!({ "id": id, "hash": util::sha256_hex(id.as_bytes()), "key": key, "vehicleId": car, "label": id, "lastUsedAt": null });
+        // the settings with these tokens and this map, and a CAN area on them
+        let area = |tokens: Vec<Value>, map: Value| {
+            let ctx = Arc::new(SlowCtx { data: data.clone(), settings: Mutex::new(HashMap::new()), announced: Mutex::new(Vec::new()), cars: vec!["car1", "car2"] });
+            ctx.settings.lock().unwrap().insert("can".into(), json!({ "enabled": true, "at": null, "tokens": tokens }));
+            ctx.settings.lock().unwrap().insert("can-vehicles".into(), map);
+            (Can::new(ctx.clone()), ctx)
+        };
+        let tie = |tokens: Vec<Value>, map: Value, id: &str, key: &str| area(tokens, map).0.claim(id, key, false).unwrap();
+        // car2's new token names car1's key: refused, and nothing is kept of it
+        let (can, ctx) = area(vec![token("t2", json!("car2"), Value::Null)], json!({ a: "car1" }));
+        let before = ctx.settings.lock().unwrap().clone();
+        assert_eq!(can.claim("t2", a, false).unwrap(), None);
+        assert_eq!(*ctx.settings.lock().unwrap(), before);
+        let ask = |path: &str, body: Value| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer t2"));
+            let req = Req { method: Method::POST, path: path.into(), query: HashMap::new(), headers, body: Bytes::from(body.to_string()), remote: "127.0.0.1".into(), local_port: 0, encrypted: true, who: Default::default(), confirmed: false, closed: Arc::new(AtomicBool::new(false)) };
+            let gate = UploadGate { tok: ctx.settings.lock().unwrap()["can"]["tokens"][0].clone(), tok_id: "t2".into() };
+            can.upload_gated(&req, path, gate)
+        };
+        let name = format!("{a}_20261122T101500Z_42.log.xz");
+        assert_eq!(ask(&format!("/api/can/logs/{name}"), json!({})).status().as_u16(), 403);
+        let status = ask("/api/can/logs/status", json!({ "names": [&name] }));
+        let text = futures_util::FutureExt::now_or_never(axum::body::to_bytes(status.into_body(), 65536)).unwrap().unwrap();
+        let v: Value = serde_json::from_slice(&text).unwrap();
+        assert_eq!(v["files"][&name]["state"], "forbidden");
+        assert_eq!(*ctx.settings.lock().unwrap(), before);
+        // a key nobody has is its own from then on
+        assert_eq!(can.claim("t2", b, false).unwrap().as_deref(), Some(b));
+        assert_eq!(ctx.settings.lock().unwrap()["can-vehicles"], json!({ a: "car1", b: "car2" }));
+        // the car's own key; one whose car is gone; one another car's token has; one the owner moved here
+        let new2 = || token("t2", json!("car2"), Value::Null);
+        assert_eq!(tie(vec![new2()], json!({ a: "car2" }), "t2", a).as_deref(), Some(a));
+        assert_eq!(tie(vec![new2()], json!({ a: "gone" }), "t2", a).as_deref(), Some(a));
+        let car1s = || token("t1", json!("car1"), json!(a));
+        assert_eq!(tie(vec![car1s(), new2()], json!({}), "t2", a), None);
+        assert_eq!(tie(vec![car1s(), new2()], json!({ a: "car2" }), "t2", a).as_deref(), Some(a));
+        // a token made for no car: only a key nobody has; the one of an old version goes on
+        assert_eq!(tie(vec![token("t3", Value::Null, Value::Null)], json!({ a: "car1" }), "t3", a), None);
+        assert_eq!(tie(vec![token("t3", Value::Null, Value::Null)], json!({}), "t3", a).as_deref(), Some(a));
+        assert_eq!(tie(vec![token("first", Value::Null, Value::Null)], json!({ a: "car1" }), "first", a).as_deref(), Some(a));
+        // one tied before keeps working, whatever the map says
+        assert_eq!(tie(vec![token("t2", json!("car2"), json!(a))], json!({ a: "car1" }), "t2", a).as_deref(), Some(a));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
     fn a_token_revoked_while_its_bridge_uploads_stays_revoked() {
         let data = std::env::temp_dir().join(format!("can-cfg-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
         for round in 0..5 {
-            let ctx = Arc::new(SlowCtx { data: data.join(round.to_string()), settings: Mutex::new(HashMap::new()), announced: Mutex::new(Vec::new()) });
+            let ctx = Arc::new(SlowCtx { data: data.join(round.to_string()), settings: Mutex::new(HashMap::new()), announced: Mutex::new(Vec::new()), cars: vec!["car"] });
             ctx.settings.lock().unwrap().insert(
                 "can".into(),
                 json!({ "enabled": true, "at": null, "tokens": [{ "id": "t1", "hash": util::sha256_hex(b"x"), "key": "abcdef123456", "vehicleId": null, "label": "One", "lastUsedAt": null }] }),

@@ -109,8 +109,10 @@ export function toast(msg, kind = 'ok') {
 }
 
 // ---------- dialogs ----------
+// The one window asks one question at a time: a new one waits for the open one's answer.
+let dlgTurn = Promise.resolve();
 function openDialog(html, { onOpen, wide = false } = {}) {
-  return new Promise((resolve) => {
+  const show = () => new Promise((resolve) => {
     const dlg = $('#dlg');
     const form = $('#dlg-form');
     dlg.classList.toggle('wide', wide);
@@ -124,6 +126,11 @@ function openDialog(html, { onOpen, wide = false } = {}) {
     dlg.showModal();
     onOpen?.(form, dlg);
   });
+  const asked = dlgTurn.then(show);
+  // (the pause lets the asker read the ticks of its question before the next one fills the window)
+  const next = () => new Promise((r) => setTimeout(r, 0));
+  dlgTurn = asked.then(next, next);
+  return asked;
 }
 
 export async function confirmDialog({ title, body = '', ok = 'Confirm', danger = false, cancel = 'Cancel' }) {

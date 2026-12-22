@@ -420,21 +420,26 @@ export default {
       drawDays();
       load();
     }
+    let asking = false; // a delete question is being counted or is open: no second one
     async function deleteDays(day, through) {
+      if (asking) return;
       let preview;
+      let withCan;
+      let crossing;
+      asking = true;
       try {
         preview = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-days`, { body: { day, through, category: f.category, preview: true, crossing: true } });
-      } catch (err) { toast(err.message, 'bad'); return; }
-      if (!preview.recordings && !preview.crossing) { toast(preview.continuing ? 'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.' : preview.arrivedLater ? CAME_LATER : preview.protected ? 'Everything there is protected: nothing to move.' : 'Nothing to move.'); return; }
-      const scope = f.category === 'all' ? '' : ` (${f.category} only, as filtered)`;
-      const ok = await confirmDialog({
-        title: through ? 'Move this day and every older day to the Recycle Bin?' : 'Move this day to the Recycle Bin?',
-        body: `${preview.recordings ? `<p><b>${plural(preview.recordings, 'recording')}</b> · <b>${bytes(preview.bytes)}</b> from ${esc(dayTitle(day))}${through ? ` and older${preview.days > 1 ? ` (${preview.days} days, oldest ${esc(preview.oldest)})` : ''}` : ''}${esc(scope)}.</p>` : ''}${crossingHtml(preview, through, bytes)}<p class="muted">They stay in the Bin until you empty it, or until your cleanup policy does if it is set to.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} stay.` : ''}${runsOnText(preview)}${laterText(preview.arrivedLater)}</p>${canWithHtml(preview.can || (!preview.recordings && preview.crossing?.can), through)}`,
-        ok: through ? 'Move day and older' : 'Move day', danger: true
-      });
-      if (!ok) return;
-      const withCan = withCanChecked();
-      const crossing = crossingChecked();
+        if (!preview.recordings && !preview.crossing) { toast(preview.continuing ? 'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.' : preview.arrivedLater ? CAME_LATER : preview.protected ? 'Everything there is protected: nothing to move.' : 'Nothing to move.'); return; }
+        const scope = f.category === 'all' ? '' : ` (${f.category} only, as filtered)`;
+        const ok = await confirmDialog({
+          title: through ? 'Move this day and every older day to the Recycle Bin?' : 'Move this day to the Recycle Bin?',
+          body: `${preview.recordings ? `<p><b>${plural(preview.recordings, 'recording')}</b> · <b>${bytes(preview.bytes)}</b> from ${esc(dayTitle(day))}${through ? ` and older${preview.days > 1 ? ` (${preview.days} days, oldest ${esc(preview.oldest)})` : ''}` : ''}${esc(scope)}.</p>` : ''}${crossingHtml(preview, through, bytes)}<p class="muted">They stay in the Bin until you empty it, or until your cleanup policy does if it is set to.${preview.protected ? ` ${plural(preview.protected, 'protected recording')} stay.` : ''}${runsOnText(preview)}${laterText(preview.arrivedLater)}</p>${canWithHtml(preview.can || (!preview.recordings && preview.crossing?.can), through)}`,
+          ok: through ? 'Move day and older' : 'Move day', danger: true
+        });
+        if (!ok) return;
+        withCan = withCanChecked();
+        crossing = crossingChecked();
+      } catch (err) { toast(err.message, 'bad'); return; } finally { asking = false; }
       if (!preview.recordings && !crossing) { toast('Nothing was moved.'); return; }
       await busy(null, async () => {
         const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-days`, { body: { day, through, category: f.category, ...(withCan ? { withCan: true } : {}), ...(crossing ? { crossing: true } : {}) } });
@@ -646,18 +651,23 @@ export default {
       await load();
     }
     async function trash(ids) {
+      if (asking) return;
       const list = recs.filter((r) => ids.includes(r.id));
       const movable = list.filter((r) => !r.protected);
       if (!movable.length) { toast('Protected recordings stay where they are.', 'bad'); return; }
       const b = movable.reduce((n, r) => n + r.bytes, 0);
-      const can = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-preview`, { body: { ids: movable.map((r) => r.id) } }).then((x) => x.can, () => null);
-      const ok = await confirmDialog({
-        title: `Move ${plural(movable.length, 'recording')} to the Recycle Bin?`,
-        body: `<p><b class="num">${bytes(b)}</b> moves to the Recycle Bin on the same share. It stays there until you empty it, or until your cleanup policy does if it is set to. You can restore it until then.</p>${list.length > movable.length ? `<p class="muted">${list.length - movable.length} protected recording(s) are skipped.</p>` : ''}${canWithHtml(can, false)}`,
-        ok: 'Move to Bin', danger: true
-      });
-      if (!ok) return;
-      const withCan = withCanChecked();
+      let withCan;
+      asking = true;
+      try {
+        const can = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-preview`, { body: { ids: movable.map((r) => r.id) } }).then((x) => x.can, () => null);
+        const ok = await confirmDialog({
+          title: `Move ${plural(movable.length, 'recording')} to the Recycle Bin?`,
+          body: `<p><b class="num">${bytes(b)}</b> moves to the Recycle Bin on the same share. It stays there until you empty it, or until your cleanup policy does if it is set to. You can restore it until then.</p>${list.length > movable.length ? `<p class="muted">${list.length - movable.length} protected recording(s) are skipped.</p>` : ''}${canWithHtml(can, false)}`,
+          ok: 'Move to Bin', danger: true
+        });
+        if (!ok) return;
+        withCan = withCanChecked();
+      } finally { asking = false; }
       await busy(null, async () => {
         const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash`, { body: { ids: movable.map((r) => r.id), ...(withCan ? { withCan: true } : {}) } });
         const why = out.skipped?.length ? ` ${out.skipped.length} skipped (${[...new Set(out.skipped.map((s) => s.reason))].join(', ')}).` : '';

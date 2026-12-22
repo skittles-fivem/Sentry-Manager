@@ -25,6 +25,21 @@ async function renderPage(el, ctx) {
   const check = (c) =>
     `<div class="health-check"><b class="${['fail', 'bad'].includes(c.status) ? 'bad' : c.status === 'warn' ? 'warn' : 'ok'}">${c.status === 'ok' ? '✓' : c.status === 'skip' ? '—' : '!'} ${esc(c.label || c.id)}</b>${c.detail ? `<p>${esc(c.detail)}</p>` : ''}${c.hint ? `<p>${esc(c.hint)}</p>` : ''}</div>`;
   if (ctx.sub === 'footage-check') {
+    let told = false;
+    // while a check runs its progress is read again; a read that failed is tried again too, and said once
+    const again = () => {
+      clearTimeout(timer);
+      timer = setTimeout(
+        () =>
+          load().catch((e) => {
+            if (!alive()) return;
+            if (!told) toast(e.message, true);
+            told = true;
+            again();
+          }),
+        2000,
+      );
+    };
     async function load() {
       const rows = await Promise.all(
         ctx.state.vehicles.map(async (v) => ({
@@ -33,6 +48,7 @@ async function renderPage(el, ctx) {
         })),
       );
       if (!alive()) return;
+      told = false;
       el.innerHTML =
         back +
         '<h2>Footage check</h2><p>Find clips that will not play. Unchanged files are not read again, and interrupted checks resume where they stopped.</p>' +
@@ -52,17 +68,24 @@ async function renderPage(el, ctx) {
                 )}${admin && (r.problems?.length || 0) + (r.more || 0) > 100 ? '<a href="/api/support-bundle" download>Download all results in a support bundle</a>' : ''}</section>`,
           )
           .join('');
-      if (rows.some((x) => x.r.running))
-        timer = setTimeout(() => load().catch((e) => toast(e.message, true)), 2000);
+      if (rows.some((x) => x.r.running)) again();
     }
     el.onclick = act(async (e) => {
       const b = e.target.closest('[data-check]');
       if (b && admin) {
         b.disabled = true;
-        await api(`/api/vehicles/${encodeURIComponent(b.dataset.check)}/integrity`, {
-          method: 'POST',
+        try {
+          await api(`/api/vehicles/${encodeURIComponent(b.dataset.check)}/integrity`, {
+            method: 'POST',
+          });
+        } catch (e) {
+          b.disabled = false;
+          throw e;
+        }
+        await load().catch((e) => {
+          if (alive()) again();
+          throw e;
         });
-        await load();
       }
     });
     await load();
@@ -72,10 +95,12 @@ async function renderPage(el, ctx) {
     el.innerHTML =
       back +
       '<h2>Logs</h2><form class="toolbar"><button type="button" data-dates>Last 7 days</button><input name="q" type="search" aria-label="Search logs" placeholder="Search logs"><select name="level" aria-label="Level"><option value="info">Everything</option><option value="warn">Warnings and errors</option><option value="error">Errors only</option></select><button class="primary">Search</button><a data-download download>Download</a></form><div class="card log-lines" data-lines></div><a href="/api/support-bundle" download>Download a support bundle</a><p>Includes recent logs and setup with private paths, names, addresses and passwords masked.</p>';
+    // the days are this device's: sent as exact times, as the server may be in another time zone
+    const instant = (day, time) => (day ? new Date(`${day}T${time}`).toISOString() : '');
     const query = () =>
       new URLSearchParams({
-        from,
-        to,
+        from: instant(from, '00:00:00'),
+        to: instant(to, '23:59:59.999'),
         q: el.querySelector('[name=q]').value,
         level: el.querySelector('[name=level]').value,
       });
@@ -139,7 +164,7 @@ async function renderPage(el, ctx) {
         b &&
         (await confirmDialog({
           title: 'Restore this backup?',
-          body: '<p>Changes since then (accounts, settings, stars) are lost, and passwords are those of that day. Devices signed out since then stay signed out; one that signed in since then signs in again. Cleanup rules are turned off: check them afterwards, then turn them on again. Footage is not touched. The app will restart.</p>',
+          body: '<p>Changes since then (accounts, settings, stars) are lost, and accounts, their roles and passwords are those of that day. Two-step sign-in, the security rules and bans stay as they are now, and helper servers removed since then stay removed. Devices signed out since then stay signed out; one that signed in since then signs in again. Cleanup rules are turned off: check them afterwards, then turn them on again. Footage is not touched. The app will restart.</p>',
           ok: 'Restore and restart',
           danger: true,
         }))

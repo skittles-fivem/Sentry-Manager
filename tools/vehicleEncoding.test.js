@@ -43,6 +43,53 @@ test('a read-only folder is said in words', () => {
   assert.match(errorText({ code: 'SOURCE_READ_ONLY' }), /read-only/);
 });
 
+test('saving an editor left open keeps what was changed in the Encoder meanwhile', async (t) => {
+  const was = { fetch: globalThis.fetch, FormData: globalThis.FormData };
+  t.after(() => Object.assign(globalThis, was));
+  const folder = '/footage/tesla/TeslaCam';
+  const car = (more) => ({ sourceRoot: folder, destinationRoot: '/output/a', codec: 'h265', profileId: 'balanced', outputMode: 'separate', includedGroups: ['SavedClips'], verifyMode: 'quick', ...more });
+  const auto = (settings, config) => ({ settings: { enabled: true, intervalMinutes: 60, window: null, ...settings, configs: [car(config)] }, saved: [] });
+  const old = auto({}, { lanes: [{ device: 'gpu', concurrency: 2 }, { device: 'cpu', concurrency: 1 }], concurrency: 3 });
+  const fresh = auto({ intervalMinutes: 180, window: { startHour: 1, endHour: 6 }, holdManual: true, keepRunning: true }, { lanes: [{ device: 'cpu', concurrency: 4 }], concurrency: 4 });
+  async function saved(changed) {
+    // what the form opens with, then what is changed in it
+    let fields = { codec: 'h265', profileId: 'balanced', outputMode: 'separate', destinationRoot: '/output/a', verifyMode: 'quick', group: ['SavedClips'], concurrency: '3', automatic: 'on', intervalMinutes: '60', window: 'any', startHour: '1', endHour: '6' };
+    const heard = {};
+    const form = { dataset: { veForm: 'a' }, addEventListener: (type, fn) => { form[type] = fn; }, querySelector: () => ({}), querySelectorAll: () => [], scrollIntoView() {} };
+    const el = {
+      ownerDocument: { getElementById: () => ({}) }, innerHTML: '', contains: () => true, addEventListener: (type, fn) => { heard[type] = fn; },
+      querySelector(sel) { return sel === '[data-ve-form]' && this.innerHTML.includes('data-ve-form=') ? form : null; }
+    };
+    globalThis.fetch = async () => ({ ok: true, json: async () => ({ vehicles: [{ ...CARS[0], name: 'Car' }] }) });
+    globalThis.FormData = class { get(k) { return fields[k] ?? null; } getAll(k) { return fields[k] || []; } has(k) { return k in fields; } };
+    let now = old;
+    const sent = {};
+    const view = require('../web/vehicleEncoding.js').mount(el, {
+      scope: { invoke: async (name, payload) => { if (payload) sent[name] = payload; return name === 'getAuto' || payload ? now : {}; }, check() {} }
+    });
+    await view.ready;
+    await heard.click({ target: { closest: () => ({ dataset: { veEdit: 'a' }, closest: () => null }) } });
+    now = fresh;
+    fields = { ...fields, ...changed };
+    form.submit({ preventDefault() {} });
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    assert.doesNotMatch(el.innerHTML, /data-ve-form=/, 'saved and closed');
+    return sent;
+  }
+  const { setAuto } = await saved({ verifyMode: 'full' });
+  assert.equal(setAuto.config.verifyMode, 'full');
+  assert.deepEqual(setAuto.config.lanes, fresh.settings.configs[0].lanes);
+  assert.deepEqual([setAuto.intervalMinutes, setAuto.window, setAuto.holdManual, setAuto.keepRunning], [180, { startHour: 1, endHour: 6 }, true, true]);
+  // the hours changed in the form are saved; the interval beside them is the Encoder's
+  const hours = (await saved({ window: 'hours', startHour: '2', endHour: '5' })).setAuto;
+  assert.deepEqual([hours.intervalMinutes, hours.window], [180, { startHour: 2, endHour: 5 }]);
+  // turned off for this vehicle: the others keep the schedule there is now
+  const off = await saved({ automatic: null });
+  assert.equal(off.setAuto.removeSource, folder);
+  assert.deepEqual([off.setAuto.intervalMinutes, off.setAuto.window], [180, { startHour: 1, endHour: 6 }]);
+  assert.deepEqual(off.saveVehicle.config.lanes, fresh.settings.configs[0].lanes);
+});
+
 // ---------- the page, on a form of plain values ----------
 test('removing leftover settings asks in its own words and keeps what was typed in an open editor', async () => {
   const fs = require('node:fs');

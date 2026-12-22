@@ -63,6 +63,8 @@ async function renderPage(el, ctx) {
     if (!admin || busy || !valid()) return;
     cancel();
     const total = items.reduce((n, i) => n + i.bytes, 0);
+    // (only what the question names: an item that arrives later stays)
+    const ids = items.map((i) => i.id);
     const question = scope(() => [current()?.id], { signal: ctx.scope.signal, alive: valid });
     pending = question;
     const yes = await confirmDialog({
@@ -87,7 +89,7 @@ async function renderPage(el, ctx) {
     outcome = 'Deleting… The server finishes this by itself, also when you leave this page.';
     draw();
     try {
-      const out = await send('/api/bin/empty', { body: { confirm: true, vehicle: v.id } });
+      const out = await send('/api/bin/empty', { body: { confirm: true, vehicle: v.id, ids } });
       outcome = `Deleted ${plural(out.deleted, 'item')} (${size(out.bytes)})${out.failed ? `; ${Number(out.failed).toLocaleString()} could not be deleted` : ''}.`;
       say(outcome, out.failed > 0);
     } catch (e) {
@@ -217,7 +219,7 @@ async function renderPage(el, ctx) {
       if (!groups.has(group)) groups.set(group, []);
       groups.get(group).push(i);
     }
-    el.innerHTML = `<div class="toolbar"><span class="grow"></span>${selecting ? `<button data-all>Select all</button><b>${selection.count().toLocaleString()} selected</b>` : ''}${admin ? `<button data-select>${selecting ? 'Done' : 'Select'}</button>` : ''}</div>${items.length || progress || outcome ? `<section class="card"><div class="number">${plural(items.length, 'item')} · ${size(total)}</div><p>Emptying the bin frees ${size(total)} on the share${v.storage?.perDay > 0 ? (total < v.storage.perDay ? ', less than one more day of recording' : ', about ' + Math.floor(total / v.storage.perDay) + ' more days of recording') : ''}.</p>${admin ? `<div class="row"><button data-restore-all ${busy ? 'disabled' : ''}>Restore all</button><button class="danger" data-empty ${busy ? 'disabled' : ''}>Empty Recycle Bin</button></div>` : ''}${progress ? `<div role="status" aria-live="polite"><p>${progress.action === 'restore' ? 'Restoring' : 'Deleting'} ${progress.at.toLocaleString()} of ${progress.total.toLocaleString()}…</p><progress value="${progress.at - 1}" max="${progress.total.toLocaleString()}"></progress></div>` : outcome ? `<p role="status">${esc(outcome)}</p>` : ''}</section>` : '<div class="empty"><h2>The Recycle Bin is empty</h2><p>Footage moved here can be restored until it is deleted permanently.</p></div>'}<div class="segments bin-segments">${[
+    el.innerHTML = `<div class="toolbar"><span class="grow"></span>${selecting ? `<button data-all>Select all</button><b>${selection.count().toLocaleString()} selected</b>` : ''}${admin ? `<button data-select>${selecting ? 'Done' : 'Select'}</button>` : ''}</div>${items.length || progress || outcome ? `<section class="card"><div class="number">${plural(items.length, 'item')} · ${size(total)}</div><p>Emptying the bin frees ${size(total)} on the share${v.storage?.perDay > 0 ? (total < v.storage.perDay ? ', less than one more day of recording' : ', about ' + Math.floor(total / v.storage.perDay) + ' more days of recording') : ''}.</p>${admin ? `<div class="row"><button data-restore-all ${busy ? 'disabled' : ''}>Restore all</button><button class="danger" data-empty ${busy ? 'disabled' : ''}>Empty Recycle Bin</button></div>` : ''}${progress ? `<div role="status" aria-live="polite"><p>${progress.action === 'restore' ? 'Restoring' : 'Deleting'} ${progress.at.toLocaleString()} of ${progress.total.toLocaleString()}…</p><progress value="${progress.at - 1}" max="${progress.total}"></progress></div>` : outcome ? `<p role="status">${esc(outcome)}</p>` : ''}</section>` : '<div class="empty"><h2>The Recycle Bin is empty</h2><p>Footage moved here can be restored until it is deleted permanently.</p></div>'}<div class="segments bin-segments">${[
       ['', 'All'],
       ['manual', 'Moved by you'],
       ['policy', 'Cleanup rules'],

@@ -1211,13 +1211,17 @@ mod tests {
         }
         let first = f.app.scan_now("car", false);
         let again = f.app.scan_now("car", false);
+        let summary = || crate::footage::routes::vehicle_summary(&f.app, &f.app.vehicle("car").unwrap()).unwrap();
+        let partly = summary();
         mode(0o755);
         let (first, again) = (first.unwrap(), again.unwrap());
         assert!(first.kept == 0 && first.last_error.as_deref().is_some_and(|e| e.contains(event) && e.contains("not shown")), "{:?}", first.last_error);
         assert_eq!(again.last_error, first.last_error);
+        assert!(partly["scanPartial"].as_str() == first.last_error.as_deref() && partly.get("scanError").is_none(), "{partly}");
         assert_eq!(f.logged("so footage in them is not shown"), 1, "said once");
         let st = f.app.scan_now("car", false).unwrap();
         assert!(st.last_error.is_none() && st.recordings.len() == 2);
+        assert!(summary().get("scanPartial").is_none());
     }
 
     #[test]

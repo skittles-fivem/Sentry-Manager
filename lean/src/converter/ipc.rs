@@ -6,7 +6,8 @@
 //!        -> `Bridge::invoke(name, payload, client)`, answer as JSON, always 200
 //!   GET  /api/converter/events?client= -> `Bridge::attach_events(client, sink)`:
 //!        the sink gets the SSE text (`event: converter:progress\ndata: ...\n\n`,
-//!        and `: ping\n\n` every 15 s); it returns false once the client is gone.
+//!        and `: ping\n\n` every 15 s); it returns false once the client is gone. Before each
+//!        ping `still` says whether the client may go on.
 
 use super::contracts;
 use super::ctx::{ConverterCtx, ReplacedClip};
@@ -669,6 +670,10 @@ fn choose_current(snaps: &[Value]) -> R<Option<Value>> {
 // ---- the bridge -------------------------------------------------------------------
 
 pub type Sink = Box<dyn Fn(&str) -> bool + Send + Sync>;
+/// Whether a stream's page may still have it (its session, its role); it may read the database.
+pub type StillOn = Box<dyn Fn() -> bool + Send>;
+/// How often a stream is pinged, and `StillOn` asked.
+const PING: std::time::Duration = std::time::Duration::from_secs(15);
 
 struct Sender {
     sink: Arc<Sink>,
@@ -810,7 +815,12 @@ impl Bridge {
     /// attachEvents(clientId, res): `sink` writes SSE text and answers false once the client is gone.
     /// Answers this attachment's own flag, which `detach` takes: a page that reconnects with the
     /// same client id replaces its old stream, and the old stream's cleanup then leaves the new one alone.
-    pub fn attach_events(self: &Arc<Bridge>, client: &str, sink: Sink) -> Arc<std::sync::atomic::AtomicBool> {
+    /// Once `still` says no (asked at each ping), the stream gets nothing more.
+    pub fn attach_events(self: &Arc<Bridge>, client: &str, sink: Sink, still: StillOn) -> Arc<std::sync::atomic::AtomicBool> {
+        self.attach_every(PING, client, sink, still)
+    }
+
+    fn attach_every(self: &Arc<Bridge>, ping: std::time::Duration, client: &str, sink: Sink, still: StillOn) -> Arc<std::sync::atomic::AtomicBool> {
         let sink = Arc::new(sink);
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
         {
@@ -828,8 +838,8 @@ impl Bridge {
         let client = client.to_string();
         let mine = alive.clone();
         std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(15));
-            if !alive.load(std::sync::atomic::Ordering::SeqCst) || !sink(": ping\n\n") {
+            std::thread::sleep(ping);
+            if !alive.load(std::sync::atomic::Ordering::SeqCst) || !still() || !sink(": ping\n\n") {
                 me.detach(&client, &alive);
                 return;
             }
@@ -1768,6 +1778,39 @@ mod tests {
     }
 
     #[test]
+    fn a_page_whose_session_ended_gets_no_more_live_updates() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        let base = std::env::temp_dir().join(format!("lean-bridge-over-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let caps = capabilities(&json!({ "separatePublication": "native-atomic", "ownershipCleanup": "atomic-expected-ownership", "replacement": "available" }));
+        let bridge = Bridge::new(Arc::new(Fake::default()), Arc::new(Guard(base.clone())), caps);
+        let (on, pings) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicUsize::new(0)));
+        let (o, p) = (on.clone(), pings.clone());
+        let until = |done: &dyn Fn() -> bool| {
+            for _ in 0..500 {
+                if done() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!("not within 10 s");
+        };
+        let sink: Sink = Box::new(move |_t: &str| {
+            p.fetch_add(1, SeqCst);
+            true
+        });
+        let alive = bridge.attach_every(std::time::Duration::from_millis(20), "page", sink, Box::new(move || o.load(SeqCst)));
+        assert_eq!(bridge.invoke("subscribeProgress", None, Some("page")), json!({ "ok": true, "value": null }));
+        until(&|| pings.load(SeqCst) >= 3);
+        assert!(alive.load(SeqCst) && bridge.senders.lock().unwrap().contains_key("page"));
+        on.store(false, SeqCst);
+        until(&|| bridge.clients.lock().unwrap().is_empty() && bridge.senders.lock().unwrap().is_empty());
+        assert!(!alive.load(SeqCst));
+        assert_eq!(bridge.invoke("subscribeProgress", None, Some("page"))["ok"], false);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn a_page_that_reconnects_with_the_same_client_id_keeps_its_live_updates() {
         let base = std::env::temp_dir().join(format!("lean-bridge-reconnect-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
@@ -1775,10 +1818,10 @@ mod tests {
         let bridge = Bridge::new(Arc::new(Fake::default()), Arc::new(Guard(base.clone())), caps);
         let sent = |tag: &'static str, log: Arc<Mutex<Vec<&'static str>>>| -> Sink { Box::new(move |_t: &str| { log.lock().unwrap().push(tag); true }) };
         let log = Arc::new(Mutex::new(vec![]));
-        let first = bridge.attach_events("page", sent("old", log.clone()));
+        let first = bridge.attach_events("page", sent("old", log.clone()), Box::new(|| true));
         assert_eq!(bridge.invoke("subscribeProgress", None, Some("page")), json!({ "ok": true, "value": null }));
         // the page reconnects before the server sees the old connection close, and subscribes again
-        let second = bridge.attach_events("page", sent("new", log.clone()));
+        let second = bridge.attach_events("page", sent("new", log.clone()), Box::new(|| true));
         assert!(!first.load(std::sync::atomic::Ordering::SeqCst), "the replaced stream is marked gone");
         assert_eq!(bridge.invoke("subscribeProgress", None, Some("page")), json!({ "ok": true, "value": null }));
         {

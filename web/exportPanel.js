@@ -241,8 +241,10 @@ export function marksAt(clips, seconds) {
   const days = new Set();
   const at = clips.map((c) => keyMs(c.key));
   for (const ms of at) if (Number.isFinite(ms)) days.add(Math.floor(ms / DAY_MS));
-  // (a drive's last clip can run over midnight with no clip named for the day after)
-  for (const d of [...days]) days.add(d + 1);
+  // (a drive's last clip can run over midnight with no clip named for the day after; the nearest
+  // footage is looked for only on the days that have clips)
+  const named = new Set(days);
+  for (const d of named) days.add(d + 1);
   clips.forEach((c, index) => {
     if (!Number.isFinite(at[index])) return;
     const own = Math.floor(at[index] / DAY_MS);
@@ -254,11 +256,34 @@ export function marksAt(clips, seconds) {
         const k = `${day} ${c.clockBack && own === day ? 'again' : ''}`;
         const had = found.get(k);
         if (!had || at[index] >= at[had.index]) found.set(k, { index, t });
-      } else if (!near || off < near.off) near = { off, index, t: t < 0 ? 0 : lenOf(c) };
+      } else if (named.has(day) && (!near || off < near.off)) near = { off, index, t: t < 0 ? 0 : lenOf(c) };
     }
   });
   if (found.size) return { marks: [...found.values()].sort((a, b) => a.index - b.index || a.t - b.t), exact: true };
   return near && { marks: [{ index: near.index, t: near.t }], exact: false };
+}
+
+/**
+ * The playlist's first and last moment, { first, last } ({ index, t } each), when a time of day is
+ * before the one or after the other: footage of it may be in another hour or recording. null when
+ * it lies between them on some day.
+ */
+export function outside(clips, seconds) {
+  let first = null;
+  let last = null;
+  clips.forEach((c, index) => {
+    const ms = keyMs(c.key);
+    if (!Number.isFinite(ms)) return;
+    const to = ms + lenOf(c) * 1000;
+    if (!first || ms < first.ms) first = { ms, index };
+    if (!last || to > last.ms) last = { ms: to, index };
+  });
+  if (!first) return null;
+  for (let day = Math.floor(first.ms / DAY_MS); day * DAY_MS <= last.ms; day++) {
+    const at = day * DAY_MS + seconds * 1000;
+    if (at >= first.ms && at <= last.ms) return null;
+  }
+  return { first: { index: first.index, t: 0 }, last: { index: last.index, t: lenOf(clips[last.index]) } };
 }
 
 /** The parts of an export, cut to the 60 minutes it can be when they are only a little over. */
@@ -446,7 +471,14 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
       if (at < 0) at = got.marks.length - 1;
     }
     const said = [];
-    if (!got.exact) said.push(`There is no footage at ${text}. The nearest is ${clockOf(got.marks[0], all)}.`);
+    if (!got.exact) {
+      // (only what is open here is known: another hour or recording may have that time)
+      const open = outside(all, secs);
+      const nearest = `The nearest is ${clockOf(got.marks[0], all)}.`;
+      said.push(open
+        ? `${text} is outside the footage open here (${clockOf(open.first, all)} to ${clockOf(open.last, all)}). ${nearest} For other times open the whole day, or the recording of that time.`
+        : `There is no footage at ${text}. ${nearest}`);
+    }
     said.push(putTyped(which, got.marks[at], all));
     const twice = got.marks.length > 1 && !said[0];
     if (twice) {

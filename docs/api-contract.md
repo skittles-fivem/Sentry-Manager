@@ -54,11 +54,11 @@ does not.
 | --- | --- | --- |
 | `GET /api/changelog` | signed in (viewers too) | What's new: the changelog the image carries (`changelog.json`), read-only, as `{ current, seen, unseen, builds }`, newest first. `unseen` are the builds this account has not been shown: those newer than the last it saw, or this build's alone before the first. |
 | `GET /api/mqtt` | admins | Home Assistant: `{ settings, status }`. `settings` has `enabled`, `host`, `port`, `tls`, `username`, `passwordSet` (never the password), `prefix`, `base`, `controls: { conversions, vehicles, maintenance }` and `carData`. `status.state` is `off`, `connecting`, `connected` (with `entities` and `devices`) or `error` (with `error`). |
-| `PUT /api/mqtt` | admins | Saves the Home Assistant settings, any subset of the fields above plus `password` (a password left out is kept, `""` clears it), then connects or disconnects. Answers as `GET`; 400 with what is wrong. |
+| `PUT /api/mqtt` | admins | Saves the Home Assistant settings, any subset of the fields above plus `password` (a password left out is kept, `""` clears it), then connects or disconnects. Answers as `GET`; 400 with what is wrong, also when a password is saved and `host` or `port` changes or `tls` is turned off without `password` in the same request. |
 | `POST /api/vehicles/:id/policy/preview` | admins | Run now: `{ policy, preview }`, what a run of the cleanup rule would move, with the body (the same as `PUT /api/vehicles/:id/policy`) over the saved rule. Nothing is saved and no password is asked. `preview.known` is `false` (with a `reason` when there is one) while no scan of the vehicle's footage has finished. 404 for an unknown vehicle. |
 | `POST /api/changelog/seen` | signed in (viewers too) | `{ build }`: records, in the account's record, the newest build whose changes the account has seen (it never goes back). 400 for a build that is not one. |
 | `GET /api/vehicles/:id/hours?date=YYYY-MM-DD` | signed in (viewers too) | Footage by the hour: `{ day, minutes, bytes, protected, scannedAt, scanning, error, recordings, hours }`, one entry of `hours` per clock hour with clips named for that day, earliest first: `hour` (0 to 23), `map` (60 characters, `1` for a minute with footage), `minutes`, `bytes` (every copy counts), `clips`, `cameras`, `events` (`recording`, `category`, `minute`, `second`, `at`, `reason` when it is known already), `byCategory`, `encoded`, `recordings` (ids), `protected` (how many of those), `picture` (`recording` and `at` for its thumbnail), `can: true` when a recording has CAN data, `repeated: true` for the hour the clocks went back over. The top `recordings` are the ones those hours are of, earliest first: `id`, `startKey`, `start`, `end`, `day`, `category` (as `/recordings` has them). Of a drive past midnight only that day's clips count. Takes `category` and `protected` as `/recordings` does. Answered from the scan in memory. 400 without a day. |
-| `POST /api/studio/durations` | signed in (viewers too) | The Viewer's clip lengths in one request: `{ paths }`, at most 400 clips (400 for more), to `{ durations }`, one for each path in the order asked. Each is the length in seconds a browser reports, read from the clip's header alone, or `null`: a path outside the vehicle shares, no clip, one whose header does not say it for certain, or one not reached within 20 seconds. The page measures those itself. |
+| `POST /api/studio/durations` | signed in (viewers too) | The Viewer's clip lengths in one request: `{ paths }`, at most 400 clips (400 for more), to `{ durations }`, one for each path in the order asked. Each is the length in seconds a browser reports, read from the clip's header alone, or `null`: a path outside the vehicle shares, no clip, one whose header does not say it for certain, or one not reached within 20 seconds (all of them when too many of these requests come at once). The page measures those itself. |
 
 These routes of the Node server answer more than it did:
 
@@ -78,18 +78,46 @@ These routes of the Node server answer more than it did:
 - `GET /api/vehicles/:id/days` takes `protected=1`, as `/recordings` does: only
   the days with a protected recording, counting only those. Without it the
   answer is the same as before.
+  Its answer has `removedDays` (`["YYYY-MM-DD", …]`, oldest first, the newest
+  400) when footage of any day was deleted here or is in the Recycle Bin: such
+  a day without footage is not missing.
+- `GET /api/vehicles`: a vehicle has `scanPartial` (why, as text) only while
+  the last scan could read just part of its footage. `scanError` still means
+  that none of it could be read. `inventory.days` and `firstDay`, and
+  `footageDays`, leave out clips named before the car set its clock (1970).
+  `storage.capped` is true only when the cleanup rules really free space: the
+  Recycle Bin is emptied after some days, and all four categories have a keep
+  time or the footage has a size limit the disk can hold.
+- `POST /api/bin/empty` takes `ids`: only these items are deleted, and with an
+  empty list none (400 when it is not a list). `vehicle` still applies. Without
+  `ids` everything goes, as before. The body may be 8 MiB.
+- `POST /api/vehicles/:id/policy/run` answers `emptied` and `binFailed` too:
+  how many old items of the Recycle Bin were deleted for good, and how many
+  could not be. Both are always there, also when 0.
 - `GET /api/logs` and `GET /api/logs/search` (its `download=1` too) leave the
   CAN Bridge's lines (scope `can`) out, before their limit is applied. With
   `scope=can` they give only those: the Nerd panel's *CAN log*. The full
   download and the archives hold every line.
+- `GET /api/logs/search` takes `from` and `to` as days (`YYYY-MM-DD`, in the
+  server's time zone) or as ISO times with a zone. The download is named by
+  the first 10 characters of each.
 - `POST /api/snapshots` keeps a copy made by hand beside the day's own
   (`manager-YYYY-MM-DD-HHMMSS.db`), so its list can hold two of one day.
+
+- `GET /api/telemetry`, `POST /api/telemetry/speeds` and `GET /api/scrub`
+  answer 503 (`no-store`) while too many requests wait for clips: try again a
+  few seconds later.
+- The `/api/studio/` read routes, `/api/telemetry`, `/api/scrub` and
+  `/api/media` give watch-only accounts only the footage in the vehicles'
+  folders: videos and Tesla's event files. Admins get what they did before.
+- An export asked for while the account has 10 waiting or being made, or all
+  accounts together 30, is answered 429.
 
 ## Live updates
 
 ### `/api/events`
 
-Server-Sent Events, signed-in. Keep-alive: ": ping" comment every 20 s. Limit: 200 open streams (503 beyond).
+Server-Sent Events, signed-in. Keep-alive: ": ping" comment every 20 s. Limit: 200 open streams, 20 for one session and 60 for one account (503 beyond). A stream ends at a ping once its session is over.
 
 | Event | Data | |
 | --- | --- | --- |
@@ -100,7 +128,7 @@ Topics the pages act on: `bin`, `can`, `carData`, `interface`, `inventory`, `job
 
 ### `/api/converter/events?client=<id>`
 
-Server-Sent Events, signed-in. Keep-alive: ": ping" comment every 15 s. Limit: 200 open streams (503 beyond); 503 while the converter starts.
+Server-Sent Events, signed-in. Keep-alive: ": ping" comment every 15 s. Limit: 200 open streams, 20 for one session and 60 for one account (503 beyond); 503 while the converter starts. A stream ends at a ping once its session is over or the account's admin rights changed.
 
 | Event | Data | |
 | --- | --- | --- |

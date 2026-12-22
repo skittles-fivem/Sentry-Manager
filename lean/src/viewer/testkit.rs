@@ -243,6 +243,8 @@ pub struct TestCtx {
     pub can_fails: std::sync::atomic::AtomicBool,
     /// the vehicle's share does not answer
     pub share_down: std::sync::atomic::AtomicBool,
+    /// the caller is a watch-only account
+    pub watch_only: std::sync::atomic::AtomicBool,
     /// the car's CAN Bridge keys: with one, CAN data covers every recording
     pub can: Mutex<Vec<String>>,
 }
@@ -262,7 +264,7 @@ impl Car {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&data).unwrap();
         let v = VehicleRef { id: "v1".into(), name: "Car".into(), timezone: "UTC".into(), root: root.clone() };
-        let ctx = Arc::new(TestCtx { data: data.clone(), vehicles: vec![v], files: Mutex::new(HashMap::new()), recs: Mutex::new(HashMap::new()), settings: Mutex::new(Map::new()), reads_fail: Default::default(), writes_fail: Default::default(), stamp: Mutex::new(1.0), announced: Mutex::new(Vec::new()), logged: Mutex::new(Vec::new()), notes: Mutex::new(Vec::new()), notes_fail: Default::default(), can_fails: Default::default(), share_down: Default::default(), can: Mutex::new(Vec::new()) });
+        let ctx = Arc::new(TestCtx { data: data.clone(), vehicles: vec![v], files: Mutex::new(HashMap::new()), recs: Mutex::new(HashMap::new()), settings: Mutex::new(Map::new()), reads_fail: Default::default(), writes_fail: Default::default(), stamp: Mutex::new(1.0), announced: Mutex::new(Vec::new()), logged: Mutex::new(Vec::new()), notes: Mutex::new(Vec::new()), notes_fail: Default::default(), can_fails: Default::default(), share_down: Default::default(), watch_only: Default::default(), can: Mutex::new(Vec::new()) });
         Car { ctx, root, data }
     }
 
@@ -307,6 +309,9 @@ impl Ctx for TestCtx {
     }
     fn share_healthy(&self, _id: &str) -> bool {
         !self.share_down.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn watch_only(&self) -> bool {
+        self.watch_only.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn studio_root(&self, id: &str) -> Option<PathBuf> {
         self.vehicle(id).map(|v| v.root)

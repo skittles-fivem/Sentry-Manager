@@ -239,6 +239,14 @@ impl ManagerDb {
         Ok((items as u64, bytes as u64))
     }
 
+    /// The ids of a vehicle's items, without reading their file lists.
+    pub fn bin_ids(&self, vehicle: &str) -> DbResult<Vec<String>> {
+        let c = self.read_lock();
+        let mut q = c.prepare_cached("SELECT id FROM bin_items WHERE vehicle_id = ?")?;
+        let rows = all(q.query_map([vehicle], |r| r.get::<_, String>(0))?)?;
+        Ok(rows)
+    }
+
     pub fn bin_item(&self, id: &str) -> DbResult<Option<BinItem>> {
         let c = self.read_lock();
         Ok(one(c.query_row("SELECT * FROM bin_items WHERE id = ?", [id], bin_row))?)

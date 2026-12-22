@@ -12,6 +12,7 @@
 
 use super::ctx::Ctx;
 use super::js;
+use super::telemetry_api::{Places, LINE_WAIT, WAITING_EACH, WAITING_MOST};
 use crate::mp4;
 use crate::scanner::FileList;
 use std::collections::{HashMap, VecDeque};
@@ -336,6 +337,11 @@ pub fn asked_by<T>(gone: Gone, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Too many wait for a grid, or this one waited in line too long: to be asked for again, and no
+/// sign that the clip has none.
+#[derive(Debug, PartialEq)]
+pub struct Busy;
+
 struct Job {
     video: PathBuf,
     target: PathBuf,
@@ -360,6 +366,10 @@ pub struct ScrubFrames {
     probe_limit: Duration,
     most: Box<dyn Fn() -> usize + Send + Sync>,
     q: Mutex<Queue>,
+    /// the requests waiting for a grid that is not made yet
+    waiting: Places,
+    /// how long one waits in line (LINE_WAIT)
+    line_wait: Duration,
     /// clips whose grid could not be made (by its cache file), and when
     failed: Mutex<HashMap<PathBuf, Instant>>,
     /// folders' clip names as listed lately (next_clip_of), by folder
@@ -417,7 +427,7 @@ fn is_clip_name(name: &str) -> Option<String> {
 
 impl ScrubFrames {
     pub fn new(dir: PathBuf, ffmpeg: String, ffprobe: Option<String>, most: impl Fn() -> usize + Send + Sync + 'static) -> Arc<ScrubFrames> {
-        Arc::new(ScrubFrames { dir, ffmpeg, ffprobe, run_limit: TIMEOUT, probe_limit: PROBE_TIMEOUT, most: Box::new(most), q: Mutex::new(Queue::default()), failed: Mutex::default(), listings: Mutex::default(), scans: OnceLock::new(), orders: Mutex::default() })
+        Arc::new(ScrubFrames { dir, ffmpeg, ffprobe, run_limit: TIMEOUT, probe_limit: PROBE_TIMEOUT, most: Box::new(most), q: Mutex::new(Queue::default()), waiting: Places::new(WAITING_MOST, WAITING_EACH), line_wait: LINE_WAIT, failed: Mutex::default(), listings: Mutex::default(), scans: OnceLock::new(), orders: Mutex::default() })
     }
 
     /// Take the next clip of a camera from the last scan: listing a folder on a network share for
@@ -690,9 +700,20 @@ impl ScrubFrames {
     /// `urgent`: someone waits (goes first); `next`: prepare the camera's next clip too;
     /// `touch`: a grid used now is kept longest (one made ahead takes the clip's time).
     pub fn get(self: &Arc<Self>, video: &Path, urgent: bool, next: bool, touch: bool) -> Option<PathBuf> {
+        self.grid(video, urgent.then_some(""), next, touch).unwrap_or(None)
+    }
+
+    /// The grid of a clip `who` opened (urgent, with the next clip's prepared). Err: too many wait
+    /// for one, or the line did not move for line_wait.
+    pub fn asked(self: &Arc<Self>, video: &Path, who: &str) -> Result<Option<PathBuf>, Busy> {
+        self.grid(video, Some(who), true, true)
+    }
+
+    fn grid(self: &Arc<Self>, video: &Path, who: Option<&str>, next: bool, touch: bool) -> Result<Option<PathBuf>, Busy> {
+        let urgent = who.is_some();
         let s = video.to_string_lossy();
         if !video.is_absolute() || !s.to_lowercase().ends_with(".mp4") {
-            return None;
+            return Ok(None);
         }
         {
             let mut q = self.q.lock().unwrap();
@@ -703,7 +724,7 @@ impl ScrubFrames {
                 self.prune();
             }
         }
-        let target = self.cache_path_for(video)?;
+        let Some(target) = self.cache_path_for(video) else { return Ok(None) };
         // (a long line is of clips passed on the timeline: what comes after each of them is not
         // where the pointer stops; looked for on its own thread, so this answer never waits for it)
         if next && self.q.lock().unwrap().jobs.len() < AHEAD_LINE {
@@ -718,11 +739,17 @@ impl ScrubFrames {
             if touch {
                 let _ = std::fs::File::options().write(true).open(&target).and_then(|f| f.set_modified(SystemTime::now()));
             }
-            return Some(target);
+            return Ok(Some(target));
         }
         if touch && self.failed.lock().unwrap().get(&target).is_some_and(|at| at.elapsed() < FAILED_FOR) {
-            return None;
+            return Ok(None);
         }
+        // (each request waiting here holds a server thread: only so many do)
+        let _place = match who {
+            Some(who) => Some(self.waiting.take(who).ok_or(Busy)?),
+            None => None,
+        };
+        let asked = Instant::now();
         let gone = if urgent { ASKED_BY.with(|a| a.borrow().clone()) } else { None };
         let waiter = {
             let mut q = self.q.lock().unwrap();
@@ -743,7 +770,7 @@ impl ScrubFrames {
                     } else if q.jobs.len() < MAX_QUEUED {
                         q.jobs.push_back(job);
                     } else {
-                        return None;
+                        return Ok(None);
                     }
                     let w: Waiter = Arc::new((Mutex::new(None), Condvar::new()));
                     q.in_flight.insert(target.clone(), w.clone());
@@ -753,7 +780,8 @@ impl ScrubFrames {
         };
         self.pump();
         // (never waited for forever: a worker stuck past every limit of its own gives no grid;
-        // the time counts from when the job left the queue, so a wait in line is no failure)
+        // the time counts from when the job left the queue, so a wait in line is no failure; but a
+        // request waits in line for line_wait at most)
         let limit = self.run_limit * 2 + self.probe_limit;
         let look = Duration::from_millis(500).min(limit);
         let mut deadline = Instant::now() + limit;
@@ -761,21 +789,30 @@ impl ScrubFrames {
         while r.is_none() {
             let now = Instant::now();
             if now >= deadline {
-                return None;
+                return Ok(None);
             }
             let (got, timed_out) = waiter.1.wait_timeout(r, (deadline - now).min(look)).unwrap();
             r = got;
             if r.is_none() && timed_out.timed_out() {
-                // (still in line: the time starts again; or, when whoever asked is gone and nobody
-                // else waits for it, out of the line: it would hold up the grid asked for now)
+                // (still in line: the time starts again; or, when whoever asked is gone or waited
+                // too long and nobody else waits for it, out of the line: it would hold up the
+                // grid asked for now)
                 drop(r);
                 let mut q = self.q.lock().unwrap();
                 if let Some(i) = q.jobs.iter().position(|j| j.target == target) {
                     // (one is the line's own, one is this: others are taken under this lock)
-                    if gone.as_ref().is_some_and(Gone::is) && Arc::strong_count(&waiter) <= 2 {
+                    let alone = Arc::strong_count(&waiter) <= 2;
+                    let left = alone && gone.as_ref().is_some_and(Gone::is);
+                    let late = urgent && asked.elapsed() >= self.line_wait;
+                    if alone && (left || late) {
                         q.jobs.remove(i);
                         q.in_flight.remove(&target);
-                        return None;
+                    }
+                    if left {
+                        return Ok(None);
+                    }
+                    if late {
+                        return Err(Busy);
                     }
                     deadline = Instant::now() + limit;
                 }
@@ -791,7 +828,7 @@ impl ScrubFrames {
                 let _ = std::fs::File::options().write(true).open(p).and_then(|f| f.set_modified(SystemTime::now()));
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -1140,6 +1177,50 @@ mod tests {
         assert!(d.join().unwrap().is_some());
         let _ = c.join().unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2, "the clip passed was never read");
+    }
+
+    #[test]
+    fn grids_asked_for_past_the_most_that_wait_or_too_long_in_line_are_busy_not_missing() {
+        let dir = testkit::tmp("scrub-busy");
+        let go = dir.join("go");
+        // (an ffmpeg that hangs until the file `go` is there)
+        let ffmpeg = script(&dir.join("ffmpeg"), &format!("for a; do last=$a; done\nwhile [ ! -e '{}' ]; do sleep 0.05; done\necho x > \"$last\"\n", go.display()));
+        let mut frames = ScrubFrames::new(dir.join("scrub"), ffmpeg, None, || 1);
+        {
+            let f = Arc::get_mut(&mut frames).unwrap();
+            f.line_wait = Duration::from_millis(900);
+            f.waiting = Places::new(5, 4);
+        }
+        let clips: Vec<PathBuf> = (0..7)
+            .map(|i| {
+                let p = dir.join(format!("2026-10-01_10-0{i}-00-front.mp4"));
+                std::fs::write(&p, b"not parsed").unwrap();
+                p
+            })
+            .collect();
+        let ask = |i: usize, who: &'static str| {
+            let (f, c) = (frames.clone(), clips[i].clone());
+            std::thread::spawn(move || f.grid(&c, Some(who), false, true))
+        };
+        // (the first takes the one place there is to make them)
+        let first = ask(0, "a");
+        std::thread::sleep(Duration::from_millis(200));
+        let line: Vec<_> = (1..4).map(|i| ask(i, "a")).collect();
+        std::thread::sleep(Duration::from_millis(200));
+        let began = Instant::now();
+        assert_eq!(frames.grid(&clips[4], Some("a"), false, true), Err(Busy), "this caller has its share");
+        let other = ask(5, "b");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(frames.grid(&clips[6], Some("c"), false, true), Err(Busy), "all places taken");
+        assert!(began.elapsed() < Duration::from_millis(400), "told at once: {:?}", began.elapsed());
+        for a in line.into_iter().chain([other]) {
+            assert_eq!(a.join().unwrap(), Err(Busy), "the line did not move");
+        }
+        assert!(frames.q.lock().unwrap().jobs.is_empty(), "nobody waits for them");
+        std::fs::write(&go, b"").unwrap();
+        assert!(first.join().unwrap().unwrap().is_some(), "the one being made is waited for");
+        assert!(frames.grid(&clips[1], Some("a"), false, true).unwrap().is_some(), "made when it is asked for again");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

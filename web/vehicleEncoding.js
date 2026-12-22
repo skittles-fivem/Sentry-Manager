@@ -374,6 +374,10 @@
         </form></section>`;
     }
 
+    /** The shared schedule as the form has it. */
+    function scheduleIn(fd) {
+      return { intervalMinutes: Number(fd.get('intervalMinutes')) || 60, mode: fd.get('window') || 'any', startHour: Number(fd.get('startHour')), endHour: Number(fd.get('endHour')) };
+    }
     // the form's values back into draft (kept while redrawing the order)
     function readForm(form) {
       const fd = new FormData(form);
@@ -391,8 +395,15 @@
       c.includedGroups = fd.getAll('group');
       if (fd.has('concurrency')) c.concurrency = Number(fd.get('concurrency'));
       c._automatic = fd.get('automatic') === 'on';
-      c._schedule = { intervalMinutes: Number(fd.get('intervalMinutes')) || 60, mode: fd.get('window') || 'any', startHour: Number(fd.get('startHour')), endHour: Number(fd.get('endHour')) };
+      c._schedule = scheduleIn(fd);
       return c;
+    }
+    /** The draft with its devices as the Encoder has them now, unless the number at once was changed here. */
+    function withDevices(c, now) {
+      if (!now || !(usesLanes(c) || c.concurrency === c._opened?.concurrency)) return c;
+      // (Smallest saved meanwhile has no devices to take)
+      if (usesLanes(c) && now.profileId === 'smallest') return c;
+      return { ...c, lanes: now.lanes, concurrency: now.concurrency ?? c.concurrency };
     }
     // before the form is drawn again: what was typed stays
     function keepForm(form) {
@@ -426,6 +437,11 @@
       const form = el.querySelector('[data-ve-form]');
       if (form) {
         sync(form);
+        // what the form opened with: only what was changed in it replaces the shared schedule
+        if (!draft._opened) {
+          const fd = new FormData(form);
+          draft._opened = { ...scheduleIn(fd), concurrency: Number(fd.get('concurrency')) };
+        }
         form.addEventListener('change', () => sync(form));
         form.addEventListener('submit', (e) => { e.preventDefault(); submit(form); });
       }
@@ -488,12 +504,20 @@
         if (!(await confirmFn(`Replace originals in ${v.name}’s footage? Each original is backed up first, and a failed replacement restores that backup.`))) return fail(form, ERRORS.REPLACEMENT_CONFIRMATION_REQUIRED);
       }
       const sch = c._schedule;
-      const schedule = { intervalMinutes: sch.intervalMinutes, window: sch.mode === 'off-peak' ? { follow: 'off-peak' } : sch.mode === 'hours' ? { startHour: sch.startHour, endHour: sch.endHour } : null };
+      const opened = c._opened || {};
+      const schedule = {};
+      if (sch.intervalMinutes !== opened.intervalMinutes) schedule.intervalMinutes = sch.intervalMinutes;
+      if (sch.mode !== opened.mode || (sch.mode === 'hours' && (sch.startHour !== opened.startHour || sch.endHour !== opened.endHour))) {
+        schedule.window = sch.mode === 'off-peak' ? { follow: 'off-peak' } : sch.mode === 'hours' ? { startHour: sch.startHour, endHour: sch.endHour } : null;
+      }
       if (c._automatic && schedule.window && !schedule.window.follow && schedule.window.startHour === schedule.window.endHour) return fail(form, ERRORS.INVALID_AUTO_WINDOW);
       const button = form.querySelector('[type=submit]');
       button.disabled = true;
       try {
-        state = await save({ state, folder, config: configOf(c, folder), automatic: c._automatic, schedule, invoke: send });
+        // the schedule and the devices may have been changed in the Encoder since this form was opened
+        state = await send('getAuto');
+        const config = configOf(withDevices(c, savedFor(state, folder)?.config), folder);
+        state = await save({ state, folder, config, automatic: c._automatic, schedule, invoke: send });
         editing = null; draft = null;
         toast(`${v.name}: encoding settings saved.`);
         draw();
@@ -527,7 +551,8 @@
         if (!(await confirmFn(`Remove the encoding settings of ${folder}? New clips there are no longer converted. Its footage is not touched.`, { title: 'Remove these settings?', ok: 'Remove' }))) return;
         t.disabled = true;
         try {
-          state = await remove({ state, folder, invoke: send });
+          // (the shared schedule as it is now, not as this page was opened with)
+          state = await remove({ state: await send('getAuto'), folder, invoke: send });
           const open = el.querySelector('[data-ve-form]');
           if (open) keepForm(open);
           draw();

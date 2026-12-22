@@ -75,7 +75,8 @@ original clips, and the exported video is made new.
 
 - Up to **60 minutes** in one export.
 - **One export at a time**; another one waits in Jobs until it is done.
-  Cancel either from the panel.
+  Cancel either from the panel. One account can have 10 exports waiting or
+  being made, and all accounts together 30.
 - Rendering uses the GPU's H.264 encoder when there is one (NVIDIA, Intel,
   or AMD through VA-API): several times faster than the CPU, which stays
   free for playback and conversions. Without one it uses the CPU at a lower
@@ -94,4 +95,6 @@ original clips, and the exported video is made new.
   their own total and one camera more. An export that can't fit stops as
   early as that is certain, and says how much is free and, once a minute of
   it is made, about how much it needs. Nothing unfinished is left behind.
+- Exports leave 1 GB free on that disk (2% of it when it is smaller than
+  50 GB); one that would need that room is refused or stops.
 - No sound: Tesla's cameras record none.

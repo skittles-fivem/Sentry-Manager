@@ -336,6 +336,11 @@ pub fn speeds_for(real: &Path, size: u64, mode: Mode, full: &super::telemetry_ap
 /// clip shorter than the scan saw): no answer, so nothing is noted for it. A clip read whole
 /// without speeds in it is an answer (null).
 pub fn speeds_read(real: &Path, size: u64, mode: Mode, full: &super::telemetry_api::Limiter, background: bool) -> Option<(Value, Value)> {
+    speeds_read_with(real, size, mode, || Some(if background { full.take_background() } else { full.take() }))
+}
+
+/// speeds_read with the slot of a full read from `slot`; None too when it gives none.
+fn speeds_read_with<'a>(real: &Path, size: u64, mode: Mode, slot: impl FnOnce() -> Option<super::telemetry_api::Slot<'a>>) -> Option<(Value, Value)> {
     let quick = speed_reader::read_samples(real, mode);
     // (shorter than the scan saw: changed since, so what was read is not that clip's)
     if quick.is_ok() && std::fs::metadata(real).map_or(true, |m| m.len() < size) {
@@ -348,7 +353,7 @@ pub fn speeds_read(real: &Path, size: u64, mode: Mode, full: &super::telemetry_a
             Some((Value::Array(speeds), summarize(&samples)))
         }
         Err(err) => {
-            let _slot = if background { full.take_background() } else { full.take() };
+            let _slot = slot()?;
             // (the full read tells a read error from a clip without telemetry: telemetry::Fail)
             match crate::telemetry::read_records(real, size) {
                 Ok(frames) => Some(match crate::telemetry::speeds_of(&frames) {
@@ -558,10 +563,7 @@ impl SpeedIndex {
             let value = entry::day_value(&data.lock().unwrap());
             let text = value.to_string();
             let _ = std::fs::create_dir_all(file.parent().unwrap());
-            let tmp = PathBuf::from(format!("{}.{}.tmp", file.display(), std::process::id()));
-            if std::fs::write(&tmp, text).is_ok() {
-                let _ = std::fs::rename(&tmp, &file);
-            }
+            let _ = crate::can::format::write_synced(&file, text.as_bytes());
         }
     }
 
@@ -1277,11 +1279,25 @@ impl SpeedIndex {
 
     /// Index one clip now (the viewer asked before the background got there): its speeds.
     pub fn clip(&self, vid: Option<&str>, rel: Option<&str>, real: &Path, size: u64, mtime_ms: f64) -> Value {
+        self.clip_until(vid, rel, real, size, mtime_ms, None).unwrap_or(Value::Null)
+    }
+
+    /// clip(), or None when a full read was needed and its turn did not come by `until`.
+    pub fn clip_until(&self, vid: Option<&str>, rel: Option<&str>, real: &Path, size: u64, mtime_ms: f64, until: Option<Instant>) -> Option<Value> {
         let files = vid.and_then(|v| self.ctx.files(v));
         let f = rel.and_then(|r| files.as_ref().and_then(|fs| fs.get(r)).cloned());
+        let late = std::cell::Cell::new(false);
+        let slot = || {
+            let slot = match until {
+                Some(until) => self.full_reads.take_until(until),
+                None => Some(self.full_reads.take()),
+            };
+            late.set(slot.is_none());
+            slot
+        };
         // (could not be read: no answer, and nothing noted)
-        let Some((sp, sum)) = speeds_read(real, size, Mode::Short, &self.full_reads, false) else { return Value::Null };
-        let (Some(vid), Some(rel)) = (vid, rel) else { return sp };
+        let Some((sp, sum)) = speeds_read_with(real, size, Mode::Short, slot) else { return (!late.get()).then_some(Value::Null) };
+        let (Some(vid), Some(rel)) = (vid, rel) else { return Some(sp) };
         self.failed.lock().unwrap().remove(&format!("{vid}/{rel}"));
         let now = self.ctx.files(vid);
         let same = now_of(now.as_ref(), rel) == Some((size as f64, js::js_round(mtime_ms)));
@@ -1293,7 +1309,7 @@ impl SpeedIndex {
                 self.flush();
             }
         }
-        sp
+        Some(sp)
     }
 }
 
