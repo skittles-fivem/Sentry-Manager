@@ -625,13 +625,15 @@ fn thumbnail_of(app: &App, item: &BinItem) -> Option<(&'static str, PathBuf)> {
 
 /// The items, newest first. One whose date cannot be when it was moved here (the server's clock was
 /// wrong then) says so as `dateWrong`, with what a cleanup counts its days from once it met it.
-pub fn list(app: &App, vid: Option<&str>) -> Res<Vec<Value>> {
+/// `brief`: how many files each has and whether one's name is taken, instead of every path (a full
+/// bin is many thousands of them, and the pages show only that).
+pub fn list(app: &App, vid: Option<&str>, brief: bool) -> Res<Vec<Value>> {
     let now = super::js::now();
     let items = app.core.db().bin_items(vid)?;
     let mut met: HashMap<&str, Value> = HashMap::new();
     let mut out = Vec::with_capacity(items.len());
     for item in &items {
-        let mut v = item.json();
+        let mut v = if brief { item.brief_json() } else { item.json() };
         if super::policies::wrong_date(item, now) {
             v["dateWrong"] = json!(true);
             if !met.contains_key(item.vehicle_id.as_str()) {
@@ -953,7 +955,7 @@ pub fn restore(app: &Arc<App>, item_id: &str) -> Res<Value> {
         Ok((out, kept.and(protected)))
     })?;
     // the files are back: a full scan (as inventory.scan(id)), in the background, that walks after
-    // they are (not one that began before)
+    // they are (not one that began before; items restored together share it)
     let a = app.clone();
     let v = vid.clone();
     std::thread::spawn(move || {
@@ -1281,6 +1283,87 @@ mod tests {
         // without a list: all, as before
         assert_eq!(empty(json!({ "confirm": true })).unwrap()["deleted"], 1);
         assert!(!listed(&two));
+    }
+
+    #[test]
+    fn the_brief_list_has_the_count_and_the_taken_names_instead_of_every_path() {
+        let c = crate::footage::testing::on_core("bin-brief");
+        binned(&c, "2026-01-01_08-00-00");
+        let file = |n: u32, conflict: bool| BinFile { rel: format!("TeslaCam/RecentClips/2028-01-01_08-0{n}-00-front.mp4"), bin_rel: format!("b{n}"), size: 1, pending: false, conflict };
+        // (moved here before its clip was recorded: the date is wrong, in both lists)
+        let taken = BinItem { id: "tkn-00000000".into(), vehicle_id: "car".into(), label: "t".into(), category: "Recent".into(), start_at: None, bytes: 2, files: vec![file(0, false), file(1, true)], trashed_at: 1.0, reason: "manual".into() };
+        c.app.core.db().add_bin_item(&taken).unwrap();
+        let ask = |q: &[(&str, &str)]| {
+            let who = crate::footage::ctx::Caller { user: None, client: "127.0.0.1".into(), admin_here: false, confirmed: false };
+            let q: HashMap<String, String> = q.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            match crate::footage::routes::handle(&c.app, &who, "GET", &["bin"], &q, None).unwrap() {
+                Ok(crate::footage::routes::Reply::Json(v)) => v["items"].as_array().unwrap().clone(),
+                _ => panic!("not JSON"),
+            }
+        };
+        let (full, brief) = (ask(&[]), ask(&[("brief", "1")]));
+        assert_eq!((full.len(), brief.len()), (2, 2));
+        for (f, b) in full.iter().zip(&brief) {
+            let mut want = f.as_object().unwrap().clone();
+            let files = want.remove("files").unwrap().as_array().unwrap().clone();
+            want.insert("fileCount".into(), json!(files.len()));
+            want.insert("conflict".into(), json!(files.iter().any(|x| x["conflict"] == true)));
+            assert_eq!(b.as_object().unwrap(), &want);
+        }
+        let b = brief.iter().find(|b| b["id"] == "tkn-00000000").unwrap();
+        assert_eq!((&b["fileCount"], &b["conflict"], &b["dateWrong"]), (&json!(2), &json!(true), &json!(true)));
+        assert!(brief.iter().any(|b| b["conflict"] == json!(false) && b["fileCount"] == json!(1)));
+    }
+
+    #[test]
+    fn items_restored_together_share_one_full_walk_that_began_after_them() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let c = crate::footage::testing::on_core("bin-together");
+        let items: Vec<(String, String)> = (1..=5).map(|d| binned(&c, &format!("2026-01-0{d}_08-00-00"))).collect();
+        let lock = c.app.footage.scan_lock("car");
+        let walks = || lock.done.load(SeqCst);
+        let told = || c.core.topics.lock().unwrap().iter().filter(|t| *t == "inventory").count();
+        for _ in 0..400 {
+            if !c.app.jobs.busy("codecs:car") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        // a scan is running while all five are restored
+        let running = lock.running.lock().unwrap();
+        let (before, heard) = (walks(), told());
+        for (id, _) in &items {
+            assert_eq!(restore(&c.app, id).unwrap()["restored"], 1);
+        }
+        drop(running);
+        for _ in 0..400 {
+            if told() >= heard + 5 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(told() >= heard + 5, "each restore's scan is over");
+        assert_eq!(walks(), before + 1, "one walk for the five");
+        let st = c.app.state_of("car").unwrap();
+        assert!(items.iter().all(|(_, rel)| st.file_list.contains_key(rel)), "all five are found");
+
+        // one put back after the last walk began: walked again, once
+        lock.restores.fetch_add(1, SeqCst);
+        let before = walks();
+        c.app.scan_fresh("car", false).unwrap();
+        c.app.scan_fresh("car", false).unwrap();
+        assert_eq!(walks(), before + 1);
+        // a light scan after it is no answer: it may have skipped the folder
+        lock.restores.fetch_add(1, SeqCst);
+        let before = walks();
+        c.app.scan_now("car", true).unwrap();
+        c.app.scan_fresh("car", false).unwrap();
+        assert_eq!(walks(), before + 2);
+        // nor is one that failed
+        let before = walks();
+        *lock.failed.lock().unwrap() = Some((c.app.vehicle("car").unwrap().source_key(), Fail::new(503, "not this time")));
+        c.app.scan_fresh("car", false).unwrap();
+        assert_eq!(walks(), before + 1);
     }
 
     #[test]

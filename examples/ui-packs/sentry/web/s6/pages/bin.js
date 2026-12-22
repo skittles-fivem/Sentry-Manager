@@ -33,7 +33,8 @@ async function renderPage(el, ctx) {
   async function load() {
     const mine = ++asked;
     const [b, p] = await Promise.all([
-      api('/api/bin?vehicle=' + encodeURIComponent(v.id)),
+      // (brief: how many files each item has, not their paths)
+      api('/api/bin?brief=1&vehicle=' + encodeURIComponent(v.id)),
       api('/api/vehicles/' + encodeURIComponent(v.id) + '/policy'),
     ]);
     if (!valid() || mine !== asked) return;

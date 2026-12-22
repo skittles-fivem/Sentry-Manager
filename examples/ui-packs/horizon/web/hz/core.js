@@ -95,7 +95,9 @@ export const CAM_TAG = { front: 'F', back: 'R', left_repeater: 'LR', right_repea
 export const CODEC_NAME = { h264: 'H.264', h265: 'H.265', hevc: 'H.265', av1: 'AV1' };
 
 // ---------- toasts ----------
-export function toast(text, tone = 'ok') {
+/** A short message. action: { label, run } puts a button in it (Undo), and it stays 10 s then
+ *  (UNDO_MS in web/footageDays.js), or for as long as the button has the pointer or the keyboard. */
+export function toast(text, tone = 'ok', action = null) {
   const box = qs('#hz-toasts');
   if (!box) return;
   const el = document.createElement('div');
@@ -103,11 +105,29 @@ export function toast(text, tone = 'ok') {
   el.setAttribute('role', tone === 'bad' ? 'alert' : 'status');
   el.innerHTML = `${ico(tone === 'bad' ? 'warn' : 'check')}<span></span>`;
   el.querySelector('span').textContent = text;
-  box.append(el);
-  setTimeout(() => {
+  let timer = 0;
+  const close = () => {
     el.classList.add('gone');
     setTimeout(() => el.remove(), 320);
-  }, tone === 'bad' ? 8000 : 4000);
+  };
+  const end = () => {
+    if (action && el.matches(':hover, :focus-within')) timer = setTimeout(end, 1000); else close();
+  };
+  if (action) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn sm';
+    b.textContent = action.label;
+    b.onclick = () => {
+      b.disabled = true; // (once)
+      clearTimeout(timer);
+      close();
+      Promise.resolve().then(action.run).catch((err) => toast(err?.message || String(err), 'bad'));
+    };
+    el.append(b);
+  }
+  box.append(el);
+  timer = setTimeout(end, action ? 10000 : tone === 'bad' ? 8000 : 4000);
 }
 
 // ---------- dialogs ----------

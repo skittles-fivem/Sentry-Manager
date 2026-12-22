@@ -2,16 +2,18 @@
 // make it big, tap it again for the grid. Big, simple play controls, the
 // driving data under the picture, and keyboard shortcuts.
 
-import { api, esc, enc, icon, bytes, plural, dayTitle, dayShort, niceTime, CATEGORY, chip, emptyState, store, toast, fail, details, clockOf, hourOpts, clockPref, wall, footMinutes } from '../core.js';
+import { api, esc, enc, icon, bytes, plural, dayTitle, dayShort, niceTime, CATEGORY, chip, emptyState, store, toast, fail, details, clockOf, hourOpts, clockPref, wall, footMinutes, reducedMotion } from '../core.js';
 import { state, vehicle, setVehicle, vehiclePicker, vehicleById, on } from '../state.js';
 import { go } from '../app.js';
 import { thumbUrl, moveToBin, setProtected } from './footage.js';
-import { decodeTelemetry, decodeRoute, at } from '../telemetry.js';
+import { telemetryFor, decodeRoute, at } from '../telemetry.js';
 import { createViewerMap } from '/web/viewerMap.js';
 import { createExportPanel } from '/web/exportPanel.js';
 import { createScrubber, attachTimelineTip } from '/web/scrub.js';
 import { createMoments } from '/web/moments.js';
-import { attachViewerExtras, savedPosition } from '/web/viewerExtras.js';
+import { attachViewerExtras, savedPosition, pauseWhenHidden } from '/web/viewerExtras.js';
+import { eventText, reasonText } from '/web/eventWords.js';
+import { cannotPlay } from '/web/codecWords.js';
 import { createLayoutSlots } from '/web/layouts.js';
 import { syncTo, pastEnd, readyTogether, skipEmpty, biggest, clipAhead, fileAnswers, shareAway, whenBack, whenSeen } from '/web/camSync.js';
 import { clipOrder, inOrder, wholeDay, missingText } from '/web/playlist.js';
@@ -32,7 +34,7 @@ const SPEEDS = [0.25, 0.5, 1, 1.5, 2, 4];
 const CLIP_RE = /(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})-([a-z0-9_]+)\.mp4$/i;
 const mediaUrl = (p) => `/api/media?path=${enc(p)}`;
 
-/** The recording's clips grouped by start time: [{ ts, cams: { camera: path } }]. */
+/** The recording's clips grouped by start time: [{ ts, cams: { camera: path }, codecs: { camera: codec } }]. */
 function segmentsOf(files) {
   const map = new Map();
   for (const f of files) {
@@ -41,8 +43,9 @@ function segmentsOf(files) {
     const ts = `${m[1]} ${m[2]}:${m[3]}:${m[4]}`;
     // (the second pass of the hour repeated when the clocks go back is its own clip, after the first)
     const k = f.clockBack ? `${ts} again` : ts;
-    if (!map.has(k)) map.set(k, { ts, cams: {}, ...(f.clockBack ? { clockBack: true } : {}) });
+    if (!map.has(k)) map.set(k, { ts, cams: {}, codecs: {}, ...(f.clockBack ? { clockBack: true } : {}) });
     map.get(k).cams[m[5].toLowerCase()] = f.path;
+    map.get(k).codecs[m[5].toLowerCase()] = f.codec;
     // (named that many seconds later than it starts: only the times shown go by it, see startOf)
     if (f.lateS) map.get(k).lateS = f.lateS;
   }
@@ -81,6 +84,18 @@ function segAfter(segs, last) {
   const t = stampSeconds(last);
   const i = segs.findIndex((s) => stampSeconds(s.ts) > t + TWIN_S);
   return i < 0 ? Math.max(0, segs.length - 1) : i;
+}
+
+/** Where a recording opens for its event: { index, t }, the clip that has it and a few seconds before it; null when none does. */
+function eventSpot(segs, eventAt) {
+  const t = stampSeconds(eventAt);
+  let best = null;
+  segs.forEach((s, index) => {
+    // (seconds into the clip; one named late started that much before its name)
+    const into = t - stampSeconds(s.ts) + (s.lateS || 0);
+    if (into >= 0 && into < 60 && (!best || into < best.into)) best = { index, into };
+  });
+  return best && { index: best.index, t: Math.max(0, best.into - 5) };
 }
 
 /** The camera that leads: front, else the first with video in this clip; one that can't be played never does. */
@@ -159,7 +174,7 @@ async function chooser(ctx, v) {
     ${resume ? `<div class="card row-between" style="margin-bottom:22px"><div><p class="eyebrow">Pick up where you left off</p><h3>${esc((CATEGORY[resume.category] || CATEGORY.Other).word)} · ${esc(dayShort(resume.day))}, ${esc(niceTime(resume.start))}</h3></div>
       <a class="btn btn-primary" href="${resumeHref}">${icon('play')} Continue</a></div>` : ''}
     ${data.recordings.length ? [...byDay].map(([d, list]) => `<section class="section" style="margin-top:20px"><div class="section-head"><h2>${esc(dayTitle(d))}</h2>
-        ${list.some((r) => r.clipCount !== 0) ? `<a class="btn btn-ghost btn-sm" href="#/viewer/${enc(v.id)}?day=${enc(d)}">${icon('play')} Play the whole day</a>` : ''}</div>
+        ${list.some((r) => r.clipCount !== 0) ? `<a class="btn btn-ghost btn-sm" href="#/viewer/${enc(v.id)}?day=${enc(d)}${reducedMotion() ? '' : '&autoplay=1'}">${icon('play')} Play the whole day</a>` : ''}</div>
         <div class="pick-list">${[...list].sort((a, b) => String(a.startKey).localeCompare(String(b.startKey))).map((r) => {
           const cat = CATEGORY[r.category] || CATEGORY.Other;
           // (an event the car saved without clips: listed, with nothing to play)
@@ -226,7 +241,7 @@ async function player(ctx, v, day, recId) {
     segs = clipsOfHour(inOrder(got.recs.flatMap(clipsOf)), day, hour).map((c) => ({ ...c, ts: c.key }));
     if (got.missing) toast(missingText(got.missing, got.of), { kind: 'bad' });
     if (!segs.length) {
-      view.innerHTML = `<div class="page">${hourRow}${emptyState({ art: 'film', title: `Nothing recorded from ${esc(hourLabel(hour, clockPref.h24))}`, text: esc(dayTitle(day)), action: `<a class="btn btn-soft" href="${hourHref(null)}">Play the whole day</a>` })}</div>`;
+      view.innerHTML = `<div class="page">${hourRow}${emptyState({ art: 'film', title: `Nothing recorded from ${esc(hourLabel(hour, clockPref.h24))}`, text: esc(dayTitle(day)), action: `<a class="btn btn-soft" href="${hourHref(null, reducedMotion() ? '' : '&autoplay=1')}">Play the whole day</a>` })}</div>`;
       const row = view.querySelector('#hour-row');
       if (row) ctx.cleanup(wireHours(row, { onHour: (h) => go(hourHref(h)) }));
       return;
@@ -277,6 +292,8 @@ async function player(ctx, v, day, recId) {
   const prevHref = hour === null ? recHref(prevRec) : nearHour(hours.filter((h) => h < hour).pop());
   const nextHref = hour === null ? recHref(nextRec) : nearHour(hours.find((h) => h > hour));
   const unit = hour === null ? 'recording' : 'hour';
+  // what the event was, and which camera saw it
+  const eventWhy = eventText(rec.event, CAM_WORD);
   // (a recording is named by its first clip, which may be named late)
   const begins = segs.length && digits(segs[0].ts) === digits(rec.start) ? startOf(segs[0]) : rec.start;
   view.innerHTML = `<div class="page viewer-page">
@@ -287,7 +304,8 @@ async function player(ctx, v, day, recId) {
         <a class="btn btn-sm" ${nextHref ? `href="${nextHref}"` : 'aria-disabled="true"'} id="next-rec"><span class="hide-phone">Later</span><span class="sr-only">Later ${unit}</span> ${icon('next')}</a>
       </div></div>
     <div class="viewer-title"><h1 style="font-size:clamp(22px,3vw,30px)">${hour === null ? `${esc(cat.word)} · ${esc(niceTime(begins))}` : esc(hourLabel(hour, clockPref.h24))}</h1>
-      <p class="muted">${esc(dayTitle(rec.day))} · ${esc(v.name)}${hour !== null ? ` · ${plural(segs.length, 'clip')}` : playlist.length > 1 ? ` · ${pos + 1} of ${playlist.length} on ${rec.day === theDay ? 'that day' : esc(dayShort(theDay))}` : ''}</p></div>
+      <p class="muted">${esc(dayTitle(rec.day))} · ${esc(v.name)}${hour !== null ? ` · ${plural(segs.length, 'clip')}` : playlist.length > 1 ? ` · ${pos + 1} of ${playlist.length} on ${rec.day === theDay ? 'that day' : esc(dayShort(theDay))}` : ''}</p>
+      ${eventWhy ? `<p class="small" data-event-why>${esc(eventWhy)}</p>` : ''}</div>
     ${hourRow}
     <section class="player" id="player" aria-label="Video player">
       <div class="cams" id="cams">${present.map((c) => `<button type="button" class="cam" data-cam="${c}" aria-label="${CAM_WORD[c]} camera. Tap to make it big" aria-pressed="false">
@@ -330,7 +348,7 @@ async function player(ctx, v, day, recId) {
       <span><span class="kbd">−</span> <span class="kbd">+</span> slower / faster</span>
       <span><span class="kbd">F</span> full screen</span>
       <span><span class="kbd">E</span> export a video</span></div>`)}
-    ${details('More details', hour !== null ? `<p class="small muted">This hour is put together from ${plural(new Set(segs.map((s) => s.rec)).size, 'recording')}. To protect or delete one, open the day in Footage and choose By recording.</p>` : `<p class="small muted">Folder <span class="mono">${esc(rec.folder)}</span> · ${plural(rec.fileCount, 'file')} · ${bytes(rec.bytes)}${rec.event ? ` · ${esc([rec.event.reason, rec.event.street, rec.event.city].filter(Boolean).join(' · '))}` : ''}</p>`)}
+    ${details('More details', hour !== null ? `<p class="small muted">This hour is put together from ${plural(new Set(segs.map((s) => s.rec)).size, 'recording')}. To protect or delete one, open the day in Footage and choose By recording.</p>` : `<p class="small muted">Folder <span class="mono">${esc(rec.folder)}</span> · ${plural(rec.fileCount, 'file')} · ${bytes(rec.bytes)}${rec.event ? ` · ${esc([reasonText(rec.event.reason), rec.event.street, rec.event.city].filter(Boolean).join(' · '))}` : ''}</p>`)}
     <style>${FULL_CSS}</style>
   </div>`;
 
@@ -355,18 +373,24 @@ async function player(ctx, v, day, recId) {
   // Find moments: the day's hard braking, swerves and top speeds
   const segOf = (clip) => segs.findIndex((x) => digits(x.ts) === digits(clip) || x.keys?.some((k) => digits(k) === digits(clip)));
   let pendingSeek = null;
+  // the cameras in sight again after a press further down the page (nothing moves when all of them are)
+  const inSight = () => {
+    if (document.fullscreenElement || document.pictureInPictureElement) return;
+    $('#cams')?.scrollIntoView({ block: 'nearest', behavior: reducedMotion() ? 'auto' : 'smooth' });
+  };
   const moments = createMoments($('#vw-moments'), {
     clock: (hms) => wall(hms),
     speedUnit: () => (st.units === 'mph' ? 'mph' : 'kmh'),
     lateOf,
     onPick: (m) => {
       const i = segOf(m.clip);
-      if (i >= 0) { load(i, st.playing, Math.max(0, m.second - 3)); return; }
+      // (picked to be watched: it plays, also when the video was paused)
+      if (i >= 0) { load(i, true, Math.max(0, m.second - 3)); inSight(); return; }
       // (opened without its day, the day's other recordings are found there)
       // (its hour, when it is of this day: one past midnight is only in the whole day)
       const of = hour === null ? null : hourOf(String(m.clip));
       const its = of?.day === theDay ? of.hour : null;
-      if (!day || recordingsAt(playlist, m.clip).length) go(`#/viewer/${enc(v.id)}?day=${enc(theDay)}${its === null ? '' : `&hour=${String(its).padStart(2, '0')}`}&at=${enc(`${m.clip}~${m.second}`)}`);
+      if (!day || recordingsAt(playlist, m.clip).length) go(`#/viewer/${enc(v.id)}?day=${enc(theDay)}${its === null ? '' : `&hour=${String(its).padStart(2, '0')}`}&at=${enc(`${m.clip}~${m.second}`)}&autoplay=1`);
     },
     // the clip's key from its start (2026-11-06 09:01:00 -> 2026-11-06_09-01-00)
     now: () => { const s = seg(); const m = master(); return s && m ? { clip: s.ts.replace(' ', '_').replace(/:/g, '-'), second: m.currentTime } : null; },
@@ -460,8 +484,10 @@ async function player(ctx, v, day, recId) {
       const last = seg()?.ts;
       const next = last ? nextToPlay(playlist, pos, last) : nextRec;
       if (!next) { pauseAll(); return; }
-      toast('Playing the next recording of the day.');
-      go(`#/viewer/${enc(v.id)}/${enc(next.id)}?day=${enc(theDay)}&autoplay=1${last ? `&after=${enc(last)}` : ''}`);
+      // (hidden, only a popped-out camera plays, and its window closes with this recording: the next
+      // one opens and waits)
+      if (!document.hidden) toast('Playing the next recording of the day.');
+      go(`#/viewer/${enc(v.id)}/${enc(next.id)}?day=${enc(theDay)}${document.hidden ? '' : '&autoplay=1'}${last ? `&after=${enc(last)}` : ''}`);
     }
   }
   // a camera comes on screen that is not loaded: it opens where the others are,
@@ -556,21 +582,24 @@ async function player(ctx, v, day, recId) {
     updateTime();
   }
 
+  // the file a clip's driving data is read from
+  const teleFile = (s) => s?.cams.front || s?.cams[present[0]];
   async function loadTelemetry() {
-    const p = seg()?.cams.front || seg()?.cams[present[0]];
+    const p = teleFile(seg());
     st.tele = [];
     st.teleFor = p;
     drawDash(null, 'loading');
     if (!p) return drawDash(null, 'none');
     try {
-      const res = await fetch(`/api/telemetry?path=${enc(p)}`, { credentials: 'same-origin' });
-      if (!res.ok) throw new Error(String(res.status));
-      const data = decodeTelemetry(await res.json());
+      const data = await telemetryFor(p);
       if (st.teleFor !== p || !ctx.alive()) return undefined;
       st.tele = data;
       st.pedal = pedalScale(data.map((r) => r.accelerator), p);
       map?.addRoute(seg().ts, data);
       drawDash(at(data, (master()?.currentTime || 0) * 1000), data.length ? '' : 'none');
+      // the next clip's now, so its speed and gear are there when it starts
+      const next = teleFile(segs[st.seg + 1]);
+      if (next) telemetryFor(next).catch(() => { /* asked again when that clip opens */ });
     } catch {
       if (st.teleFor === p) drawDash(null, 'failed');
     }
@@ -745,7 +774,7 @@ async function player(ctx, v, day, recId) {
       const asked = fileAnswers(src).then((readable) => {
         if (!ctx.alive() || mine !== loadSeq || vid.getAttribute('src') !== src) return null;
         const note = tiles.get(c).querySelector('.cam-note');
-        note.textContent = readable ? 'This video can’t be played. The file may be damaged, or this browser can’t play it: try another browser, or convert it to H.265.'
+        note.textContent = readable ? cannotPlay(seg()?.codecs?.[c])
           : shareAway(src) ? 'The footage share is away: the server cannot reach it right now.'
             : 'The connection was lost: the server could not send this video.';
         note.hidden = false;
@@ -853,7 +882,11 @@ async function player(ctx, v, day, recId) {
   ctx.cleanup(UNITS.onChange((m) => { if (ctx.alive() && (st.units === 'kmh') !== m) setUnits(m ? 'kmh' : 'mph'); }));
   $('#protect')?.addEventListener('click', async (e) => {
     const b = e.currentTarget;
-    if (await setProtected(v, [rec.id], !rec.protected)) ctx.rerender();
+    if (await setProtected(v, [rec.id], !rec.protected)) {
+      // (the page is made anew: a paused video does not start by itself then)
+      if (ctx.alive() && !st.playing && !st.wantPlay) history.replaceState(history.state, '', location.hash.replace('&autoplay=1', ''));
+      ctx.rerender();
+    }
     b.blur();
   });
   $('#trash')?.addEventListener('click', async () => {
@@ -926,10 +959,8 @@ async function player(ctx, v, day, recId) {
     bigCam = null;
     if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
   });
-  // a hidden tab stops playing (battery on phones)
-  const onHide = () => { if (document.hidden && st.playing) pauseAll(); };
-  document.addEventListener('visibilitychange', onHide);
-  ctx.cleanup(() => document.removeEventListener('visibilitychange', onHide));
+  // a hidden tab stops playing (battery on phones), unless a camera is popped out (web/viewerExtras.js)
+  ctx.cleanup(pauseWhenHidden(() => { if (st.playing || st.wantPlay) pauseAll(); }));
 
   // pop out, zoom a still, frame by frame on phones, and where you were for
   // "Pick up where you left off" (web/viewerExtras.js)
@@ -959,8 +990,15 @@ async function player(ctx, v, day, recId) {
   // (from an hour button: the very moment, without the run-up a found moment gets)
   const same = from?.clip ? sameMoment(segs, from.clip, from.t) : null;
   if (same) st.seg = same.index;
-  load(st.seg, new URLSearchParams(location.hash.split('?')[1] || '').get('autoplay') === '1', same ? same.t : atSeg >= 0 ? Math.max(0, (Number(atSec) || 0) - 3) : null);
+  // an event opened by itself starts just before it happened (not one the day plays on into: no minute is skipped)
+  const event = recId && hour === null && !atClip && !after && !ctx.query.get('seg') ? eventSpot(segs, rec.eventAt) : null;
+  if (event) st.seg = event.index;
+  // (with less motion asked for, only what already played goes on by itself, and a moment picked to be watched)
+  const autoplay = ctx.query.get('autoplay') === '1' && (!reducedMotion() || Boolean(after || from || atClip));
+  load(st.seg, autoplay, same ? same.t : atSeg >= 0 ? Math.max(0, (Number(atSec) || 0) - 3) : event ? event.t : null);
   wireHourRow();
+  // (a moment of another hour or day, opened from further down the page before)
+  if (atClip && !from && window.scrollY > 0) inSight();
   // export=1 (Footage's Export): the panel open, from the first clip to the last
   if (segs.length && ctx.query.get('export') === '1') xp.openWith();
   else if (segs.length && from?.marks) {

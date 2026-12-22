@@ -54,6 +54,7 @@ async function flux(layout, focus) {
     drawTimeline: none, drawHead: none, drawTelemetry: none, loadTelemetry: none, scrubbing: false,
     scrubber: { warm: none, show: none, release: none }, ahead: { follow: (_, next) => { seen.next = next; }, clear: none },
     readyTogether: async () => {}, fileAnswers: async () => true, $: node, stage: node(), icon: none, store: { set: none },
+    telAhead: none, cannotPlay: () => '',
     requestAnimationFrame: () => 0, cancelAnimationFrame: none, setTimeout: () => 0, alive: true, raf: 0, loadSeq: 0, skipped: 0
   };
   const page = run(env, `
@@ -114,6 +115,115 @@ test('flux: a damaged front clip is not skipped while another camera has the min
   for (const c of CAMS) p.video(c).fail();
   await settle();
   assert.equal(p.seen.skips, 1);
+});
+
+/** The playing part of Horizon's Viewer with its camera layouts, on videos that load when told to. */
+async function horizon(solo, main = 'front') {
+  const src = viewer('horizon');
+  const node = () => ({ classList: { toggle: none, remove: none }, setAttribute: none, querySelector: node });
+  const marks = {};
+  const tiles = Object.fromEntries(CAMS.map((c) => [c, { fig: node(), video: new Video() }]));
+  const st = { clips: ['a', 'b'].map((k) => ({ key: k, files: files(k) })), i: 0, playing: false, speed: 1, fps: 36, main, grid: false, solo };
+  const seen = { skips: 0, next: null, previews: [], kept: {} };
+  const env = {
+    ...await camSync(), CAMS, CAM_NAME: {}, tiles, st, say: none, skip: () => { seen.skips++; return false; }, cantPlay: () => '', lenOf: () => 60, ok: Number.isFinite,
+    drawClips: none, drawTime: none, drawHud: none, loadTelemetry: none, telAhead: none, toast: none, h: String, local: { set: (k, v) => { seen.kept[k] = v; } },
+    scrubber: { warm: none, show: (list) => { seen.previews = list.filter((x) => x.src).map((x) => x.src); }, release: none },
+    ahead: { follow: (_, next) => { seen.next = next; }, clear: none }, status: none, ico: none, window: {}, $: node,
+    stage: { ...node(), classList: { toggle: (k, on) => { marks[k] = on; } } },
+    readyTogether: async () => {}, fileAnswers: async () => true,
+    requestAnimationFrame: () => 0, cancelAnimationFrame: none, setTimeout: () => 0, alive: true, raf: 0, loadSeq: 0, skipped: 0
+  };
+  const page = run(env, `
+    ${between(src, '    const camsIn', '    function say(text) {')}
+    ${between(src, '    let pauses = 0;', '    // ---------- the heads-up display ----------')}
+    ${between(src, '    function setMain(c) {', '    function setHud(on) {')}
+    return { open, setMain, setSolo, setGrid, tick, master };`);
+  const video = (c) => tiles[c].video;
+  return { ...page, st, seen, marks, video, loaded: () => CAMS.filter((c) => video(c).src) };
+}
+
+test('horizon: all cameras load unless One camera is chosen', async () => {
+  const p = await horizon(false, 'back');
+  p.open(0, 5);
+  assert.deepEqual(p.loaded(), CAMS);
+  assert.deepEqual(p.seen.previews, CAMS.map((c) => `a-${c}`));
+  p.video('back').ready();
+  await settle();
+  assert.equal(p.seen.next().length, 3);
+  assert.equal(p.marks.solo, false);
+  // the camera made large then is there already: nothing is loaded again
+  const front = p.video('front');
+  front.ready();
+  front.currentTime = 9;
+  p.setMain('front');
+  assert.equal(front.currentTime, 9);
+});
+
+test('horizon: One camera loads the large one only, also of the next clip, and another when it is picked', async () => {
+  const p = await horizon(true);
+  p.open(0, 0, true);
+  assert.deepEqual(p.loaded(), ['front']);
+  assert.deepEqual(p.seen.previews, ['a-front']);
+  p.video('front').ready();
+  await settle();
+  assert.deepEqual([p.seen.next().length, p.marks.solo, p.st.playing], [1, true, true]);
+  p.video('front').currentTime = 20;
+  p.setMain('back');
+  assert.deepEqual(p.loaded(), ['back']);
+  p.video('back').ready();
+  await settle();
+  assert.deepEqual([p.master(), p.video('back').currentTime, p.video('back').paused], [p.video('back'), 20, false]);
+  assert.equal(p.seen.kept['vw.main'], 'back');
+});
+
+test('horizon: One camera off again (also by All six): the others join at the same second, and the large one is not loaded again', async () => {
+  for (const off of [(p) => p.setSolo(false), (p) => p.setGrid(true)]) {
+    const p = await horizon(true);
+    p.open(0, 0, true);
+    p.video('front').ready();
+    await settle();
+    p.video('front').currentTime = 30;
+    off(p);
+    assert.deepEqual([p.loaded(), p.st.solo, p.video('front').currentTime], [CAMS, false, 30]);
+    for (const c of ['back', 'left_repeater']) p.video(c).ready();
+    await settle();
+    assert.deepEqual(['back', 'left_repeater'].map((c) => [p.video(c).currentTime, p.video(c).paused]), [[30, false], [30, false]]);
+    p.setSolo(true);
+    assert.deepEqual([p.loaded(), p.st.grid], [['front'], false]);
+  }
+});
+
+test('horizon: with One camera a damaged file is not skipped while another camera has the minute', async () => {
+  const p = await horizon(true);
+  p.open(0, 3, true);
+  p.video('front').fail();
+  await settle();
+  assert.deepEqual([p.loaded(), p.marks.solo], [CAMS, false], 'the others are loaded, and shown');
+  p.video('front').fail();
+  p.video('back').ready();
+  await settle();
+  assert.deepEqual([p.master(), p.seen.skips, p.video('back').currentTime], [p.video('back'), 0, 3]);
+  // the next clip has one camera again
+  p.open(1, 0, true);
+  assert.deepEqual(p.loaded(), ['front']);
+});
+
+test('horizon: with One camera a damaged camera picked while playing leaves the video at its second', async () => {
+  const p = await horizon(true);
+  p.open(0, 0, true);
+  p.video('front').ready();
+  await settle();
+  p.video('front').currentTime = 20;
+  p.setMain('back');
+  p.video('back').fail();
+  p.tick(); // (a frame comes before the file was asked about)
+  await settle();
+  assert.deepEqual(p.loaded(), CAMS);
+  p.video('back').fail();
+  p.video('front').ready();
+  await settle();
+  assert.deepEqual([p.master(), p.video('front').currentTime, p.st.playing], [p.video('front'), 20, true]);
 });
 
 test('aurora: one camera large loads that one and the leading one; all of them again on the way back', async () => {

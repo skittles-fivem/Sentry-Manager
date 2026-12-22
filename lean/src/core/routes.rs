@@ -621,8 +621,18 @@ fn only_can(c: &Ctx) -> bool {
 fn logs(c: &mut Ctx) -> Result<Reply, HttpError> {
     let limit = number_or(c.query.get("limit"), 300.0).min(1000.0);
     let min = if c.query.get("level").map(String::as_str) == Some("all") { "debug" } else { "warn" };
+    let can = only_can(c);
     let log = &c.state.logger;
-    let mut lines = if only_can(c) { log.recent_can(limit, min) } else { log.recent(limit, min) };
+    // (known: the mark of the answer the page has, "" at first. { same: true } while nothing is new;
+    // asked without it, the answer is as it always was)
+    if let Some(known) = c.query.get("known").filter(|_| !can) {
+        let (mark, lines) = log.recent_since(limit, min, known);
+        return Ok(Reply::json(match lines {
+            Some(l) => json!({ "lines": l.iter().rev().map(|e| e.to_json()).collect::<Vec<_>>(), "mark": mark }),
+            None => json!({ "same": true, "mark": mark }),
+        }));
+    }
+    let mut lines = if can { log.recent_can(limit, min) } else { log.recent(limit, min) };
     lines.reverse();
     Ok(Reply::json(json!({ "lines": lines.iter().map(|e| e.to_json()).collect::<Vec<_>>() })))
 }
@@ -1044,6 +1054,25 @@ mod tests {
             assert_eq!(lines(logs(&mut get(&[("level", level), ("limit", "1")]))), ["server The share was not received"]);
             assert_eq!(lines(logs(&mut get(&[("level", level), ("scope", "can")]))), can, "newest first");
         }
+        // a page that names the answer it has is told when nothing is new
+        let answer = |known: &str| match logs(&mut get(&[("level", "all"), ("known", known)])) {
+            Ok(Reply::Json(v, _)) => v,
+            _ => panic!("not JSON"),
+        };
+        let first = answer("");
+        let n = first["lines"].as_array().unwrap().len();
+        assert!(n >= 1);
+        let mark = first["mark"].as_str().unwrap();
+        assert_eq!(answer(mark), json!({ "same": true, "mark": mark }));
+        st.logger.scope("server").warn("another one");
+        let next = answer(mark);
+        assert_eq!((next["lines"][0]["message"].as_str(), next["lines"].as_array().unwrap().len()), (Some("another one"), n + 1), "newest first");
+        assert_ne!(next["mark"], first["mark"]);
+        let plain = |q: &[(&str, &str)]| match logs(&mut get(q)) {
+            Ok(Reply::Json(v, _)) => v,
+            _ => panic!("not JSON"),
+        };
+        assert!(plain(&[]).get("mark").is_none() && plain(&[("scope", "can"), ("known", "")]).get("mark").is_none());
         assert_eq!(lines(logs_search(&mut get(&[("q", "received")]))), ["server The share was not received"]);
         assert_eq!(lines(logs_search(&mut get(&[("q", "received"), ("scope", "can")]))), can);
         let mut texts = Vec::new();

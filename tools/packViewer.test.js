@@ -86,7 +86,7 @@ for (const name of ['horizon', 'flux', 'aurora']) {
   });
 
   test(`${name}: the whole day's route is loaded, a failed clip again`, async () => {
-    const to = { horizon: '    function drawHud() {', flux: '    return {\n      unmount()', aurora: '    function paintHud() {' }[name];
+    const to = { horizon: '    function drawHud() {', flux: '    return {\n      unmount,', aurora: '    function paintHud() {' }[name];
     const clips = Array.from({ length: 120 }, (_, k) => ({ key: String(k), files: { front: `/p/${k}` }, cams: { front: `/p/${k}` } }));
     const added = new Set();
     let failed = 0;
@@ -157,6 +157,7 @@ class Video {
 /** The playing part of Horizon's or Flux's Viewer, on videos that load when told to. */
 async function player(name, count = 5) {
   const cam = await load('web/camSync.js');
+  const { cannotPlay } = await load('web/codecWords.js');
   const src = viewer(name);
   const flux = name === 'flux';
   const cams = ['front', 'back'];
@@ -165,7 +166,7 @@ async function player(name, count = 5) {
   const all = cams.map((c) => tiles[c].video);
   const clips = Array.from({ length: count }, (_, k) => ({ key: String(k), files: Object.fromEntries(cams.map((c) => [c, `/p/${k}-${c}`])) }));
   const st = { clips, segs: clips, i: 0, idx: 0, playing: false, speed: 1, fps: 36 };
-  const seen = { said: '', skips: 0, readable: true, back: null };
+  const seen = { said: '', skips: 0, readable: true, back: null, page: { hidden: false, pictureInPictureElement: null } };
   const len = (c) => c.len || c.dur || 60;
   const master = () => all.find((v) => !v.error) || all[0];
   const say = (x) => { seen.said = x; };
@@ -175,6 +176,7 @@ async function player(name, count = 5) {
   const env = {
     ...cam, CAMS: cams, GRID_ORDER: cams, tiles, st, master, camsIn: () => cams, camsFor: () => cams, resting: new Set(), active: () => all, activeVideos: () => all, say, msg: say, skip,
     lenOf: len, durOf: len, offset: off, offsetOf: off, ok: Number.isFinite, fin: Number.isFinite,
+    onlyOne: () => false, pics: none, telAhead: none, cannotPlay, document: seen.page,
     drawClips: none, drawTimeline: none, drawTime: none, drawHead: none, drawHud: none, drawTelemetry: none, loadTelemetry: none,
     scrubber: { warm: none, show: none, release: none }, ahead: { follow: none, clear: none }, readyTogether: async () => {},
     fileAnswers: async () => seen.readable, whenBack: (_, fn) => { seen.back = fn; return none; }, cantPlay: () => 'damaged',
@@ -184,7 +186,7 @@ async function player(name, count = 5) {
   const page = run(env, `
     ${between(src, flux ? '    function seekGlobal(sec) {' : '    function seekAll(sec) {', '    const tl = ')}
     ${between(src, '    let pauses = 0;', flux ? '    // ---------- telemetry ----------' : '    // ---------- the heads-up display ----------')}
-    return { open: ${flux ? 'loadSeg' : 'open'}, go: ${flux ? 'seekGlobal' : 'seekAll'}, here, step, tick };`);
+    return { open: ${flux ? 'loadSeg' : 'open'}, go: ${flux ? 'seekGlobal' : 'seekAll'}, here, step, tick, onEnded };`);
   return {
     ...page, st, seen, front: tiles.front.video, rear: tiles.back.video,
     index: () => (flux ? st.idx : st.i),
@@ -299,6 +301,47 @@ for (const name of ['horizon', 'flux']) {
     assert.equal(p.st.playing, false);
   });
 }
+
+for (const name of ['horizon', 'flux']) {
+  test(`${name}: with a camera popped out the next clip starts without frames, one clip at a time`, async () => {
+    const p = await player(name);
+    p.seen.page.hidden = true;
+    p.seen.page.pictureInPictureElement = p.front;
+    p.open(0, 0, true);
+    await p.ready();
+    for (const v of [p.front, p.rear]) { v.currentTime = 60; v.ended = true; }
+    p.onEnded(p.rear);
+    assert.equal(p.index(), 0, 'only the leading camera ends the clip');
+    p.onEnded(p.front);
+    assert.equal(p.index(), 1);
+    p.onEnded(p.front);
+    p.tick();
+    assert.equal(p.index(), 1, 'the frame loop and `ended` do not both go on');
+    await p.ready();
+    assert.deepEqual([p.index(), p.st.playing, p.front.paused], [1, true, false]);
+    // the end of the last one: it stops
+    p.open(4, 0, true);
+    await p.ready();
+    p.front.currentTime = 60;
+    p.front.ended = true;
+    p.onEnded(p.front);
+    assert.deepEqual([p.index(), p.st.playing], [4, false]);
+  });
+}
+
+test('flux: a hidden page without a popped out camera stays at the end of its clip', async () => {
+  const p = await player('flux');
+  p.open(0, 0, true);
+  await p.ready();
+  p.front.currentTime = 60;
+  p.front.ended = true;
+  p.seen.page.hidden = true;
+  p.onEnded(p.front);
+  assert.equal(p.index(), 0);
+  p.seen.page.hidden = false;
+  p.tick();
+  assert.equal(p.index(), 1, 'shown again, it goes on');
+});
 
 test('a file of a share that is away is not called damaged, nor a lost connection', async (t) => {
   const { fileAnswers, shareAway } = await load('web/camSync.js');

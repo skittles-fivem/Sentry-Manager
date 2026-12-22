@@ -132,7 +132,14 @@ impl Viewer {
             .name("viewer-scans".into())
             .spawn(move || {
                 let mut seen: HashMap<String, f64> = HashMap::new();
+                let mut was_busy = false;
                 loop {
+                    // (a conversion ended: the older days' speeds waited for that)
+                    let busy = w.ctx.busy();
+                    if was_busy && !busy {
+                        w.speed_index.kick();
+                    }
+                    was_busy = busy;
                     for veh in w.ctx.vehicles() {
                         let Some(stamp) = w.ctx.scan_stamp(&veh.id) else { continue };
                         if seen.get(&veh.id) != Some(&stamp) {
@@ -157,7 +164,7 @@ impl Viewer {
     }
 
     /// The converter saved a clip in the place of its original: what was made from the original
-    /// (its timeline preview, its speeds) is kept for it, so neither is read from the share
+    /// (its timeline preview, its strip, its speeds) is kept for it, so none is read from the share
     /// again. Anything not as told leaves the clip to be read like a new one. Reads the share a
     /// little: call it off the converter's own thread.
     pub fn clip_replaced(&self, c: &ReplacedClip) {
@@ -183,6 +190,10 @@ impl Viewer {
         paths.dedup();
         for p in &paths {
             self.scrub.carry_over(p, c.old_size, c.old_mtime_ms);
+        }
+        // (a strip is always named by the real path)
+        if c.same_seconds {
+            self.strips.carry_over(&real, c.old_size, c.old_mtime_ms);
         }
     }
 
@@ -225,14 +236,19 @@ mod tests {
         assert_eq!(speeds, vec![(rel.to_string(), serde_json::json!([10, 20]))]);
         std::fs::create_dir_all(&v.scrub.dir).unwrap();
         std::fs::write(v.scrub.cache_path_for(&clip).unwrap(), b"grid").unwrap();
+        let real = std::fs::canonicalize(&clip).unwrap();
+        std::fs::create_dir_all(&v.strips.dir).unwrap();
+        std::fs::write(v.strips.cache_path_for(&real).unwrap(), b"strip").unwrap();
         // (another file altogether, so what is told of it can only be the original's)
         testkit::drive(&clip, &[1.0, 2.0, 3.0], 10.0, 10.0);
         let size = std::fs::metadata(&clip).unwrap().len();
         let told = |new_size: u64, same_seconds: bool| ReplacedClip { path: &clip, old_size: was.size, old_mtime_ms: was.mtime_ms, new_size, same_seconds };
         v.clip_replaced(&told(size + 1, true));
         assert!(v.scrub.cached(&clip).is_none(), "not the file that was told of");
+        assert!(!v.strips.cache_path_for(&real).unwrap().exists());
         v.clip_replaced(&told(size, true));
         assert_eq!(std::fs::read(v.scrub.cached(&clip).expect("the grid")).unwrap(), b"grid");
+        assert_eq!(std::fs::read(v.strips.cache_path_for(&real).unwrap()).unwrap(), b"strip");
         assert_eq!(v.speed_index.day("v1", day), speeds, "before the next scan");
         car.scan();
         assert_eq!(v.speed_index.day("v1", day), speeds, "and after it");
@@ -249,9 +265,13 @@ mod tests {
         let was = car.ctx.files.lock().unwrap()["v1"].get(rel).cloned().unwrap();
         v.speed_index.clip(Some("v1"), Some(rel), &clip, was.size, was.mtime_ms);
         assert_eq!(v.speed_index.day("v1", day).len(), 1);
+        let real = std::fs::canonicalize(&clip).unwrap();
+        std::fs::create_dir_all(&v.strips.dir).unwrap();
+        std::fs::write(v.strips.cache_path_for(&real).unwrap(), b"strip").unwrap();
         testkit::drive(&clip, &[1.0, 2.0, 3.0], 10.0, 10.0);
         let new_size = std::fs::metadata(&clip).unwrap().len();
         v.clip_replaced(&ReplacedClip { path: &clip, old_size: was.size, old_mtime_ms: was.mtime_ms, new_size, same_seconds: false });
+        assert!(!v.strips.cache_path_for(&real).unwrap().exists(), "other pictures, maybe: made again");
         car.scan();
         assert!(v.speed_index.day("v1", day).is_empty());
     }

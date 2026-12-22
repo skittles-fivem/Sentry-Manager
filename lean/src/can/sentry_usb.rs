@@ -1040,16 +1040,14 @@ impl SentryUsb {
                 break;
             }
         }
-        self.car_files.lock().unwrap().insert(vid.to_string(), cf.clone());
-        let dev_before = self.devices.lock().unwrap().get(vid).cloned().flatten();
+        self.car_files.lock().unwrap().insert(vid.to_string(), cf);
         let dev = self.read_device(vid, &dirs);
-        self.devices.lock().unwrap().insert(vid.to_string(), dev.clone());
-        let key3 = |f: Option<&PathBuf>, m: Option<f64>, s: Option<u64>| (f.cloned(), m.map(|x| x.to_bits()), s);
-        let dev_changed = key3(dev_before.as_ref().map(|d| &d.file), dev_before.as_ref().map(|d| d.mtime), dev_before.as_ref().map(|d| d.size)) != key3(dev.as_ref().map(|d| &d.file), dev.as_ref().map(|d| d.mtime), dev.as_ref().map(|d| d.size));
-        let cf_changed = key3(cf_before.as_ref().map(|d| &d.file), cf_before.as_ref().map(|d| d.mtime), cf_before.as_ref().map(|d| d.size)) != key3(cf.as_ref().map(|d| &d.file), cf.as_ref().map(|d| d.mtime), cf.as_ref().map(|d| d.size));
+        self.devices.lock().unwrap().insert(vid.to_string(), dev);
         let was = before.as_ref().and_then(|b| b.status.as_ref()).map(|s| json::stringify(&s.to_json()));
         let is = next.status.as_ref().map(|s| json::stringify(&s.to_json()));
-        if was != is || cf_changed || dev_changed {
+        // (the info file and the list of car files are rewritten every few minutes, and no list of
+        // footage comes from them: the pages that show them ask for themselves)
+        if was != is {
             (self.on_change)(vid);
         }
         next.status
@@ -1336,6 +1334,44 @@ mod poll_tests {
         std::fs::write(root.join(DIR).join(FILE), format!("{} ", status(56))).unwrap();
         usb.refresh("car1");
         assert_eq!(look(190.0), (3, 4));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_the_archive_status_makes_the_pages_load_their_lists_again() {
+        let root = std::env::temp_dir().join(format!("sentry-usb-told-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        write_state(&root, "idle");
+        let info = |version: &str| {
+            let at = (util::now_ms() / 1000.0).floor() as i64;
+            std::fs::write(root.join(DIR).join(DEVICE_FILE), json!({ "schema": 1, "written_unix": at, "version": version }).to_string()).unwrap();
+        };
+        let files = |lines: usize| {
+            let line = "1762800000\tRecentClips/2026-11-10_12-00-00-front.mp4\t30000000\t1762790000\n";
+            std::fs::write(root.join(DIR).join(CAR_FILES), format!("# first_seen_unix\tpath\tsize\tmtime_unix\n{}", line.repeat(lines))).unwrap();
+        };
+        info("one");
+        files(1);
+        let mut usb = SentryUsb::new(Arc::new(OneCar { root: root.clone(), healthy: true.into() }));
+        let told = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let t = told.clone();
+        usb.on_change = Box::new(move |_| {
+            t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let told = || told.load(std::sync::atomic::Ordering::SeqCst);
+        usb.refresh("car1");
+        assert_eq!(told(), 1);
+        let size = usb.car_files("car1").unwrap().size;
+        // both written again with something new: read, and nobody is told
+        info("another");
+        files(2);
+        usb.refresh("car1");
+        assert_eq!(usb.device("car1").unwrap()["info"]["version"], "another");
+        assert!(usb.car_files("car1").unwrap().size > size);
+        assert_eq!(told(), 1);
+        write_state(&root, "transferring");
+        usb.refresh("car1");
+        assert_eq!(told(), 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 

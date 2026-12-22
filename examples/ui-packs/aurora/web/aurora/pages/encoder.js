@@ -8,6 +8,7 @@ import { resultText } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
 import { autoWhy, checkedNow, keepWhy, pausedLine, freshPause } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
+import { fillServerClock } from '/web/serverClock.js';
 import {
   $, $$, esc, icon, api, invoke, state, current, footageRoot, bytes, plural, pct, num, dur, when, ago, fin, ring, meter, toast,
   confirmDialog, openDialog, store, empty, liveDraw, watts, hourName, clockPref
@@ -214,7 +215,8 @@ export default {
         const why = i.state === 'failed' ? clipFailureWhy(i.failure) : null;
         return why ? `<div class="clip-why">${esc(why.plain)}${why.detail ? `<code>${esc(why.detail)}</code>` : ''}</div>` : '';
       };
-      const order = { processing: 0, failed: 1, queued: 2, completed: 3, skipped: 4 };
+      // (done before waiting: the server sends about 80 of those, and they would be cut off)
+      const order = { processing: 0, failed: 1, completed: 2, queued: 3, skipped: 4 };
       const shown = [...items].sort((a, b) => (order[a.state] ?? 5) - (order[b.state] ?? 5)).slice(0, 200);
       const html = shown.length ? `<table class="tbl stack-sm"><thead><tr><th>Clip</th><th>State</th><th>Size</th></tr></thead><tbody>${shown.map((i) => `<tr><td data-label="Clip">${esc(i.relativePath || i.id)}${i.kind === 'asset' ? ' <span class="muted tiny">(event file)</span>' : ''}</td>
         <td data-label="State"><span class="chip ${i.state === 'completed' ? 'green' : i.state === 'failed' ? 'red' : i.state === 'processing' ? 'teal' : ''}">${esc(ITEM_TEXT[i.state] || i.state)}</span>${i.state !== 'completed' && (i.failure?.code || i.resultCode) ? ` <span class="muted tiny">${esc(resultText(i.failure?.code || i.resultCode))}</span>` : ''}${i.state === 'completed' && i.offTarget ? ` <span class="muted tiny">kept: ${esc(i.offTarget.savedPercent)}% smaller (target ${esc(i.offTarget.targetPercent)}%)</span>` : ''}${whyBox(i)}</td>
@@ -375,7 +377,7 @@ export default {
         <div class="form" style="margin-top:16px">
           <label class="field">How often<select class="input" id="a-int">${INTERVALS.map(([m, l]) => `<option value="${m}"${s.intervalMinutes === m ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
           <label class="field">When<select class="input" id="a-win"><option value="any"${winMode === 'any' ? ' selected' : ''}>Any time</option><option value="offpeak"${winMode === 'offpeak' ? ' selected' : ''}>Off-peak electricity hours</option><option value="hours"${winMode === 'hours' ? ' selected' : ''}>Between set hours</option></select></label>
-          ${winMode === 'hours' ? `<label class="field">From<select class="input" id="a-from">${hours.map((h) => `<option value="${h}"${w.startHour === h ? ' selected' : ''}>${esc(hourName(h))}</option>`).join('')}</select></label><label class="field">Until<select class="input" id="a-to">${hours.map((h) => `<option value="${h}"${w.endHour === h ? ' selected' : ''}>${esc(hourName(h))}</option>`).join('')}</select></label>` : ''}
+          ${winMode === 'hours' ? `<label class="field">From<select class="input" id="a-from">${hours.map((h) => `<option value="${h}"${w.startHour === h ? ' selected' : ''}>${esc(hourName(h))}</option>`).join('')}</select></label><label class="field">Until<select class="input" id="a-to">${hours.map((h) => `<option value="${h}"${w.endHour === h ? ' selected' : ''}>${esc(hourName(h))}</option>`).join('')}</select></label><p class="muted small full" data-server-clock hidden></p>` : ''}
           <label class="check full"><input type="checkbox" id="a-hold"${s.holdManual ? ' checked' : ''}> Also pause conversions I start by hand outside these hours</label>
           <label class="check full"><input type="checkbox" id="a-keep"${s.keepRunning ? ' checked' : ''}> Let a running conversion finish when the hours end</label>
         </div>
@@ -386,6 +388,7 @@ export default {
           ${s.enabled ? '<button class="btn" type="button" id="a-off">Turn off</button>' : ''}
           <button class="btn primary" type="button" id="a-save">${icon('check')} ${s.enabled && (s.configs || []).some((c) => c.sourceRoot === footageRoot(veh())) ? `Update ${esc(veh()?.name || '')}` : `Convert ${esc(veh()?.name || 'this vehicle')} automatically`}</button>
         </div>`;
+      if (winMode === 'hours') fillServerClock(panel, { h24: () => clockPref.h24 });
     }
     function autoPayload(extra = {}) {
       const s = auto.settings || {};
@@ -412,12 +415,12 @@ export default {
       const b = bench;
       const runs = b.result ? (b.result.codecs || [b.result]) : [];
       const devRuns = b.result?.devices || [];
-      const table = (run) => {
+      const table = (run, device = null) => {
         if (run.error) return `<p class="note warn">${esc(CODEC[run.codec] || run.codec)}: ${esc(run.error === 'UNSUPPORTED' ? 'no encoder for it here' : explain({ code: run.error }))}</p>`;
         const best = run.best?.level ?? run.best;
         return `<h3 style="margin:12px 0 6px">${esc(CODEC[run.codec] || run.codec)} · ${esc(run.encoder?.codec || '')}${run.encoder?.hardware ? ' (GPU)' : ''}</h3>
           <div class="table-wrap"><table class="tbl bench-table stack-sm"><thead><tr><th>At once</th><th>Clips/min</th><th>fps</th><th>Saved</th><th>Energy</th></tr></thead><tbody>${(run.results || []).map((r) => `<tr class="${r.level === best ? 'best' : ''}"><td data-label="At once">${r.level}${r.level === best ? ' ★' : ''}</td><td data-label="Clips/min">${fin(r.filesPerMinute) ? num(r.filesPerMinute, 1) : '—'}${r.failed ? ` <span class="chip red">${r.failed} failed</span>` : ''}</td><td data-label="fps">${fin(r.fps) ? num(r.fps, 0) : '—'}</td><td data-label="Saved">${fin(r.savedPercent) ? pct(r.savedPercent) : '—'}</td><td data-label="Energy">${fin(r.filesPerWh) ? `${num(r.filesPerWh, 1)} clips/Wh` : '—'}</td></tr>`).join('')}</tbody></table></div>
-          ${best ? `<div class="actions start"><button class="btn sm" type="button" data-use-level="${best}">Use ${best} at once</button></div>` : ''}`;
+          ${best ? `<div class="actions start"><button class="btn sm" type="button" data-use-level="${best}" data-use-codec="${esc(run.codec || '')}" data-use-device="${esc(device?.id || '')}"${run.encoder?.hardware === false ? ' data-use-cpu' : ''}>Use ${best} at once</button></div>` : ''}`;
       };
       const p = b.progress;
       panel.innerHTML = `<div class="panel-head"><h2>Benchmark</h2></div>
@@ -426,8 +429,13 @@ export default {
           ${b.running ? `<button class="btn danger" type="button" id="b-cancel">${icon('stop')} Cancel</button>` : `<button class="btn" type="button" id="b-run"${snap && ACTIVE.has(snap.state) ? ' disabled title="Wait for the conversion to finish"' : ''}>${icon('speed')} Run benchmark</button>`}</div>
         ${b.running ? `<p class="muted" style="margin-top:12px">${esc(p ? `${p.codec ? `${CODEC[p.codec] || p.codec}: ` : ''}${p.step === 'scan' ? 'finding sample clips' : p.step === 'copy' ? `copying sample ${p.index}/${p.total}` : p.step === 'run' ? `${p.level} at once (${p.index}/${p.total})` : p.step === 'verify' ? `timing ${p.verifyMode} verification` : p.step || 'working'}…` : 'Starting…')}</p>` : ''}
         ${b.error ? `<p class="note bad" style="margin-top:12px">${esc(b.error)}</p>` : ''}
-        ${runs.map(table).join('')}
-        ${devRuns.map((d) => `<h3 style="margin-top:16px">${esc(d.device?.name || d.device?.id || '')}</h3>${(d.codecs || []).map(table).join('')}`).join('')}`;
+        ${runs.map((r) => table(r)).join('')}
+        ${devRuns.map((d) => `<h3 style="margin-top:16px">${esc(d.device?.name || d.device?.id || '')}</h3>${(d.codecs || []).map((r) => table(r, d.device)).join('')}`).join('')}`;
+    }
+    // Where a run's number belongs: the device it measured, else the one that codec starts on.
+    function benchDevice(use) {
+      const id = use.useDevice || (use.useCpu !== undefined ? devices.find((d) => d.kind === 'cpu')?.id : devAnswer?.defaultDevices?.[use.useCodec] || devAnswer?.defaultDevice);
+      return devices.find((d) => d.id === id) || null;
     }
 
     // ---------- data ----------
@@ -609,10 +617,15 @@ export default {
       if (t.closest('#b-cancel')) { await invoke('cancelBenchmark'); return; }
       const use = t.closest('[data-use-level]');
       if (use) {
-        form.concurrency = Number(use.dataset.useLevel);
+        const n = Number(use.dataset.useLevel);
+        // with a number per device it is that device's number the next conversion uses
+        const dev = multiDevice() ? benchDevice(use.dataset) : null;
+        if (multiDevice() && !dev) { toast('That device is not connected now, so nothing was changed.', 'bad'); return; }
+        form.concurrency = n;
+        if (dev) form.lanes[dev.id] = n;
         saveForm();
         drawStart();
-        toast(`New conversions run ${form.concurrency} at once.`);
+        toast(dev ? `${dev.name || dev.id}: ${n} at once for new conversions.` : `New conversions run ${n} at once.`);
       }
     });
 

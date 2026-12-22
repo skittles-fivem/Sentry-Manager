@@ -19,7 +19,10 @@ use std::time::Duration;
 
 const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-fn size(b: f64) -> String {
+/// What to do about a share that is nearly full (the alert says the same: notes.rs).
+pub(super) const SPACE_HINT: &str = "Empty the Recycle Bin, convert footage, or set a policy to move old footage out.";
+
+pub(super) fn size(b: f64) -> String {
     if b >= GB {
         format!("{} GB", to_fixed(b / GB, 1))
     } else {
@@ -166,7 +169,7 @@ pub fn checks(ctx: &dyn OpsCtx, snapshots: Option<&Snapshots>) -> Vec<Value> {
                     _ => "ok",
                 },
                 &ratio.map_or(String::new(), |_| format!("{} free of {}", size(st.free_bytes.unwrap_or(0.0)), size(st.total_bytes.unwrap_or(0.0)))),
-                if ratio.is_some_and(|r| r < 0.1) { "Empty the Recycle Bin, convert footage, or set a policy to move old footage out." } else { "" },
+                if ratio.is_some_and(|r| r < 0.1) { SPACE_HINT } else { "" },
             ));
             if let Some(w) = st.warning.as_ref().filter(|s| !s.is_empty()) {
                 out.push(check(&format!("warning-{}", v.id), &group, "Share set-up", "warn", w, ""));

@@ -6,9 +6,14 @@ import { readBinNote, KEPT_SAFE } from '/web/cleanupNotes.js';
 import { movedWhen, filesElsewhere, offTheList } from '/web/footageDays.js';
 
 let filter = null; // a vehicle id, or null for all
+// (counted by the server; from a server before that, over the files it lists)
+const fileCount = (i) => i.fileCount ?? i.files?.length ?? 0;
+const conflict = (i) => i.conflict ?? (i.files || []).some((f) => f.conflict);
 
 export async function render(ctx) {
   const { view } = ctx;
+  // (an alert's link names its vehicle)
+  filter = ctx.query?.get('vehicle') || filter;
   if (filter && !vehicleById(filter)) filter = null;
   let items = [];
   let note = { auto: false, text: '' };
@@ -17,15 +22,17 @@ export async function render(ctx) {
   let asked = 0;
   // a change that came while the vehicle picker or a question was open: the list is read again after it
   let held = false;
-  // an answered Delete forever or Empty is under way: it reads the list again itself
+  // an answered Delete forever or Empty, or a restore of several, is under way: it reads the list again itself
   let working = false;
+  const picked = new Set(); // the ids ticked, kept while the list updates by itself
   // (false: a newer load is under way, its answer counts)
   const load = async () => {
     const mine = ++asked;
     const whose = filter;
-    const [out, words] = await Promise.all([api(`/api/bin${whose ? `?vehicle=${enc(whose)}` : ''}`), readBinNote(whose ? [vehicleById(whose)].filter(Boolean) : state.vehicles, api)]);
+    const [out, words] = await Promise.all([api(`/api/bin?brief=1${whose ? `&vehicle=${enc(whose)}` : ''}`), readBinNote(whose ? [vehicleById(whose)].filter(Boolean) : state.vehicles, api)]);
     if (mine !== asked) return false;
     items = out.items;
+    for (const id of [...picked]) if (!items.some((i) => i.id === id)) picked.delete(id);
     note = words;
     shown = whose;
     return true;
@@ -36,6 +43,10 @@ export async function render(ctx) {
   const draw = () => {
     const total = items.reduce((n, i) => n + i.bytes, 0);
     const v = shown ? vehicleById(shown) : null;
+    const several = items.length > 1;
+    // (the tick box in use stays the one in use, Select all too)
+    const onAll = document.activeElement?.id === 'pick-all';
+    const at = document.activeElement?.matches?.('[data-pick]') ? document.activeElement.closest('[data-item]')?.dataset.item : null;
     view.innerHTML = `<div class="page">
       <div class="page-head"><div><h1>Recycle Bin</h1>${note.auto ? '' : `<p class="lede">${esc(note.text)}</p>`}</div>
         <div class="head-actions">${state.vehicles.length > 1 ? vehiclePicker({ allowAll: true, selected: shown || '', id: 'bin-vehicle' }) : ''}</div></div>
@@ -43,18 +54,71 @@ export async function render(ctx) {
       ${items.length ? `<div class="card">
           <div class="row-between" style="margin-bottom:6px"><div><b>${plural(items.length, 'item')}</b> <span class="muted">· ${bytes(total)} you could free up</span></div>
             <button class="btn btn-danger btn-sm" type="button" id="empty">${icon('trash')} Empty Recycle Bin</button></div>
+          ${several ? `<div class="row bin-picks"><label class="check"><input type="checkbox" id="pick-all"> Select all</label>
+            <button class="btn btn-primary btn-sm" type="button" id="restore-picked" disabled>${icon('restore')} <span>Restore selected</span></button></div>` : ''}
           <ul class="list">${items.map((i) => {
             const cat = CATEGORY[i.category] || CATEGORY.Other;
             const vname = state.vehicles.length > 1 ? vehicleById(i.vehicleId)?.name : '';
-            return `<li class="list-item" data-item="${esc(i.id)}"><div class="grow"><b>${esc(cat.word)} · ${esc(i.startAt || i.label)}</b>
-              <div class="row" style="margin-top:6px">${chip(i.reason === 'policy' ? 'Moved by a cleanup rule' : 'Moved by you', i.reason === 'policy' ? 'violet' : 'grey')}<span class="muted small">${esc(vname ? `${vname} · ` : '')}${bytes(i.bytes)} · ${plural(i.files.length, 'file')} · moved ${esc(movedWhen(i, when))}</span></div>
-              ${i.files.some((f) => f.conflict) ? '<p class="small" style="color:var(--warn);margin-top:6px">Some files couldn’t be put back because a file with the same name is there now.</p>' : ''}</div>
+            return `<li class="list-item" data-item="${esc(i.id)}">${several ? `<label class="bin-pick"><input type="checkbox" data-pick aria-label="Select ${esc(cat.word)}, ${esc(i.startAt || i.label)}"${picked.has(i.id) ? ' checked' : ''}></label>` : ''}<div class="grow"><b>${esc(cat.word)} · ${esc(i.startAt || i.label)}</b>
+              <div class="row" style="margin-top:6px">${chip(i.reason === 'policy' ? 'Moved by a cleanup rule' : 'Moved by you', i.reason === 'policy' ? 'violet' : 'grey')}<span class="muted small">${esc(vname ? `${vname} · ` : '')}${bytes(i.bytes)} · ${plural(fileCount(i), 'file')} · moved ${esc(movedWhen(i, when))}</span></div>
+              ${conflict(i) ? '<p class="small" style="color:var(--warn);margin-top:6px">Some files couldn’t be put back because a file with the same name is there now.</p>' : ''}</div>
               <div class="item-actions"><button class="btn btn-primary btn-sm" type="button" data-restore>${icon('restore')} Restore</button>
               <button class="btn btn-ghost btn-sm" type="button" data-delete>Delete forever</button></div></li>`;
           }).join('')}</ul></div>`
         : emptyState({ art: 'trash', title: 'The Recycle Bin is empty', text: `Footage you move out of the way${v ? ` for ${esc(v.name)}` : ''} waits here until you restore it or delete it for good.`, action: '<a class="btn btn-soft" href="#/footage">Go to Footage</a>' })}
     </div>`;
     wire();
+    drawPicked();
+    if (onAll) view.querySelector('#pick-all')?.focus({ preventScroll: true });
+    if (at) [...view.querySelectorAll('[data-item]')].find((row) => row.dataset.item === at)?.querySelector('[data-pick]')?.focus({ preventScroll: true });
+  };
+  // how many are ticked, on the two controls above the list
+  const drawPicked = () => {
+    const all = view.querySelector('#pick-all');
+    const b = view.querySelector('#restore-picked');
+    if (!all || !b) return;
+    all.checked = picked.size === items.length;
+    all.indeterminate = picked.size > 0 && picked.size < items.length;
+    b.disabled = !picked.size;
+    b.querySelector('span').textContent = picked.size ? `Restore ${picked.size.toLocaleString()} selected` : 'Restore selected';
+  };
+  // one after the other; the list is read once, at the end, and one message has the totals
+  const restorePicked = async () => {
+    const ids = items.filter((i) => picked.has(i.id)).map((i) => i.id);
+    if (!ids.length || working) return;
+    working = true;
+    asked += 1; // (a list still on its way is not drawn over this)
+    const page = view.firstElementChild;
+    if (page) page.inert = true; // (nothing else is pressed meanwhile)
+    const words = page?.querySelector('#restore-picked span');
+    let restored = 0, conflicts = 0, missing = 0, failed = 0, error = '', refused = 0, reason = '', safe = '';
+    const noStop = (text) => String(text || '').replace(/\.\s*$/, '');
+    for (const [n, id] of ids.entries()) {
+      if (words) words.textContent = `Restoring ${n + 1} of ${ids.length}…`;
+      // (one that is refused does not stop the rest)
+      try {
+        const out = await api(`/api/bin/${enc(id)}/restore`, { body: {} });
+        restored += Number(out.restored) || 0;
+        conflicts += Number(out.conflicts) || 0;
+        missing += Number(out.missing) || 0;
+        failed += Number(out.failed) || 0;
+        if (out.failed) error ||= noStop(out.error);
+        if (out.protected) safe = KEPT_SAFE;
+      } catch (err) {
+        if (err?.status === 401) return; // (the page goes to the sign-in)
+        refused += 1;
+        reason ||= noStop(err?.message || err);
+      }
+    }
+    const why = [
+      conflicts ? `${plural(conflicts, 'file')} couldn’t be, because a file with that name exists` : '',
+      missing ? `${plural(missing, 'file')} ${missing === 1 ? 'wasn’t' : 'weren’t'} found in the Recycle Bin` : '',
+      failed ? `${plural(failed, 'file')} couldn’t be moved back: ${error || 'unknown error'}` : '',
+      refused ? `${plural(refused, 'item')} couldn’t be restored: ${reason}` : ''
+    ].filter(Boolean).join('. ');
+    toast(`${why ? `Restored ${plural(restored, 'file')}. ${why}${/[.!?]$/.test(why) ? '' : '.'}` : `Restored ${plural(ids.length, 'item')}. Everything is back in Footage.`}${safe}`, { kind: why ? 'bad' : 'good' });
+    await loadVehicles().catch(() => {});
+    refresh();
   };
   // (when it fails, the list and the picker go back to the vehicle still shown)
   const refresh = async () => {
@@ -75,8 +139,18 @@ export async function render(ctx) {
   const catchUp = () => { if (held && !working && ctx.alive()) refresh(); };
   const wire = () => {
     view.querySelector('#bin-vehicle')?.addEventListener('change', (e) => { filter = e.target.value || null; refresh(); });
+    view.querySelector('#pick-all')?.addEventListener('change', (e) => {
+      for (const i of items) if (e.target.checked) picked.add(i.id); else picked.delete(i.id);
+      view.querySelectorAll('[data-pick]').forEach((box) => { box.checked = e.target.checked; });
+      drawPicked();
+    });
+    view.querySelector('#restore-picked')?.addEventListener('click', restorePicked);
     view.querySelectorAll('[data-item]').forEach((row) => {
       const item = items.find((i) => i.id === row.dataset.item);
+      row.querySelector('[data-pick]')?.addEventListener('change', (e) => {
+        if (e.target.checked) picked.add(item.id); else picked.delete(item.id);
+        drawPicked();
+      });
       row.querySelector('[data-restore]').onclick = (e) => busy(e.currentTarget, async () => {
         try {
           const out = await api(`/api/bin/${enc(item.id)}/restore`, { body: {} });
@@ -121,7 +195,7 @@ export async function render(ctx) {
   };
   draw();
   // (a refresh while the vehicle picker is open closed it: wait until it is left)
-  const picking = () => Boolean(document.activeElement?.matches('select, input, textarea') && view.contains(document.activeElement));
+  const picking = () => Boolean(document.activeElement?.matches('select, input:not([type=checkbox]), textarea') && view.contains(document.activeElement));
   const asking = () => Boolean(document.querySelector('dialog[open]'));
   // (on the shared #view, so it goes when the page is left)
   const onOut = () => setTimeout(() => { if (!picking() && !asking()) catchUp(); }, 0);
@@ -131,6 +205,6 @@ export async function render(ctx) {
   ctx.cleanup(() => { view.removeEventListener('focusout', onOut); document.removeEventListener('close', onOut, true); });
   ctx.on('topics', (t) => {
     if (!t.includes('bin')) return;
-    if (picking() || asking()) held = true; else liveDraw(view.firstElementChild || view, () => ctx.alive() && refresh(), 'dl:bin');
+    if (working || picking() || asking()) held = true; else liveDraw(view.firstElementChild || view, () => ctx.alive() && !working && refresh(), 'dl:bin');
   });
 }

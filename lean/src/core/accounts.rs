@@ -307,7 +307,7 @@ impl Accounts {
         };
         let secret = setup.get("secret").and_then(Value::as_str).unwrap_or("").to_string();
         let Some(step) = match_totp(&secret, code, now) else {
-            return Err(refuse(400, "That code is not right. Check the phone's clock, and use the newest code."));
+            return Err(refuse(400, "That code is not right. Check the phone's clock, and use the newest code. If that does not help, the key may have been typed wrong in the app."));
         };
         let recovery: Vec<String> = (0..10)
             .map(|_| {

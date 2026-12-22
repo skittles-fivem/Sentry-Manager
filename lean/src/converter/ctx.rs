@@ -14,6 +14,8 @@ pub struct ReplacedClip {
     pub new_size: u64,
     /// every frame and telemetry record is in the second it was in (Verdict::same_seconds)
     pub same_seconds: bool,
+    /// and every frame within a millisecond of its time in the original (Verdict::same_frame_times)
+    pub same_frame_times: bool,
 }
 
 pub trait ConverterCtx: Send + Sync {

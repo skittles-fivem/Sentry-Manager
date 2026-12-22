@@ -163,7 +163,7 @@ test('sentry bin: Empty is one request the server finishes, and the page follows
 test('sentry overview: footage that cannot be read is never "nothing needs you"', async () => {
   const dir = `${PACKS}/sentry/web/s6`;
   const { overviewStatus } = await import(pathToFileURL(path.join(ROOT, dir, 'status.js')).href);
-  const vehicle = { id: 'car', name: 'Car', share: { healthy: true, writable: true }, inventory: null };
+  const vehicle = { id: 'car', name: 'Car', share: { healthy: true, writable: true }, inventory: { recordings: 0, lastDay: null } };
   assert.match(overviewStatus({ vehicle }).first, /No footage has been found yet/);
   const out = overviewStatus({ vehicle: { ...vehicle, scanError: 'The drive is not mounted.' } });
   assert.equal(out.tone, 'bad');

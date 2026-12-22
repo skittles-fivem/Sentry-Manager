@@ -4,9 +4,10 @@
 // Per car (Encoding per vehicle) is its sub-tab (Policies | Per car, web/subTabs.js): #/policies/<tab>,
 // each the page module it always was, taken down with the page.
 import { pickSubTab, subTabsHtml } from '/web/subTabs.js';
-import { emptyLine, firstRunText, ranText, BIN_WAITS } from '/web/cleanupNotes.js';
+import { emptyLine, firstRunText, ranText, BIN_WAITS, nextRunWords } from '/web/cleanupNotes.js';
+import { fillServerClock } from '/web/serverClock.js';
 import perCar from './vehicles.js';
-import { $, esc, icon, api, current, vehiclePicker, bytes, plural, whenFull, toast, confirmDialog, empty } from '../core.js';
+import { $, esc, icon, api, current, vehiclePicker, bytes, plural, whenFull, toast, confirmDialog, empty, clockPref } from '../core.js';
 
 const CATS = [['Recent', 'Drives (RecentClips)', 'var(--au-teal)'], ['Sentry', 'Sentry events', 'var(--au-magenta)'], ['Saved', 'Saved clips', 'var(--au-green)'], ['Other', 'Other', 'var(--au-violet)']];
 
@@ -30,8 +31,10 @@ const retention = {
     function note({ policy, preview }) {
       const el = $('#pol-note', body);
       if (!el) return;
-      el.className = `note ${preview.recordings ? 'warn' : 'ok'}`;
-      el.innerHTML = `${preview.recordings ? `With these settings the next run moves ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : preview.known === false ? `The footage could not be read yet, so what would move is not known.${preview.reason ? ` ${esc(preview.reason)}` : ''}` : 'With these settings nothing would move right now.'}${policy.lastTryAt && policy.lastResult?.error ? `<br>The last try, ${esc(whenFull(policy.lastTryAt))}, did not run: ${esc(policy.lastResult.error)}` : policy.lastRunAt ? `<br>Last run ${esc(whenFull(policy.lastRunAt))}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} skipped`}.${policy.lastResult?.binWaits ? BIN_WAITS : ''}` : policy.lastResult?.error ? `<br>The last try did not run: ${esc(policy.lastResult.error)}` : firstRunText(policy) ? `<br>${esc(firstRunText(policy))}` : ''}`;
+      // (a rule that is off moves nothing by itself: no warning)
+      const next = nextRunWords(policy, 'With these settings the next run moves');
+      el.className = `note${preview.recordings ? (next.off ? '' : ' warn') : ' ok'}`;
+      el.innerHTML = `${preview.recordings ? `${esc(next.text)} ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : preview.known === false ? `The footage could not be read yet, so what would move is not known.${preview.reason ? ` ${esc(preview.reason)}` : ''}` : 'With these settings nothing would move right now.'}${policy.lastTryAt && policy.lastResult?.error ? `<br>The last try, ${esc(whenFull(policy.lastTryAt))}, did not run: ${esc(policy.lastResult.error)}` : policy.lastRunAt ? `<br>Last run ${esc(whenFull(policy.lastRunAt))}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} skipped`}.${policy.lastResult?.binWaits ? BIN_WAITS : ''}` : policy.lastResult?.error ? `<br>The last try did not run: ${esc(policy.lastResult.error)}` : firstRunText(policy) ? `<br>${esc(firstRunText(policy))}` : ''}`;
     }
     function draw({ policy, preview }) {
       body.innerHTML = `<form id="pol" class="stack" novalidate>
@@ -40,13 +43,14 @@ const retention = {
           <p class="lead">Recordings older than the days below move to the Recycle Bin once a day. Protected recordings always stay; nothing is deleted for good unless you set the Recycle Bin to empty itself. Leave a field empty to keep that kind forever.</p>
           <div class="keep-grid" style="margin-top:18px">${CATS.map(([c, label, color]) => `<label class="keep"><span class="row"><span class="cat-dot" style="background:${color};box-shadow:0 0 10px ${color}"></span><b>${esc(label)}</b></span>
             <span class="field">Keep for (days)<input class="input" type="number" inputmode="numeric" min="1" max="3650" name="keep-${c}" value="${policy.keepDays[c] ?? ''}" placeholder="forever"></span></label>`).join('')}</div>
-          <div class="form" style="margin-top:16px"><label class="field">Run at (server time)<input class="input" type="time" name="runAt" value="${esc(policy.runAt)}" required></label>
+          <div class="form" style="margin-top:16px"><label class="field">Run at (server time)<input class="input" type="time" name="runAt" value="${esc(policy.runAt)}" required><span class="muted small" data-server-clock hidden></span></label>
             <label class="field">Empty the Recycle Bin after (days)<input class="input" type="number" inputmode="numeric" min="1" max="365" name="binDays" value="${policy.binDays ?? ''}" placeholder="never: you empty it"></label>
             <label class="field">Keep the footage under (GB)<input class="input" type="number" inputmode="decimal" min="1" step="any" name="maxGB" value="${policy.maxGB ?? ''}" placeholder="no limit"></label></div>
           <p class="note" id="pol-note" style="margin-top:16px"></p>
           <div class="actions"><button class="btn" type="button" id="run">${icon('play')} Run now</button><button class="btn primary" type="submit">${icon('check')} Save</button></div>
         </section></form>`;
       note({ policy, preview });
+      fillServerClock(body, { h24: () => clockPref.h24 });
     }
     const read = () => {
       const fd = new FormData($('#pol', body));

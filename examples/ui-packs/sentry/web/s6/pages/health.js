@@ -26,6 +26,11 @@ async function renderPage(el, ctx) {
     `<div class="health-check"><b class="${['fail', 'bad'].includes(c.status) ? 'bad' : c.status === 'warn' ? 'warn' : 'ok'}">${c.status === 'ok' ? '✓' : c.status === 'skip' ? '—' : '!'} ${esc(c.label || c.id)}</b>${c.detail ? `<p>${esc(c.detail)}</p>` : ''}${c.hint ? `<p>${esc(c.hint)}</p>` : ''}</div>`;
   if (ctx.sub === 'footage-check') {
     let told = false;
+    // the day of a clip that will not play opens Footage on it, for that car
+    const problemDay = (v, day) =>
+      /^\d{4}-\d{2}-\d{2}$/.test(day || '')
+        ? `<a href="#/footage?from=${day}&to=${day}" data-open-day="${esc(v.id)}" aria-label="Open ${esc(dayLabel(day))} in Footage">${esc(dayLabel(day))}</a>`
+        : dayLabel(day);
     // while a check runs its progress is read again; a read that failed is tried again too, and said once
     const again = () => {
       clearTimeout(timer);
@@ -55,13 +60,13 @@ async function renderPage(el, ctx) {
         rows
           .map(
             ({ v, r }) =>
-              `<section class="card"><div class="row"><h3 class="grow">${esc(v.name)}</h3>${admin ? `<button data-check="${esc(v.id)}" ${r.running ? 'disabled' : ''}>${r.running ? 'Checking…' : r.checked ? 'Check again' : 'Check now'}</button>` : ''}</div><p>${r.running ? `${r.done} of ${plural(r.total, 'file')} checked` : esc(footageCheckText(r))}</p>${(
+              `<section class="card"><div class="row"><h3 class="grow">${esc(v.name)}</h3>${admin ? `<button data-check="${esc(v.id)}" ${r.running ? 'disabled' : ''}>${r.running ? 'Checking…' : r.checked ? 'Check again' : 'Check now'}</button>` : ''}</div><p>${r.running ? `${r.done} of ${plural(r.total, 'file')} checked` : esc(footageCheckText(r))}</p>${r.problems?.length ? '<p>Press a day to open it in Footage. The other cameras of that minute may still play, and from there the recording can be moved to the Recycle Bin.</p>' : ''}${(
                 r.problems || []
               )
                 .slice(0, 100)
                 .map(
                   (p) =>
-                    `<div class="health-check"><b>${dayLabel(p.day)}</b><p>${esc(p.rel)} · ${esc(p.problem)}</p></div>`,
+                    `<div class="health-check"><b>${problemDay(v, p.day)}</b><p>${esc(p.rel)} · ${esc(p.problem)}</p></div>`,
                 )
                 .join(
                   '',
@@ -71,6 +76,12 @@ async function renderPage(el, ctx) {
       if (rows.some((x) => x.r.running)) again();
     }
     el.onclick = act(async (e) => {
+      const day = e.target.closest('[data-open-day]');
+      if (day && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        e.preventDefault();
+        ctx.openFor(day.dataset.openDay, day.getAttribute('href'));
+        return;
+      }
       const b = e.target.closest('[data-check]');
       if (b && admin) {
         b.disabled = true;

@@ -20,21 +20,126 @@ async function renderPage(el, ctx) {
     shown = false;
   const pace = new Pace(),
     valid = () => alive() && !stopped;
-  function draw() {
-    if (!valid()) return;
+  // The page is drawn in parts that stay in place. Of a running conversion only the card changes
+  // with its steps, and in it only the words and the bar: a button that is being pressed and text
+  // that is selected stay as they are, and up to 200 finished jobs are not drawn for it.
+  let parts = null, // the part elements, made with the first draw
+    card = null, // the conversion card's own elements
+    drawnState = '', // the conversion the lists were drawn for
+    cardAt = 0,
+    cardTimer = null;
+  /** The conversion of the vehicle that is picked, while it runs or is paused; else null. */
+  const converting = () =>
+    snapshot &&
+    v &&
+    (snapshot.config?.vehicleId === v.id ||
+      [v.root, v.studioRoot].includes(snapshot.config?.sourceRoot)) &&
+    ACTIVE.has(snapshot.state)
+      ? snapshot
+      : null;
+  const stateOf = (mine) => (mine ? mine.id + (PAUSED.has(mine.state) ? ' paused' : ' running') : '');
+  function makeParts() {
+    if (parts) return;
+    el.innerHTML = '<div data-head></div><div data-converting></div><div data-lists></div>';
+    parts = Object.fromEntries(
+      ['head', 'converting', 'lists'].map((k) => [k, { el: el.querySelector(`[data-${k}]`), html: '' }]),
+    );
+  }
+  function put(part, html) {
+    if (part.html === html) return;
+    part.html = html;
+    part.el.innerHTML = html;
+  }
+  const say = (node, text) => {
+    if (node.textContent !== text) node.textContent = text;
+    node.hidden = !text;
+  };
+  function drawCard() {
+    if (!valid() || !parts) return;
+    clearTimeout(cardTimer);
+    cardTimer = null;
+    cardAt = Date.now();
+    const mine = converting();
+    if (!mine) {
+      card = null;
+      put(parts.converting, '');
+      return;
+    }
+    if (!card) {
+      put(
+        parts.converting,
+        `<section class="card"><h3>Converting ${esc(v.name)}</h3><p data-with></p><progress data-bar value="0" max="1" aria-label="Conversion progress" hidden></progress><p data-count></p><p data-left></p><p data-saved></p><p data-rate></p><p data-looking></p><div class="row">${admin ? '<button data-command="pause">Pause</button><button data-command="cancel">Stop</button>' : ''}<a href="#/encoder">Open Encoder</a></div></section>`,
+      );
+      card = Object.fromEntries(
+        ['with', 'bar', 'count', 'left', 'saved', 'rate', 'looking'].map((k) => [
+          k,
+          parts.converting.el.querySelector(`[data-${k}]`),
+        ]),
+      );
+      card.pause = parts.converting.el.querySelector('[data-command="pause"]');
+    }
+    const c = counts(mine),
+      p = pace.read(mine);
+    say(
+      card.with,
+      `${hardwareLabel(mine, encoder) || 'Preparing the encoder'} · started ${timeLabel(mine.createdAt, state.h24)}`,
+    );
+    card.bar.hidden = !c.total;
+    if (c.total) {
+      card.bar.max = c.total;
+      card.bar.value = c.done;
+    }
+    say(
+      card.count,
+      c.total
+        ? `${Number(c.done || 0).toLocaleString()} of ${plural(c.total, 'clip')} · ${Math.round((100 * c.done) / c.total)}%`
+        : 'Looking for clips…',
+    );
+    say(card.left, p.leftMs != null ? `About ${duration(p.leftMs / 60000)} left` : '');
+    const saved = mine.counters?.savedBytes;
+    say(
+      card.saved,
+      !Number.isFinite(saved)
+        ? ''
+        : mine.config?.outputMode === 'separate'
+          ? `Copies ${size(saved)} smaller so far`
+          : `${size(saved)} saved so far`,
+    );
+    say(card.rate, p.perMinute ? `${p.perMinute.toFixed(1)} clips/min` : '');
+    say(
+      card.looking,
+      mine.discoveryComplete === false ? 'Still looking for clips; the total may grow.' : '',
+    );
+    if (card.pause) {
+      const paused = PAUSED.has(mine.state);
+      card.pause.dataset.command = paused ? 'resume' : 'pause';
+      say(card.pause, paused ? 'Resume' : 'Pause');
+    }
+  }
+  /** A new snapshot: the card at most once a second, everything at once when it starts, pauses, goes on or ends. */
+  function followed() {
+    // (until the jobs come, the reason they did not stays on screen; a hidden page catches up when shown)
+    if (!shown || !valid() || document.hidden) return;
+    const mine = converting();
+    if (stateOf(mine) !== drawnState) {
+      draw();
+      if (!mine) load(); // (it ended: its row in the history)
+      return;
+    }
+    if (!mine || cardTimer) return;
+    const wait = cardAt + 1000 - Date.now();
+    if (wait <= 0) drawCard();
+    else
+      cardTimer = setTimeout(() => {
+        cardTimer = null;
+        if (!document.hidden) drawCard();
+      }, wait);
+  }
+  function drawLists() {
+    const mine = converting();
+    drawnState = stateOf(mine);
     const running = jobs.filter((j) => ['running', 'waiting', 'paused'].includes(j.status)),
       history = jobs.filter((j) => !running.includes(j));
-    const mine =
-      snapshot &&
-      v &&
-      (snapshot.config?.vehicleId === v.id ||
-        [v.root, v.studioRoot].includes(snapshot.config?.sourceRoot)) &&
-      ACTIVE.has(snapshot.state)
-        ? snapshot
-        : null;
-    const c = mine ? counts(mine) : null,
-      p = mine ? pace.read(mine) : null;
-    const hardware = mine ? hardwareLabel(mine, encoder) : '';
     const row = (j) => {
       const d = describeJob(j),
         progress = jobProgress(j);
@@ -46,47 +151,63 @@ async function renderPage(el, ctx) {
       if (!groups.has(day)) groups.set(day, []);
       groups.get(day).push(j);
     }
-    el.innerHTML = `<div class="toolbar"><span class="grow"></span>${admin ? `<button data-clear ${!history.length ? 'disabled' : ''}>Clear finished</button>` : ''}</div>${running.length || mine || speed.running ? '<h2>Now</h2>' : '<p>Nothing running right now</p>'}${mine ? `<section class="card"><h3>Converting ${esc(v.name)}</h3><p>${esc(hardware || 'Preparing the encoder')} · started ${timeLabel(mine.createdAt, state.h24)}</p>${c.total ? `<progress value="${c.done}" max="${c.total}" aria-label="Conversion progress"></progress><p>${Number(c.done || 0).toLocaleString()} of ${plural(c.total, 'clip')} · ${Math.round((100 * c.done) / c.total)}%</p>` : '<p>Looking for clips…</p>'}${p.leftMs != null ? `<p>About ${duration(p.leftMs / 60000)} left</p>` : ''}${Number.isFinite(mine.counters?.savedBytes) ? `<p>${mine.config?.outputMode === 'separate' ? `Copies ${size(mine.counters.savedBytes)} smaller so far` : `${size(mine.counters.savedBytes)} saved so far`}</p>` : ''}${p.perMinute ? `<p>${p.perMinute.toFixed(1)} clips/min</p>` : ''}${mine.discoveryComplete === false ? '<p>Still looking for clips; the total may grow.</p>' : ''}<div class="row">${admin ? `<button data-command="${PAUSED.has(mine.state) ? 'resume' : 'pause'}">${PAUSED.has(mine.state) ? 'Resume' : 'Pause'}</button><button data-command="cancel">Stop</button>` : ''}<a href="#/encoder">Open Encoder</a></div></section>` : ''}${speed.running ? `<section class="card"><h3>Indexing speed data</h3>${speed.total ? `<progress value="${speed.done}" max="${speed.total}"></progress><p>${Number(speed.done || 0).toLocaleString()} of ${plural(speed.total, 'clip')} read</p>` : '<p>Reading clips…</p>'}${speed.day ? `<p>Working on ${dayLabel(speed.day)}</p>` : ''}</section>` : ''}${running
-      .filter((j) => !mine || j.type !== 'conversion')
-      .map(row)
-      .join(
-        '',
-      )}${[...groups].map(([day, list]) => `<h2>${dayLabel(day)}</h2>${list.map(row).join('')}`).join('')}`;
-    el.onclick = act(async (e) => {
-      const b = e.target.closest('button');
-      if (!b || !admin) return;
-      if (b.hasAttribute('data-clear')) {
-        const body = v ? { vehicle: v.id } : {};
-        const preview = await api('/api/jobs/clear', {
-          body: { ...body, preview: true },
-        });
-        if (!preview.jobs) return;
-        if (
-          !(await confirmDialog({
-            title: 'Clear finished jobs?',
-            body: `<p>${plural(preview.jobs, 'finished job')} leave the list. Running, waiting and paused jobs stay. Footage, converted files and the Encoder's recovery records are not touched.</p>`,
-            ok: 'Clear finished',
-          }))
-        )
-          return;
-        await api('/api/jobs/clear', { body: { ...body, confirm: true } });
-        await load();
-      }
-      if (b.dataset.command && mine) {
-        if (
-          b.dataset.command === 'cancel' &&
-          !(await confirmDialog({
-            title: 'Stop converting?',
-            body: '<p>Finished clips stay converted. Clips in progress stop at a safe point.</p>',
-            ok: 'Stop',
-            danger: true,
-          }))
-        )
-          return;
-        await invoke(b.dataset.command, { jobId: mine.id });
-      }
-    });
+    put(
+      parts.head,
+      `<div class="toolbar"><span class="grow"></span>${admin ? `<button data-clear ${!history.length ? 'disabled' : ''}>Clear finished</button>` : ''}</div>${running.length || mine || speed.running ? '<h2>Now</h2>' : '<p>Nothing running right now</p>'}`,
+    );
+    put(
+      parts.lists,
+      `${speed.running ? `<section class="card"><h3>Indexing speed data</h3>${speed.total ? `<progress value="${speed.done}" max="${speed.total}"></progress><p>${Number(speed.done || 0).toLocaleString()} of ${plural(speed.total, 'clip')} read</p>` : '<p>Reading clips…</p>'}${speed.day ? `<p>Working on ${dayLabel(speed.day)}</p>` : ''}</section>` : ''}${running
+        .filter((j) => !mine || j.type !== 'conversion')
+        .map(row)
+        .join(
+          '',
+        )}${[...groups].map(([day, list]) => `<h2>${dayLabel(day)}</h2>${list.map(row).join('')}`).join('')}`,
+    );
   }
+  function draw() {
+    if (!valid()) return;
+    makeParts();
+    drawLists();
+    drawCard();
+  }
+  el.onclick = act(async (e) => {
+    const b = e.target.closest('button');
+    if (!b || !admin) return;
+    if (b.hasAttribute('data-clear')) {
+      const body = v ? { vehicle: v.id } : {};
+      const preview = await api('/api/jobs/clear', {
+        body: { ...body, preview: true },
+      });
+      if (!preview.jobs) return;
+      if (
+        !(await confirmDialog({
+          title: 'Clear finished jobs?',
+          body: `<p>${plural(preview.jobs, 'finished job')} leave the list. Running, waiting and paused jobs stay. Footage, converted files and the Encoder's recovery records are not touched.</p>`,
+          ok: 'Clear finished',
+        }))
+      )
+        return;
+      await api('/api/jobs/clear', { body: { ...body, confirm: true } });
+      await load();
+    }
+    // (as pressed: both can be another by the time a question is answered)
+    const { command } = b.dataset,
+      mine = converting();
+    if (command && mine) {
+      if (
+        command === 'cancel' &&
+        !(await confirmDialog({
+          title: 'Stop converting?',
+          body: '<p>Finished clips stay converted. Clips in progress stop at a safe point.</p>',
+          ok: 'Stop',
+          danger: true,
+        }))
+      )
+        return;
+      await invoke(command, { jobId: mine.id });
+    }
+  });
   async function load() {
     if (!valid() || busy) return;
     busy = true;
@@ -122,21 +243,24 @@ async function renderPage(el, ctx) {
   if (!valid()) return () => {};
   const stop = follow((s) => {
       snapshot = s;
-      // (until the jobs come, the reason they did not stays on screen)
-      if (shown) draw();
+      followed();
     }, ctx.scope),
     // (a hidden tab asks nothing, so the server's monitor can rest; it catches up when shown)
     timer = setInterval(() => {
       if (!document.hidden) load();
     }, 5000),
     visible = () => {
-      if (!document.hidden) load();
+      if (document.hidden) return;
+      if (shown) draw(); // (the newest snapshot; the jobs follow)
+      load();
     };
   document.addEventListener('visibilitychange', visible);
   return () => {
     stopped = true;
     stop();
     clearInterval(timer);
+    clearTimeout(cardTimer);
+    el.onclick = null;
     document.removeEventListener('visibilitychange', visible);
   };
 }

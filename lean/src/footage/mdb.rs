@@ -92,6 +92,14 @@ impl BinItem {
             "reason": self.reason
         })
     }
+    /// The same without the paths (GET /api/bin?brief=1).
+    pub fn brief_json(&self) -> Value {
+        json!({
+            "id": self.id, "vehicleId": self.vehicle_id, "label": self.label, "category": self.category, "startAt": self.start_at,
+            "bytes": self.bytes, "fileCount": self.files.len(), "conflict": self.files.iter().any(|f| f.conflict), "trashedAt": self.trashed_at as i64,
+            "reason": self.reason
+        })
+    }
 }
 
 fn files_json(files: &[BinFile]) -> String {

@@ -765,7 +765,10 @@ let useMetric = sharedUnits ? sharedUnits.metric() : false; // Will be loaded fr
     if (dayFilter) {
         dayFilter.onchange = async (e) => {
             // (a day picked by hand: the hour the address asked for no longer applies)
-            if (e?.isTrusted) wantDay = null;
+            if (e?.isTrusted) {
+                wantDay = null;
+                wantMoment = null;
+            }
             const selectedDate = dayFilter.value;
             updateDayFilterMarker();
             if (selectedDate && folderStructure?.dateHandles?.has(selectedDate)) {
@@ -3404,9 +3407,8 @@ function mergeIntoLibrary(built, date) {
 
     drawHours();
     readNight(date).then(() => { if (night.groups.length) drawHours(); });
-    if (!openWanted()) openLatestItem();
-
-    ingestSentryEventJson(built.eventAssetsByKey);
+    const events = ingestSentryEventJson(built.eventAssetsByKey);
+    if (!openWanted() && !openLinkedMoment()) openLatestAtItsEvent(events, built.eventAssetsByKey);
 
     // If SentryUSB drive data is loaded, re-match drives against the new clip set.
     if (library.capabilities?.driveMatching !== false &&
@@ -3424,10 +3426,37 @@ function mergeIntoLibrary(built, date) {
 }
 
 // The newest item of the day loaded (its drives, or an event)
-function openLatestItem() {
+function latestItem() {
     const dayValues = library.dayCollections ? Array.from(library.dayCollections.values()) : [];
     dayValues.sort((a, b) => (b.sortEpoch ?? 0) - (a.sortEpoch ?? 0));
-    if (dayValues[0]?.key) selectDayCollection(dayValues[0].key);
+    return dayValues[0] || null;
+}
+function openLatestItem() {
+    const latest = latestItem();
+    if (latest?.key) selectDayCollection(latest.key);
+}
+
+// The same, but an event waits a moment for its event.json (events: that reading), so it opens
+// in the clip the event is in. Opened before, its first clip's cameras loaded for nothing.
+const EVENT_WAIT_MS = 1000;
+function openLatestAtItsEvent(events, eventAssetsByKey) {
+    const latest = latestItem();
+    const key = latest?.tag && latest.eventId ? `${latest.tag}/${latest.eventId}` : null;
+    if (!key || !eventAssetsByKey?.get(key)?.jsonFile || eventMetaByKey.has(key)) {
+        openLatestItem();
+        return;
+    }
+    // (what played until now belongs to the day before)
+    pause();
+    const generation = libraryGeneration;
+    const late = new Promise((resolve) => { setTimeout(resolve, EVENT_WAIT_MS); });
+    Promise.race([events, late]).catch(() => {}).then(() => {
+        // (another day was loaded, or an item was picked meanwhile: that one stays)
+        if (generation !== libraryGeneration || state.collection.active || selection.selectedGroupId) return;
+        openLatestItem();
+        // (the Moments list goes by the day of the item open: web/electronApiShim.js)
+        window.dispatchEvent(new Event('clipsLoaded'));
+    });
 }
 
 // Process files for a single date
@@ -4189,6 +4218,12 @@ window.sentryViewer = {
         state.collection.active.openedAtMoment = true;
         seekNativeDayCollectionBySec((nativeVideo.cumulativeStarts[i] || 0) + Math.max(0, sec));
         return true;
+    },
+    // whether the moment the address asks for was opened (or another day was picked by hand);
+    // done: it was opened from outside (web/electronApiShim.js)
+    momentOpened(done = false) {
+        if (done) wantMoment = null;
+        return !wantMoment;
     },
     // whether the day picked (or that day) is loaded and does not have this clip
     lacks: (clipKey, day = dayFilter?.value) => Boolean(day) && loadedDay === day && dayFilter?.value === day
@@ -5022,6 +5057,18 @@ let wantDay = (() => {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(day || '') || (!q.has('hour') && q.get('export') !== '1')) return null;
     return { day, hour: q.get('hour'), export: q.get('export') === '1' };
 })();
+// the moment it asks for (at=<clip>~<second>), from 3 seconds before, until it was opened once:
+// a day picked or read again later does not go back to it
+let wantMoment = (() => {
+    const [clip, second] = String(new URLSearchParams(location.search).get('at') || '').split('~');
+    return clip ? { clip, second: Math.max(0, (Number(second) || 0) - 3) } : null;
+})();
+/** Open that moment, when the day just loaded has it (else web/electronApiShim.js tries the next day). */
+function openLinkedMoment() {
+    if (!wantMoment || !window.sentryViewer.seekTo(wantMoment.clip, wantMoment.second)) return false;
+    wantMoment = null;
+    return true;
+}
 const hoursReady = Promise.all([import('/web/dayHours.js'), import('/web/playlist.js')]).then(([hours, { inOrder }]) => {
     dayHours = { ...hours, inOrder };
     hours.addHoursCss();

@@ -66,8 +66,13 @@ pub trait Ctx: Send + Sync + 'static {
     fn log_error(&self, line: &str) {
         eprintln!("{line}");
     }
-    /// a conversion or the benchmark runs (index.js speedIndexBusy): background reading waits
+    /// a conversion or the benchmark runs (index.js speedIndexBusy): background reading waits,
+    /// but for the newest days' speeds
     fn busy(&self) -> bool {
+        false
+    }
+    /// a conversion works on this clip right now (its file may be replaced any moment)
+    fn in_hand(&self, _root: &std::path::Path, _rel: &str) -> bool {
         false
     }
     /// None when the caller may use an admin route, else the refusal (status, message);

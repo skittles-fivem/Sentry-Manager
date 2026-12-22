@@ -248,7 +248,11 @@ function connect() {
     live.className = 'livedot on';
     live.title = 'Live updates: connected';
     esRetry = 1000;
-    if (esOpened) heard(ALL_TOPICS);
+    if (esOpened) {
+      heard(ALL_TOPICS);
+      // (the server may have been updated meanwhile: web/critical.js asks at once)
+      window.dispatchEvent(new Event('sentry-live-again'));
+    }
     esOpened = true;
   });
   es.addEventListener('error', () => {

@@ -3,9 +3,10 @@
 // Per car (Encoding per vehicle) is its sub-tab (Cleanup rules | Per car, web/subTabs.js): #/policies/<tab>,
 // each the page module it always was, taken down with the page.
 import { pickSubTab, subTabsHtml } from '/web/subTabs.js';
-import { emptyLine, firstRunText, ranText, BIN_WAITS } from '/web/cleanupNotes.js';
+import { emptyLine, firstRunText, ranText, BIN_WAITS, nextRunWords } from '/web/cleanupNotes.js';
+import { fillServerClock } from '/web/serverClock.js';
 import * as perCar from './vehicles.js';
-import { api, esc, enc, icon, bytes, plural, when, emptyState, confirmDialog, toast, fail, busy, CATEGORY } from '../core.js';
+import { api, esc, enc, icon, bytes, plural, when, emptyState, confirmDialog, toast, fail, busy, CATEGORY, clockPref } from '../core.js';
 import { vehicle, setVehicle, vehiclePicker } from '../state.js';
 
 const CATS = ['Recent', 'Sentry', 'Saved', 'Other'];
@@ -28,21 +29,26 @@ async function renderRetention(ctx) {
       <select class="input" name="keep-${c}">${PRESETS.map(([k, t]) => `<option value="${k}"${k === val ? ' selected' : ''}>${k ? `Keep for ${t}` : t}</option>`).join('')}${known ? '' : `<option value="${esc(val)}" selected>Keep for ${esc(val)} days</option>`}<option value="custom">Another number of days…</option></select></label>`;
   };
   const draw = () => {
+    // what the next run would do; with the rule off nothing comes by itself, so it is no warning
+    const next = nextRunWords(policy, 'With these rules, the next run moves');
+    const unread = !preview.recordings && preview.known === false;
+    const tone = unread || (preview.recordings && !next.off) ? 'warn' : preview.recordings ? 'info' : 'good';
     view.innerHTML = `<div class="page">
       <div class="page-head"><div><h1>Cleanup rules</h1><p class="lede">Keep footage for as long as you like. Older recordings move to the Recycle Bin once a day; protected ones always stay, and nothing is deleted for good unless you set the Recycle Bin to empty itself.</p></div>
         <div class="head-actions">${vehiclePicker()}</div></div>
       <form class="card stack" id="pol">
         <label class="switch"><input type="checkbox" name="enabled"${policy.enabled ? ' checked' : ''}><span>Tidy up ${esc(v.name)}’s footage every day</span></label>
         <div class="form-grid">${CATS.map(daySelect).join('')}
-          <label class="field"><span>At what time</span><input class="input" type="time" name="runAt" value="${esc(policy.runAt || '03:30')}"><span class="hint">The server’s time</span></label>
+          <label class="field"><span>At what time</span><input class="input" type="time" name="runAt" value="${esc(policy.runAt || '03:30')}"><span class="hint" data-server-clock>The server’s time</span></label>
           <label class="field"><span>Empty the Recycle Bin after</span><input class="input" type="number" inputmode="numeric" min="1" max="365" name="binDays" value="${esc(policy.binDays ?? '')}" placeholder="Never"><span class="hint">Days in the bin before it is deleted for good. Empty: only when you empty it.</span></label>
           <label class="field"><span>Keep the footage under</span><input class="input" type="number" inputmode="decimal" min="1" step="any" name="maxGB" value="${esc(policy.maxGB ?? '')}" placeholder="No limit"><span class="hint">GB. Past it, the oldest recordings move to the Recycle Bin (protected ones stay).</span></label></div>
-        <div class="note ${preview.recordings || preview.known === false ? 'note-warn' : 'note-good'}">${icon(preview.recordings || preview.known === false ? 'info' : 'checkCircle')}<span>${preview.recordings ? `With these rules, the next run moves <b>${plural(preview.recordings, 'recording')}</b> (${bytes(preview.bytes)}) to the Recycle Bin.` : preview.known === false ? `The footage couldn’t be read yet, so we don’t know what would move.${preview.reason ? ` ${esc(preview.reason)}` : ''}` : 'With these rules, nothing would be moved right now.'}
+        <div class="note note-${tone}" data-next-run>${icon(tone === 'good' ? 'checkCircle' : 'info')}<span>${preview.recordings ? `${esc(next.text)} <b>${plural(preview.recordings, 'recording')}</b> (${bytes(preview.bytes)}) to the Recycle Bin.` : preview.known === false ? `The footage couldn’t be read yet, so we don’t know what would move.${preview.reason ? ` ${esc(preview.reason)}` : ''}` : 'With these rules, nothing would be moved right now.'}
           ${policy.lastTryAt && policy.lastResult?.error ? `<br><span class="small">The last try, ${esc(when(policy.lastTryAt))}, did not run: ${esc(policy.lastResult.error)}</span>` : policy.lastRunAt ? `<br><span class="muted small">Last run ${esc(when(policy.lastRunAt))}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${policy.lastResult?.moved ?? 0} moved, ${policy.lastResult?.skipped ?? 0} kept`}.${policy.lastResult?.binWaits ? BIN_WAITS : ''}</span>` : policy.lastResult?.error ? `<br><span class="small">The last try did not run: ${esc(policy.lastResult.error)}</span>` : firstRunText(policy) ? `<br><span class="muted small">${esc(firstRunText(policy))}</span>` : ''}</span></div>
         <div class="row"><button class="btn btn-primary" type="submit">Save rules</button><button class="btn" type="button" id="run">${icon('play')} Run now</button></div>
       </form></div>`;
     was = read();
     wire();
+    fillServerClock(view, { h24: () => clockPref.h24 });
   };
   const read = () => {
     const f = new FormData(view.querySelector('#pol'));

@@ -1,6 +1,6 @@
 // Jobs: the pit log. Scans, conversions, Recycle Bin moves and policy runs, each
 // with a status lamp, newest first.
-import { h, ico, api, app, car, span, stampFull, wh, watt, cash, count, toast, ask, act, segs, onSegs, ok, debounce, blank, paint, liveDraw } from '../core.js';
+import { h, ico, api, app, local, car, span, stampFull, wh, watt, cash, count, toast, ask, act, segs, onSegs, ok, debounce, blank, paint, liveDraw } from '../core.js';
 import { jobDownloads } from '/web/exportPanel.js';
 
 const LAMP = { done: 'grn', failed: 'red', running: 'cyan', cancelled: '', interrupted: 'org' };
@@ -8,7 +8,7 @@ const LAMP = { done: 'grn', failed: 'red', running: 'cyan', cancelled: '', inter
 export default {
   async mount(el, { params, status }) {
     let show = 'all';
-    let scope = 'car';
+    let scope = local.get('jobs.scope', 'car') === 'all' ? 'all' : 'car'; // (the choice is remembered)
     let q = '';
     let list = [];
     let downloads = {}; // finished exports' videos, while they are still on the server
@@ -40,14 +40,23 @@ export default {
       status(`${running} running · ${count(list.length, 'job')}`);
       const cur = app.power?.currency || '$';
       paint($('#j-list'), rows.map((j) => {
+        // (a running job's time is in an element of its own: the tick changes only that)
+        const going = j.status !== 'interrupted' && !j.finishedAt;
         const took = j.status === 'interrupted' ? '—' : j.finishedAt ? span(j.tookMs ?? j.finishedAt - j.startedAt) : span(Date.now() - j.startedAt);
         return `<li class="pit ${LAMP[j.status] || ''}"><span class="pit-lamp" aria-hidden="true"></span>
           <div class="pit-main"><b>${h(j.title)}</b><span class="small dim wrap-any">${h(j.detail || '')}</span>${downloads[j.id] ? `<span>${downloads[j.id]}</span>` : ''}<span class="tiny faint mono">${h(j.type)} · #${h(j.id)}</span></div>
           <div class="pit-meta"><span class="pill ${LAMP[j.status] || ''}">${j.status === 'running' ? '<span class="spin sm" aria-hidden="true"></span>' : ''}${h(j.status)}</span>
-            <span class="small num">${h(stampFull(j.startedAt))}</span><span class="small num dim">took ${h(took)}</span>
+            <span class="small num">${h(stampFull(j.startedAt))}</span><span class="small num dim">took ${going ? `<span data-since="${h(j.startedAt)}">${h(took)}</span>` : h(took)}</span>
             ${ok(j.energy?.wh) ? `<span class="small num faint">${wh(j.energy.wh)}${ok(j.energy.avgW) ? ` · ${watt(j.energy.avgW)}` : ''}${ok(j.energy.cost) ? ` · ${cash(j.energy.cost, cur)}` : ''}</span>` : ''}</div></li>`;
       }).join('') || `<li>${blank(list.length ? 'No job matches.' : 'No jobs yet. Scans, conversions, Recycle Bin moves and policy runs show up here.')}</li>`);
       $('#j-clear').disabled = !list.some((j) => j.status !== 'running');
+    }
+    /** The time of each running job goes on, without drawing the list again. */
+    function tickTook() {
+      for (const x of $('#j-list').querySelectorAll('[data-since]')) {
+        const t = span(Date.now() - Number(x.dataset.since));
+        if (x.textContent !== t) x.textContent = t;
+      }
     }
     async function clear() {
       const v = scope === 'car' ? car() : null;
@@ -62,11 +71,11 @@ export default {
       await load();
     }
     onSegs(el, 'js', (x) => { show = x; draw(); });
-    onSegs(el, 'jsc', (x) => { scope = x; load(); });
+    onSegs(el, 'jsc', (x) => { scope = x; local.set('jobs.scope', x); load(); });
     $('#j-q').addEventListener('input', debounce((e) => { q = e.target.value.toLowerCase(); draw(); }, 120));
     $('#j-clear').onclick = clear;
     await load();
-    const tick = setInterval(() => { if (list.some((j) => j.status === 'running')) liveDraw(el, draw); }, 1000);
+    const tick = setInterval(() => { if (!document.hidden) liveDraw(el, tickTook); }, 1000);
     if (params.get('clear')) setTimeout(clear, 50);
     return {
       unmount() { clearInterval(tick); },

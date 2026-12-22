@@ -6,6 +6,11 @@
 //
 //   --xp-bg, --xp-fg, --xp-muted, --xp-line, --xp-field
 //   --xp-accent, --xp-accent-fg, --xp-radius, --xp-font
+//   --xp-low    how far above the bottom of a phone's screen the panel made smaller sits (8px):
+//               for a page whose player controls are down there
+//
+// On a small screen it opens small (the player's time and the two Set buttons), so the player
+// under it stays usable; Larger shows all of it.
 //
 //   const xp = createExportPanel({
 //     vehicleId: () => id,
@@ -44,7 +49,10 @@ const CSS = `
 .xp button:disabled{opacity:.5;cursor:not-allowed}
 .xp button:focus-visible,.xp select:focus-visible,.xp a:focus-visible{outline:2px solid var(--xp-accent,#5ee9a0);outline-offset:2px}
 .xp .xp-go,.xp a.xp-go{background:var(--xp-accent,#5ee9a0);color:var(--xp-accent-fg,#06120c);border-color:transparent;font-weight:700}
+.xp-hb{display:flex;gap:8px;align-items:center}
 .xp .xp-x{min-height:32px;width:32px;padding:0}
+.xp .xp-size{min-height:32px}
+@media (pointer:coarse){.xp .xp-x{min-height:40px;width:40px}.xp .xp-size{min-height:40px}}
 .xp-sel{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .xp-sel label{display:grid;gap:4px;font-size:12.5px;color:var(--xp-muted,#9aa4b2)}
 .xp-sel select{width:100%;color:var(--xp-fg,#e8ecf2)}
@@ -65,6 +73,13 @@ const CSS = `
 .xp-f{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;padding:12px 14px;border-top:1px solid var(--xp-line,rgba(255,255,255,.14))}
 .xp [hidden]{display:none!important}
 @media (max-width:600px){.xp{inset:auto 8px 8px 8px;width:auto}}
+/* (also on a phone held sideways, which is wider than that) */
+@media (max-width:600px),(max-height:480px){.xp.xp-small{bottom:var(--xp-low,8px);max-height:calc(100vh - var(--xp-low,8px) - 8px)}}
+.xp-hint{display:none;margin:0;font-size:12.5px}
+.xp-small .xp-h{padding:6px 10px}
+.xp-small .xp-b{padding:8px 10px;gap:6px}
+.xp-small .xp-f,.xp-small .xp-nudge,.xp-small .xp-type,.xp-small .xp-b>:not(.xp-now):not(.xp-mark):not(.xp-hint){display:none!important}
+.xp-small .xp-hint{display:block}
 .xp-mark{display:grid;gap:6px}
 .xp-nudge{display:flex;gap:6px;flex-wrap:wrap;padding-left:50px}
 .xp .xp-nudge button{min-height:30px;padding:3px 9px;font-size:12.5px;font-variant-numeric:tabular-nums}
@@ -344,7 +359,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
   el.setAttribute('aria-modal', 'false');
   el.setAttribute('aria-label', 'Export video');
   el.innerHTML = `
-    <div class="xp-h"><b>Export video</b><button type="button" class="xp-x" data-x="close" aria-label="Close">✕</button></div>
+    <div class="xp-h"><b>Export video</b><span class="xp-hb"><button type="button" class="xp-size" data-x="size" aria-expanded="true">Smaller</button><button type="button" class="xp-x" data-x="close" aria-label="Close">✕</button></span></div>
     <div class="xp-b">
       <p class="xp-sum" style="margin:0">Play or scrub to the moment, then set the start and the end here, or type them; the times are the time of day on the video's clock. Fine-tune them by a second or five. The cameras are rendered into one video on the server, with the date, time and speed.</p>
       <p class="xp-now" data-x="now" aria-live="off" style="margin:0"></p>
@@ -358,6 +373,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
         <div class="xp-nudge" data-x="nudge-end">${nudges('end')}</div>
         ${typed('end')}
       </div>
+      <p class="xp-hint" data-x="hint" hidden></p>
       <p class="xp-note" role="status" data-x="note" hidden></p>
       <p class="xp-sum" data-x="sum" style="margin:0"></p>
       <ol class="xp-list" data-x="list" aria-label="Clips in this export"></ol>
@@ -392,6 +408,18 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
   let othersTurn = 0;
   let othersHtml = '';
   let h24 = false;
+  // the camera chosen last, remembered in this browser (all of them in one video at first)
+  let wanted = 'grid';
+  try { wanted = localStorage.getItem('sentry-export-camera') || 'grid'; } catch { /* the grid */ }
+  // small: only the player's time and the two Set buttons, so a phone's player stays usable
+  let small = false;
+  function setSmall(on) {
+    small = on;
+    el.classList.toggle('xp-small', on);
+    $('size').textContent = on ? 'Larger' : 'Smaller';
+    $('size').setAttribute('aria-expanded', String(!on));
+  }
+  const smallScreen = () => Boolean(globalThis.matchMedia?.('(max-width:600px), (max-height:480px)').matches);
 
   const list = () => (clips() || []).map((c) => ({ ...c, key: keyOf(c.key) })).filter((c) => c.key);
   const here = () => {
@@ -550,9 +578,9 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     // the cameras these clips have
     const have = CAMS.filter((cam) => parts.some((p) => p.clip.files?.[cam]));
     const sel = $('camera');
-    const was = sel.value || 'grid';
     sel.innerHTML = `<option value="grid">All cameras in one video (grid)</option>${have.length > 1 ? '<option value="each">Each camera, separate files</option>' : ''}${have.map((c) => `<option value="${c}">${CAM_NAME[c]} only</option>`).join('')}`;
-    sel.value = [...sel.options].some((o) => o.value === was) ? was : 'grid';
+    // (clips without that camera: the grid this time, and the choice stays for the next ones)
+    sel.value = [...sel.options].some((o) => o.value === wanted) ? wanted : 'grid';
     const eachTooLong = sel.value === 'each' && secs * have.length > MAX_EACH_SECONDS;
     // a stretch set over a gap in the footage says so: the video jumps there
     const gaps = [];
@@ -631,6 +659,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     }
     if (dead) return;
     showJob();
+    if (!ACTIVE.includes(job.state)) setSmall(false); // how it ended, and its download, are seen
     if (job.state === 'done') toast?.(READY);
     poll = setTimeout(follow, 1500);
   }
@@ -641,6 +670,9 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
       ? `<div class="xp-files">${exportLinks(x, 'xp-btn')}</div>`
       : `<button type="button" data-x="cancel-other" data-id="${esc(x.id)}">Cancel this export</button>`}</div>`).join('')}` : '';
     $('others').hidden = !rows.length;
+    const ready = rows.filter((x) => x.state === 'done').length;
+    $('hint').textContent = ready ? `${ready === 1 ? 'An export is' : `${ready} exports are`} ready to download: press Larger.` : '';
+    $('hint').hidden = !ready;
     // (drawn again only when it changed: a link in use stays)
     if (html !== othersHtml) $('others').innerHTML = html;
     othersHtml = html;
@@ -670,6 +702,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
   function err(text) {
     $('err').textContent = text || '';
     $('err').hidden = !text;
+    if (text) setSmall(false);
   }
 
   el.addEventListener('click', async (e) => {
@@ -677,6 +710,7 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     const all = list();
     const changed = settle(all);
     if (k === 'close') close();
+    else if (k === 'size') setSmall(!small);
     else if (k === 'set-start') {
       start = mark(all, here());
       if (!end || partsBetween(all, start, end).length === 0) {
@@ -752,23 +786,32 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
     // (a time typed and left with Tab counts too)
     const which = /^(start|end)-time$/.exec(e.target.dataset?.x || '')?.[1];
     if (which) { setTyped(which); return; }
-    if (e.target.matches('[data-x="camera"]')) draw();
+    if (e.target.matches('[data-x="camera"]')) {
+      wanted = e.target.value;
+      try { localStorage.setItem('sentry-export-camera', wanted); } catch { /* this time only */ }
+      draw();
+    }
     if (e.target.matches('[data-x="privacy"]')) { try { localStorage.setItem('sentry-export-privacy', e.target.checked ? '1' : '0'); } catch { /* this time only */ } }
   });
   el.addEventListener('keydown', (e) => {
     const which = e.key === 'Enter' && /^(start|end)-time$/.exec(e.target?.dataset?.x || '')?.[1];
     if (which) { e.preventDefault(); e.stopPropagation(); setTyped(which); }
     else if (e.key === 'Escape') { e.stopPropagation(); close(); }
+    // (after a press on Set start here the focus stays on that button: the keys that move the
+    // video still do. Space and Enter are the button's, and no letter gets out: e would close this)
+    else if (['ArrowLeft', 'ArrowRight', ',', '.'].includes(e.key) && e.target?.closest?.('button, a')) return;
     // keys typed in the panel are the panel's, not the player's shortcuts
     else if (!e.ctrlKey && !e.metaKey) e.stopPropagation();
   });
 
-  async function open() {
+  async function open(whole = false) {
     h24 = await useClock24();
     if (dead) return; // (the page was left meanwhile)
     $('units').value = units() === 'kmh' ? 'kmh' : 'mph';
     // the privacy choice is remembered in this browser (off at first)
     try { $('privacy').checked = localStorage.getItem('sentry-export-privacy') === '1'; } catch { /* off */ }
+    // (all of it when an export of this panel runs or is ready, or an error is to be read)
+    setSmall(!whole && smallScreen() && !job && $('err').hidden);
     el.hidden = false;
     settle(list());
     if (!start) {
@@ -800,10 +843,11 @@ export function createExportPanel({ vehicleId, clips, position, units = () => 'm
       note('');
       err('');
     }
-    await open();
+    // (its marks are set already: what is left is the Export button)
+    await open(true);
   }
   return {
-    open,
+    open: () => open(),
     openWith,
     close,
     toggle() { return el.hidden ? open() : close(); },

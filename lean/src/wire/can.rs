@@ -33,6 +33,17 @@ fn camera_of(rel: &str) -> Option<String> {
     stem.get(20..).map(String::from)
 }
 
+/// A clip's records as the Viewer reads them: kept in data/telemetry, one read for everyone who
+/// asks at once, and in its line of reads. None when it gives none (busy, not readable, or a clip
+/// without records): the caller then reads the clip itself, so a busy line is never "no data".
+fn kept_telemetry(t: &crate::viewer::telemetry_api::Telemetry, real: &Path) -> Option<Value> {
+    // (the Viewer's key is of the real path; a drive's clips come by the vehicle's folder as set)
+    let real = std::fs::canonicalize(real).ok()?;
+    let (_, body) = t.for_file(&real, "can").ok()?;
+    let v: Value = serde_json::from_slice(&body).ok()?;
+    v["frames"].as_array().is_some_and(|f| !f.is_empty()).then_some(v)
+}
+
 impl CanCtx for CoreCan {
     fn data_dir(&self) -> PathBuf {
         self.state.config.data.clone()
@@ -126,6 +137,9 @@ impl CanCtx for CoreCan {
         }
     }
     fn telemetry(&self, real: &Path) -> Result<Value, String> {
+        if let Some(v) = crate::viewer::get().and_then(|v| kept_telemetry(&v.telemetry, real)) {
+            return Ok(v);
+        }
         let size = std::fs::metadata(real).map_err(|e| e.to_string())?.len();
         let frames = crate::telemetry::read_records(real, size).map_err(|_| "unreadable".to_string())?;
         Ok(serde_json::json!({ "frames": frames.iter().map(|(t, b)| serde_json::json!([crate::can::json::n(*t), crate::can::trust::base64(b)])).collect::<Vec<_>>() }))
@@ -343,4 +357,54 @@ pub async fn serve_upload(can: Arc<Can>, req: axum::http::Request<axum::body::Bo
     })
     .await
     .unwrap_or_else(|_| internal())
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+    use crate::viewer::telemetry_api::{body_of, Limiter, Telemetry};
+    use crate::viewer::testkit::{clip, drive, tmp};
+
+    #[test]
+    fn a_clips_records_come_from_the_viewers_cache() {
+        let dir = tmp("can-telemetry");
+        let t = Telemetry::new(dir.join("cache"), Limiter::new(|| 1));
+        let file = dir.join("footage/2026-12-12_20-00-00-front.mp4");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        drive(&file, &[10.0, 11.0], 41.0, -87.0);
+        // the same frames as a read of the clip itself
+        let size = std::fs::metadata(&file).unwrap().len();
+        let direct = crate::telemetry::read_records(&file, size).unwrap();
+        let want: Vec<Value> = direct.iter().map(|(t, b)| serde_json::json!([crate::can::json::n(*t), crate::can::trust::base64(b)])).collect();
+        assert!(!want.is_empty());
+        assert_eq!(kept_telemetry(&t, &file).unwrap()["frames"], Value::Array(want));
+        // kept: what is in the cache is answered, also for a path through a link
+        let real = std::fs::canonicalize(&file).unwrap();
+        let (_, key) = t.identity(&real).unwrap();
+        std::fs::write(dir.join(format!("cache/{key}.json")), body_of(&[(5.0, vec![1])])).unwrap();
+        std::os::unix::fs::symlink(dir.join("footage"), dir.join("link")).unwrap();
+        for p in [file.clone(), dir.join("link/2026-12-12_20-00-00-front.mp4")] {
+            assert_eq!(kept_telemetry(&t, &p).unwrap()["frames"], serde_json::json!([[5, "AQ=="]]));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_busy_line_or_a_clip_without_records_leaves_the_clip_to_a_read_of_its_own() {
+        let dir = tmp("can-telemetry-busy");
+        let limit = Limiter::new(|| 1);
+        let mut t = Telemetry::new(dir.join("cache"), limit.clone());
+        t.line_wait = std::time::Duration::from_millis(30);
+        let file = dir.join("2026-12-12_20-00-00-front.mp4");
+        drive(&file, &[10.0], 41.0, -87.0);
+        let held = limit.take();
+        assert!(kept_telemetry(&t, &file).is_none());
+        drop(held);
+        assert!(kept_telemetry(&t, &file).is_some());
+        let bare = dir.join("2026-12-12_20-01-00-front.mp4");
+        clip(&bare, 4, &[None; 8], 4);
+        assert!(kept_telemetry(&t, &bare).is_none());
+        assert!(kept_telemetry(&t, &dir.join("gone-front.mp4")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

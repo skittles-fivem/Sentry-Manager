@@ -189,6 +189,9 @@ async function frameWith(page, selector) {
 /** Presses the Viewer's Play button; whether there was one to press. */
 async function press(page) {
   for (const f of page.frames()) {
+    // (a day opened again offers the spot it was left at: that bar may lie over the buttons)
+    const no = f.locator('.sentry-x-resume [data-no]').first();
+    if (await no.isVisible().catch(() => false)) await no.click({ timeout: 2000 }).catch(() => {});
     const b = f.locator(PLAY).first();
     if (await b.isVisible().catch(() => false) && await b.isEnabled().catch(() => false)) { await b.click({ timeout: 2000 }).catch(() => {}); return true; }
   }

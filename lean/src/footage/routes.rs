@@ -609,7 +609,7 @@ pub fn handle(app: &Arc<App>, who: &Caller, method: &str, seg: &[&str], query: &
             let Some(real) = crate::media::resolve_inside(&abs.to_string_lossy(), &roots) else { return fail(Fail::new(404, "No thumbnail")) };
             Some(Ok(Reply::Thumbnail { file: real, clip: kind == "clip" }))
         }
-        ("GET", ["bin"]) => ok(json!({ "items": tri!(bin::list(app, qv("vehicle"))) })),
+        ("GET", ["bin"]) => ok(json!({ "items": tri!(bin::list(app, qv("vehicle"), qv("brief") == Some("1"))) })),
         ("POST", ["bin", item, "restore"]) => {
             // (told also when it failed: files can be back while the list could not be written)
             let out = bin::restore(app, item);

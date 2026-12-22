@@ -8,7 +8,7 @@ use super::json::{self, n};
 use super::sync::{clip_duration, estimate_clip, solve_drive_late, telemetry_frames, DriveClip, Estimate, Frame, Series, SEARCH_MS, SYNC_FORMAT};
 use indexmap::IndexMap;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -47,24 +47,27 @@ struct Spans {
     generation: u64,
     zone: String,
     list: Vec<RecSpan>,
+    /// each front clip, and the first recording that lists it
+    fronts: HashMap<String, Arc<str>>,
 }
 impl Spans {
     fn of(v: &Car, scan: &Scan) -> Spans {
         let cams = CanSync::cams(scan);
-        let mut first: HashMap<&str, &str> = HashMap::new();
-        for r in &scan.recordings {
-            for x in &r.clip_rels {
-                first.entry(x.as_str()).or_insert(r.id.as_str());
-            }
-        }
+        let mut first: HashMap<String, Arc<str>> = HashMap::new();
         let mut list = Vec::new();
         for rec in &scan.recordings {
             let fronts = CanSync::fronts_of(v, &rec.clip_rels, &cams);
             let (Some(a), Some(z)) = (fronts.first(), fronts.last()) else { continue };
-            let id = first.get(a.rel.as_str()).copied().unwrap_or(rec.id.as_str());
+            // (whether a clip is a front clip does not depend on the recording: the first one
+            // here is the first of all that lists it)
+            let own: Arc<str> = Arc::from(rec.id.as_str());
+            for f in &fronts {
+                first.entry(f.rel.clone()).or_insert_with(|| own.clone());
+            }
+            let id = first.get(a.rel.as_str()).unwrap_or(&own);
             list.push(RecSpan { rel: a.rel.clone(), id: id.to_string(), first: a.start, last: z.start });
         }
-        Spans { generation: scan.generation, zone: v.timezone.clone(), list }
+        Spans { generation: scan.generation, zone: v.timezone.clone(), list, fronts: first }
     }
     /// The recordings with a front clip at or around from..to.
     fn over(&self, from: f64, to: f64) -> impl Iterator<Item = &RecSpan> {
@@ -79,6 +82,8 @@ pub struct CanSync {
     pub keys_for: Box<dyn Fn(&str) -> Vec<String> + Send + Sync>,
     pub idle: Box<dyn Fn() -> bool + Send + Sync>,
     pub pause_ms: u64,
+    /// how long stamps moved to converted clips wait to be written together (see `save_later`)
+    pub save_later_ms: u64,
     stores: Mutex<HashMap<String, Value>>,
     todo: Mutex<IndexMap<String, (String, String)>>,
     running: Mutex<bool>,
@@ -89,6 +94,10 @@ pub struct CanSync {
     passes: Mutex<HashMap<(String, PathBuf), f64>>,
     /// each car's recordings (see `spans_of`)
     spans: Mutex<HashMap<String, Arc<Spans>>>,
+    /// the stores changed by `clip_replaced` and not written yet
+    unsaved: Mutex<HashSet<String>>,
+    /// one store is written at a time: a write never puts an older one back
+    saving: Mutex<()>,
 }
 
 fn front_of(real: &Path) -> PathBuf {
@@ -103,9 +112,13 @@ fn front_of(real: &Path) -> PathBuf {
     real.to_path_buf()
 }
 
+fn stamp(size: u64, mtime_ms: f64) -> String {
+    format!("{}/{}", size, json::num_str(json::round(mtime_ms)))
+}
+
 fn stamp_of(p: &Path) -> Option<String> {
     let st = std::fs::metadata(p).ok()?;
-    Some(format!("{}/{}", st.len(), json::num_str(json::round(super::util::mtime_ms(&st)))))
+    Some(stamp(st.len(), super::util::mtime_ms(&st)))
 }
 
 fn late_ms(late: Option<u32>) -> f64 {
@@ -125,7 +138,7 @@ fn relative(root: &Path, p: &Path) -> Option<String> {
 
 impl CanSync {
     pub fn new(dir: PathBuf, ctx: Arc<dyn CanCtx>, series: SeriesFn, keys_for: Box<dyn Fn(&str) -> Vec<String> + Send + Sync>) -> CanSync {
-        CanSync { dir, ctx, series, keys_for, idle: Box::new(|| true), pause_ms: 200, stores: Mutex::new(HashMap::new()), todo: Mutex::new(IndexMap::new()), running: Mutex::new(false), cv: Condvar::new(), status: Mutex::new((false, 0, 0, None)), passes: Mutex::new(HashMap::new()), spans: Mutex::new(HashMap::new()) }
+        CanSync { dir, ctx, series, keys_for, idle: Box::new(|| true), pause_ms: 200, save_later_ms: 20_000, stores: Mutex::new(HashMap::new()), todo: Mutex::new(IndexMap::new()), running: Mutex::new(false), cv: Condvar::new(), status: Mutex::new((false, 0, 0, None)), passes: Mutex::new(HashMap::new()), spans: Mutex::new(HashMap::new()), unsaved: Mutex::new(HashSet::new()), saving: Mutex::new(()) }
     }
 
     fn file_of(&self, key: &str) -> PathBuf {
@@ -142,10 +155,84 @@ impl CanSync {
         f(s.get_mut(key).unwrap())
     }
     fn save(&self, key: &str) {
+        let _one = self.saving.lock().unwrap();
         let text = self.with_store(key, |d| json::stringify(d));
         let _ = std::fs::create_dir_all(self.dir.join(key));
         if let Err(e) = super::format::write_synced(&self.file_of(key), text.as_bytes()) {
             self.ctx.log("warn", &format!("CAN sync: {}", e));
+        }
+    }
+
+    /// Write a store a little later, together with what changes until then: a conversion replaces
+    /// clip after clip, and each write is the whole file. A stop before it only means those clips
+    /// are matched again.
+    fn save_later(self: &Arc<Self>, key: &str) {
+        {
+            let mut u = self.unsaved.lock().unwrap();
+            let first = u.is_empty();
+            u.insert(key.to_string());
+            if !first {
+                return;
+            }
+        }
+        let me = Arc::downgrade(self);
+        let wait = std::time::Duration::from_millis(self.save_later_ms);
+        let started = std::thread::Builder::new().name("can-sync-save".into()).spawn(move || {
+            std::thread::sleep(wait);
+            if let Some(me) = me.upgrade() {
+                me.save_waiting();
+            }
+        });
+        if started.is_err() {
+            self.save_waiting();
+        }
+    }
+    fn save_waiting(&self) {
+        let keys = std::mem::take(&mut *self.unsaved.lock().unwrap());
+        for key in &keys {
+            self.save(key);
+        }
+    }
+
+    /// The converter saved a clip in the place of its original: the original's match is kept for
+    /// it, so neither the clip nor its drive is read and matched again. `path`: the clip's file;
+    /// `old_size`, `old_mtime_ms`: the original as it was encoded (stat's mtimeMs); `new_size`:
+    /// the converted file's. `exact_times`: every shown frame was verified to be within 1 ms of
+    /// the original's time (a match is kept to less than a millisecond, so "in the same second"
+    /// is not enough). Anything not as told leaves the clip to be matched like a new one. Reads
+    /// the share a little: call it off the converter's own thread.
+    pub fn clip_replaced(self: &Arc<Self>, path: &Path, old_size: u64, old_mtime_ms: f64, new_size: u64, exact_times: bool) {
+        // (only front clips have a match of their own)
+        if !exact_times || front_of(path).as_path() != path {
+            return;
+        }
+        let Ok(md) = std::fs::metadata(path) else { return };
+        if !md.is_file() || md.len() != new_size {
+            return;
+        }
+        let was = stamp(old_size, old_mtime_ms);
+        let now = stamp(new_size, super::util::mtime_ms(&md));
+        let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        for v in self.ctx.vehicles() {
+            let Some(root) = &v.root else { continue };
+            let Some(rel) = Self::rel_of(&v, path).or_else(|| Self::rel_of(&v, &real)) else { continue };
+            let keys = (self.keys_for)(&v.id);
+            if keys.is_empty() {
+                continue;
+            }
+            let at = root.join(rel).to_string_lossy().into_owned();
+            let key = Self::store_key(&keys);
+            let moved = self.with_store(&key, |d| {
+                let Some(e) = d["clips"].get_mut(&at) else { return false };
+                if e.get("stamp").and_then(|x| x.as_str()) != Some(was.as_str()) {
+                    return false;
+                }
+                e["stamp"] = json!(now);
+                true
+            });
+            if moved {
+                self.save_later(&key);
+            }
         }
     }
 
@@ -296,7 +383,7 @@ impl CanSync {
         if est.failed {
             return Some(sync);
         }
-        let rec = rel.as_ref().and_then(|r| self.recording_of(v, r)).map(|x| x.0);
+        let rec = rel.as_ref().and_then(|r| self.recording_id(v, r));
         let mut entry = json!({ "stamp": stamp, "keys": tag, "start": n(start), "end": n(from + if est.dur != 0.0 { est.dur } else { 60_000.0 }), "rec": rec, "drive": !est.has_can, "sync": sync.clone() });
         if let Some(l) = late {
             entry["late"] = json!(l);
@@ -312,9 +399,18 @@ impl CanSync {
     }
 
     fn queue(self: &Arc<Self>, v: &Car, rel: &str) {
-        let Some(scan) = self.ctx.scan_of(&v.id) else { return };
-        let Some(rec) = scan.recordings.iter().find(|r| r.clip_rels.iter().any(|x| x == rel)) else { return };
-        self.enqueue(v, rel, &rec.id);
+        let Some(id) = self.recording_id(v, rel) else { return };
+        self.enqueue(v, rel, &id);
+    }
+
+    /// The first recording that lists a clip. A front clip's is kept with the car's spans; any
+    /// other clip is looked for in the scan itself, a copy of the car's whole file list.
+    fn recording_id(&self, v: &Car, rel: &str) -> Option<String> {
+        if let Some(id) = self.spans_of(v).and_then(|s| s.fronts.get(rel).cloned()) {
+            return Some(id.to_string());
+        }
+        let scan = self.ctx.scan_of(&v.id)?;
+        scan.recordings.into_iter().find(|r| r.clip_rels.iter().any(|x| x == rel)).map(|r| r.id)
     }
 
     fn enqueue(self: &Arc<Self>, v: &Car, rel: &str, rec_id: &str) {
@@ -425,8 +521,8 @@ impl CanSync {
     }
 
     /// The car's recordings, worked out once per scan result (its generation) and time zone:
-    /// `indexed` asks for each log, up to hundreds in a row, and the scan is a copy of the car's
-    /// whole file list.
+    /// `indexed` asks for each log, up to hundreds in a row, and a clip's page for each clip not
+    /// matched with its drive yet, and the scan is a copy of the car's whole file list.
     fn spans_of(&self, v: &Car) -> Option<Arc<Spans>> {
         v.root.as_ref()?;
         let generation = self.ctx.scan_generation(&v.id)?;
@@ -570,10 +666,13 @@ mod span_tests {
     }
 
     fn sync() -> (Arc<CanSync>, Arc<Counted>) {
+        sync_of(vec!["abcdef123456".to_string()])
+    }
+    fn sync_of(keys: Vec<String>) -> (Arc<CanSync>, Arc<Counted>) {
         let ctx = Arc::new(Counted { scan: Mutex::new(catalogue()), generation: AtomicU64::new(1), zone: Mutex::new("America/Chicago".into()), copies: AtomicUsize::new(0) });
         // (a folder with no sync.json of its own: nothing is forgotten, so nothing is written)
         let dir = std::env::temp_dir().join(format!("can-sync-spans-none-{}", std::process::id()));
-        (Arc::new(CanSync::new(dir, ctx.clone(), Box::new(|_, _, _| IndexMap::new()), Box::new(|_| vec!["abcdef123456".to_string()]))), ctx)
+        (Arc::new(CanSync::new(dir, ctx.clone(), Box::new(|_, _, _| IndexMap::new()), Box::new(move |_| keys.clone()))), ctx)
     }
 
     #[test]
@@ -591,6 +690,30 @@ mod span_tests {
         *ctx.zone.lock().unwrap() = "Europe/Berlin".into();
         hundred();
         assert_eq!(copies(), 3);
+    }
+
+    #[test]
+    fn clips_asked_for_again_and_again_copy_the_scan_once() {
+        // (no CAN keys: the background has nothing to do, so every copy is one of the asking)
+        let (sync, ctx) = sync_of(Vec::new());
+        let car = ctx.vehicles().remove(0);
+        let copies = || ctx.copies.load(Ordering::SeqCst);
+        let scan = catalogue();
+        let front = scan.recordings[1].clip_rels[0].clone();
+        (0..100).for_each(|_| sync.queue(&car, &front));
+        assert_eq!(copies(), 1);
+        ctx.generation.fetch_add(1, Ordering::SeqCst);
+        (0..100).for_each(|_| sync.queue(&car, &front));
+        assert_eq!(copies(), 2);
+        // every clip gets the first recording that lists it, whether or not it is a front clip
+        for rel in scan.recordings.iter().flat_map(|r| &r.clip_rels) {
+            let walk = scan.recordings.iter().find(|r| r.clip_rels.contains(rel)).map(|r| r.id.clone());
+            assert!(walk.is_some());
+            assert_eq!(sync.recording_id(&car, rel), walk, "{rel}");
+        }
+        assert_eq!(sync.recording_id(&car, &front).as_deref(), Some("twice"));
+        assert_eq!(sync.recording_id(&car, "RecentClips/2026-11-01/2026-11-01_05-00-00-front.mp4"), None);
+        sync.settled();
     }
 
     #[test]
@@ -801,6 +924,72 @@ mod late_tests {
         ask(&sync, &ctx, NEXT);
         sync.settled();
         assert_eq!(ctx.reads.load(Ordering::SeqCst), reads, "made again once");
+        let _ = std::fs::remove_dir_all(&ctx.root);
+    }
+
+    /// Converts LATE in place (`text`: its new bytes); its size and time before, and its new size.
+    fn convert(ctx: &Drive, text: &str) -> (u64, f64, u64) {
+        let clip = ctx.root.join(LATE);
+        let md = std::fs::metadata(&clip).unwrap();
+        std::fs::write(&clip, text).unwrap();
+        (md.len(), super::super::util::mtime_ms(&md), text.len() as u64)
+    }
+
+    #[test]
+    fn a_clip_converted_in_place_keeps_its_match_only_when_its_times_are_exact() {
+        let (sync, ctx) = drive(None, named(LATE) + 400.0);
+        let clip = ctx.root.join(LATE);
+        ask(&sync, &ctx, LATE);
+        sync.settled();
+        let before = kept(&sync, &ctx, LATE);
+        assert_eq!(before["drive"], json!(true));
+        let reads = || ctx.reads.load(Ordering::SeqCst);
+        let had = reads();
+        let (size, mtime, new) = convert(&ctx, "smaller");
+        // not exact, or not the original the match was made from, or not the file told of
+        sync.clip_replaced(&clip, size, mtime, new, false);
+        sync.clip_replaced(&clip, size + 1, mtime, new, true);
+        sync.clip_replaced(&clip, size, mtime + 1000.0, new, true);
+        sync.clip_replaced(&clip, size, mtime, new + 1, true);
+        assert_eq!(kept(&sync, &ctx, LATE), before);
+        assert!(sync.unsaved.lock().unwrap().is_empty());
+        // as told: the same match, with nothing read or queued
+        sync.clip_replaced(&clip, size, mtime, new, true);
+        let mut want = before.clone();
+        want["stamp"] = json!(stamp_of(&clip).unwrap());
+        assert_ne!(want, before);
+        assert_eq!(kept(&sync, &ctx, LATE), want);
+        assert!(near(ask(&sync, &ctx, LATE), 400.0));
+        sync.settled();
+        assert_eq!(reads(), had);
+        // converted again with other times: matched again
+        let (size, mtime, new) = convert(&ctx, "smaller still, other times");
+        sync.clip_replaced(&clip, size, mtime, new, false);
+        assert!(near(ask(&sync, &ctx, LATE), 400.0));
+        sync.settled();
+        assert!(reads() > had);
+        let _ = std::fs::remove_dir_all(&ctx.root);
+    }
+
+    #[test]
+    fn many_replaced_clips_are_written_together() {
+        let (sync, ctx) = drive(None, named(LATE) + 400.0);
+        let clip = ctx.root.join(LATE);
+        ask(&sync, &ctx, LATE);
+        sync.settled();
+        let file = sync.file_of(KEY);
+        let on_disk = || std::fs::read_to_string(&file).unwrap();
+        let before = on_disk();
+        for text in ["one", "two and", "three and more"] {
+            let (size, mtime, new) = convert(&ctx, text);
+            sync.clip_replaced(&clip, size, mtime, new, true);
+        }
+        let last = stamp_of(&clip).unwrap();
+        assert_eq!(kept(&sync, &ctx, LATE)["stamp"], json!(last));
+        assert_eq!(on_disk(), before, "written a while after the first, not for each");
+        assert_eq!(sync.unsaved.lock().unwrap().len(), 1);
+        sync.save_waiting();
+        assert!(on_disk().contains(&last));
         let _ = std::fs::remove_dir_all(&ctx.root);
     }
 

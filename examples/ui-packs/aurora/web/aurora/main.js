@@ -4,6 +4,7 @@
 import { $, $$, esc, icon, api, state, loadVehicles, loadNotes, setVehicle, on, emit, toast, store, infoDialog, motionOK, selecting, liveDraw, clockPref, hourOpts } from './core.js';
 import { createSky } from './sky.js';
 import { hiddenRoute } from '/web/hiddenTabs.js';
+import { comingBack } from '/web/footagePlace.js';
 
 // Each page's code is fetched the first time it is opened (the first page needs
 // only its own). What its window shows before then (the title bar: title,
@@ -241,8 +242,11 @@ async function render() {
 }
 
 window.addEventListener('hashchange', () => {
+  // (back from the Viewer, Footage goes to the hour or recording that was pressed; asked first,
+  // the page takes that place from the history when it is made)
+  const back = comingBack();
   render();
-  window.scrollTo({ top: 0, behavior: 'instant' });
+  if (!back) window.scrollTo({ top: 0, behavior: 'instant' });
 });
 
 // the title-bar vehicle pickers, wherever they are
@@ -339,7 +343,11 @@ function connect() {
   es.addEventListener('hello', () => {
     setLive(true);
     retry = 1000;
-    if (helloSeen) heard(ALL_TOPICS);
+    if (helloSeen) {
+      heard(ALL_TOPICS);
+      // (the server may be a newer one now: web/critical.js looks, and says when this page is the old one)
+      window.dispatchEvent(new Event('sentry-live-again'));
+    }
     helloSeen = true;
   });
   es.addEventListener('changed', async (e) => {
@@ -380,13 +388,14 @@ $('#signout').addEventListener('click', async () => {
 
 // ---------- the server's bars at the top of the page ----------
 // web/critical.js may show a red critical-update bar (fixed at the top) and an
-// amber startup-check bar (in the page, it scrolls away). The fixed top bar
-// moves down under them (--bars-top) instead of hiding behind them.
+// amber startup-check bar (in the page, it scrolls away), and after an update a
+// bar that offers a reload. The fixed top bar moves down under them (--bars-top)
+// instead of hiding behind them.
 let barsRaf = 0;
 function fitUnderBars() {
   barsRaf = 0;
   let y = 0;
-  for (const id of ['sentry-critical-update', 'sentry-health-bar']) {
+  for (const id of ['sentry-critical-update', 'sentry-health-bar', 'sentry-app-updated']) {
     const el = document.getElementById(id);
     if (el) y = Math.max(y, el.getBoundingClientRect().bottom);
   }

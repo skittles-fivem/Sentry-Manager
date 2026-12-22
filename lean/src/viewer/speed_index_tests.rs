@@ -437,6 +437,69 @@ fn a_pause_is_seen_before_the_next_clip_however_fast_the_reads() {
     assert_eq!(done(&idx), 40);
 }
 
+/// An index paced as the server's is, a clip at a time while a conversion runs.
+fn while_converting(car: &Car) -> Arc<SpeedIndex> {
+    let ctx = car.ctx.clone();
+    let pace = Arc::new(Pace::new(|| 4, move || ctx.busy(), crate::scanner::now_ms, crate::viewer::pace::SleepLag::start()));
+    SpeedIndex::new(car.data.join("speeds"), car.ctx.clone(), pace, 0, Limiter::new(|| 2))
+}
+
+#[test]
+fn while_a_conversion_runs_the_newest_days_are_indexed_and_the_rest_after_it() {
+    let car = Car::new("si-busy");
+    let rel = |d: u32, min: u32| format!("RecentClips/2026-10-{d:02}_10-{min:02}-00-front.mp4");
+    let film = |rel: &str| testkit::drive(&car.root.join(rel), &[5.0], 37.0, -122.0);
+    for d in 1..=10 {
+        film(&rel(d, 0));
+    }
+    car.scan();
+    car.ctx.converting.store(true, Ordering::SeqCst);
+    // the conversion works on this one: its file is left alone
+    car.ctx.in_hand.lock().unwrap().push(rel(9, 0));
+    let idx = while_converting(&car);
+    let read = || (1..=10).filter(|d| !idx.day("v1", &format!("2026-10-{d:02}")).is_empty()).collect::<Vec<u32>>();
+    run(&idx);
+    assert_eq!(read(), [4, 5, 6, 7, 8, 10], "the newest seven days, and the pass ends");
+    let s = idx.status();
+    assert_eq!((s["running"].clone(), s["total"].clone(), s["done"].clone(), s["last"].clone(), s.get("failed")), (json!(false), json!(7), json!(7), json!(6), None), "{s}");
+    assert!(idx.unfinished(), "the older days are still to come");
+    // a clip of a later scan, the conversion still at it
+    film(&rel(10, 1));
+    car.scan();
+    idx.scanned("v1");
+    idx.settled();
+    assert_eq!(idx.day("v1", "2026-10-10").len(), 2);
+    assert_eq!(read(), [4, 5, 6, 7, 8, 10]);
+    // it ended: all the others
+    car.ctx.converting.store(false, Ordering::SeqCst);
+    run(&idx);
+    assert_eq!(read(), (1..=10).collect::<Vec<u32>>());
+    assert!(!idx.unfinished());
+}
+
+#[test]
+fn a_conversion_that_starts_during_a_pass_holds_the_older_days_back() {
+    let car = Car::new("si-busy-later");
+    for d in 1..=10 {
+        for min in 0..4 {
+            testkit::drive(&car.root.join(format!("RecentClips/2026-10-{d:02}_10-{min:02}-00-front.mp4")), &[5.0], 37.0, -122.0);
+        }
+    }
+    car.scan();
+    let ctx = car.ctx.clone();
+    let pace = Arc::new(Pace::new(|| 1, move || ctx.busy(), crate::scanner::now_ms, crate::viewer::pace::SleepLag::start()));
+    let idx = SpeedIndex::new(car.data.join("speeds"), car.ctx.clone(), pace, 30, Limiter::new(|| 2));
+    idx.kick();
+    while idx.status()["done"].as_u64().unwrap() < 2 {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    car.ctx.converting.store(true, Ordering::SeqCst);
+    idx.settled();
+    let s = idx.status();
+    assert_eq!((s["done"].clone(), s["total"].clone()), (json!(28), json!(28)), "seven days of four clips: {s}");
+    assert!(idx.day("v1", "2026-10-03").is_empty() && idx.day("v1", "2026-10-04").len() == 4);
+}
+
 #[test]
 fn a_reader_resting_after_its_clip_is_in_use() {
     let mut s = Started::new(Duration::from_millis(150));

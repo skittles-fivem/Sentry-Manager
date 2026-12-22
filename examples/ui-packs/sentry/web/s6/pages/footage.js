@@ -1,6 +1,7 @@
 import { icon } from '../icons.js';
 import { ownedRender, scope } from '../core.js';
-import { api, esc, act, sheet } from '../core.js';
+import { api, esc, act, sheet, api as send, toast as say } from '../core.js';
+import { firstScan, FIRST_SCAN, FIRST_SCAN_MORE, shareTrouble } from '../status.js';
 import {
   dayKey,
   carNow,
@@ -15,12 +16,21 @@ import {
 } from '../format.js';
 import { createSelection, longPress, changeScope } from '../selection.js';
 import { open as datepicker } from './datepicker.js';
-import { missingText, CAME_LATER, laterText } from '/web/cleanupNotes.js';
-import { ofOneDay, leftText, crossingHtml, runsOnText, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP } from '/web/footageDays.js';
+import { missingText, CAME_LATER, laterText, SPACE_LATER } from '/web/cleanupNotes.js';
+import { ofOneDay, leftText, crossingHtml, runsOnText, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP, undoMove, UNDO_MS } from '/web/footageDays.js';
 import { addHoursCss, dayView, hoursHtml, viewSwitchHtml, wireHours } from '/web/dayHours.js';
 const HOUR_TAG = { sentry: 'category-Sentry', saved: 'category-Saved' };
 const RUNS_ON =
   'It runs on past midnight into the next day, so it stays. Select the recording itself to move it.';
+// Undo restores the recordings one by one: more than this many are left to the Recycle Bin page
+const UNDO_MOST = 50;
+const OPEN_BIN = {
+  label: 'Open Recycle Bin',
+  ms: UNDO_MS,
+  run: () => {
+    location.hash = '#/bin';
+  },
+};
 /** The day a recording's last clip is of (its own day when the end is not known). */
 export function lastDay(r) {
   const end = String(r.end || '').slice(0, 10);
@@ -96,7 +106,10 @@ async function renderPage(el, ctx) {
     if (range.from && range.from === range.to) f.expanded.add(range.from);
   };
   if (query.has('from') || query.has('to')) {
+    // (a day asked for by a link shows all of it: a filter left from before could hide it)
     pickDays({
+      category: 'all',
+      prot: '',
       from: query.get('from') || '',
       to: query.get('to') || '',
     });
@@ -228,6 +241,7 @@ async function renderPage(el, ctx) {
     const active = () => valid() && !controller.signal.aborted && stamp === scopeToken();
     return {
       ids: selected.map((r) => r.id),
+      recs: selected,
       continuing,
       later: stays.size,
       active,
@@ -256,6 +270,7 @@ async function renderPage(el, ctx) {
     await draw();
   }
   async function move(ids, day, through = false, explicit = false) {
+    const car = v.id;
     const flow = await targets(ids, day, through, explicit || !!day, true);
     if (!flow?.active()) return;
     // the day's minutes in drives that run past midnight: counted by the server, moved only when
@@ -294,7 +309,7 @@ async function renderPage(el, ctx) {
     }
     const yes = await confirmDialog({
       title: through ? 'Move this day and older?' : 'Move to Recycle Bin?',
-      body: `<p>${preview.recordings ? `${plural(flow.ids.length, 'selected recording')} submitted; ${plural(preview.recordings, 'recording')} move to the Recycle Bin. ` : ''}Protected recordings stay.${runsOnText({ continuing: flow.continuing, crossing })}${laterText(flow.later)} You can restore the footage until you empty the bin, or until your cleanup rule does if it is set to.</p>${crossingHtml({ recordings: preview.recordings, crossing: crossing && { ...crossing, can: null } }, through, size)}${can ? `<label><input type="checkbox" name="withCan" ${can.skip ? 'disabled' : ''}> Also delete its CAN data (${Number(can.logs || 0).toLocaleString()} logs)</label><p class="danger">${can.skip ? esc(can.skip) : 'CAN data is permanently deleted now. It does not come back if you restore the footage.'}</p>` : ''}`,
+      body: `<p>${preview.recordings ? `${plural(flow.ids.length, 'selected recording')} submitted; ${plural(preview.recordings, 'recording')} move to the Recycle Bin. ` : ''}Protected recordings stay.${runsOnText({ continuing: flow.continuing, crossing })}${laterText(flow.later)} You can restore the footage until you empty the bin, or until your cleanup rule does if it is set to. ${SPACE_LATER}</p>${crossingHtml({ recordings: preview.recordings, crossing: crossing && { ...crossing, can: null } }, through, size)}${can ? `<label><input type="checkbox" name="withCan" ${can.skip ? 'disabled' : ''}> Also delete its CAN data (${Number(can.logs || 0).toLocaleString()} logs)</label><p class="danger">${can.skip ? esc(can.skip) : 'CAN data is permanently deleted now. It does not come back if you restore the footage.'}</p>` : ''}`,
       ok: 'Move to Recycle Bin',
       danger: true,
       signal: flow.signal,
@@ -307,7 +322,11 @@ async function renderPage(el, ctx) {
     if (!preview.recordings) {
       if (!withCrossing) return;
       const part = await api(base + '/trash-days', { body: ofDay, signal: flow.signal });
-      toast(`Moving ${movingText(part, size)} to the Recycle Bin. Activity shows the progress.`);
+      toast(
+        `Moving ${movingText(part, size)} to the Recycle Bin. Activity shows the progress. ${SPACE_LATER}`,
+        false,
+        OPEN_BIN,
+      );
       return;
     }
     const out = await api(base + '/trash', {
@@ -320,9 +339,28 @@ async function renderPage(el, ctx) {
     f.selection.clear();
     f.dayRecs.clear();
     f.dayHours.clear();
+    const moved = out.moved || [];
+    // (what the server still moves as a job cannot be taken back here)
+    const undo = moved.length > 0 && moved.length <= UNDO_MOST && !part;
     toast(
-      `${part ? `Moving ${movingText(part, size)} too. ` : ''}${plural(out.moved?.length, 'recording')} moved to the Recycle Bin.${out.skipped?.length ? ' ' + out.skipped.length + ' skipped.' : ''}${out.can?.skip ? ' CAN data was not deleted: ' + out.can.skip : out.can ? ' ' + out.can.removed + ' CAN logs permanently deleted.' : ''}`,
+      `${part ? `Moving ${movingText(part, size)} too. ` : ''}${plural(out.moved?.length, 'recording')} moved to the Recycle Bin.${out.skipped?.length ? ' ' + out.skipped.length + ' skipped.' : ''}${out.can?.skip ? ' CAN data was not deleted: ' + out.can.skip : out.can ? ' ' + out.can.removed + ' CAN logs permanently deleted.' : ''}${undo && out.can?.removed ? ' Undo brings back only the footage.' : ''}${moved.length || part ? ' ' + SPACE_LATER : ''}`,
+      false,
+      undo
+        ? { label: 'Undo', ms: UNDO_MS, run: () => putBack(car, flow.recs, moved) }
+        : moved.length || part
+          ? OPEN_BIN
+          : null,
     );
+    await draw();
+  }
+  // (Undo works after this page was left too: so not by the page's own scope)
+  async function putBack(car, recs, moved) {
+    const back = await undoMove(car, recs, moved, send);
+    if (!back) return;
+    say(back.text, !back.ok);
+    if (!valid()) return;
+    f.dayRecs.clear();
+    f.dayHours.clear();
     await draw();
   }
   async function details(rec) {
@@ -378,6 +416,15 @@ async function renderPage(el, ctx) {
       one = ofOneDay(recs).list;
     return (one.length ? one : recs).map((r) => r.id);
   }
+  /** Why no day is shown, as plain text. */
+  function noDays(d) {
+    if (d.error && !driveGone(d.error)) return d.error;
+    if (firstScan(v)) return `${FIRST_SCAN} ${FIRST_SCAN_MORE}`;
+    if (!v.inventory) return v.scanError || 'The footage has not been read yet.';
+    return f.category !== 'all' || f.prot || f.from || f.to
+      ? 'No footage matches these filters.'
+      : 'No footage has been found yet.';
+  }
   // The days as last read, and what was asked for them. keep: only the selection or an open row
   // changed, so they are drawn again as they are (a read on its way empties this: it is never lost).
   let daysRead = null;
@@ -397,14 +444,20 @@ async function renderPage(el, ctx) {
       f.offset = lastOffset;
       return draw();
     }
-    for (const day of d.days) {
-      if (f.expanded.has(day.day) && byHour(day.day)) await hours(day.day);
-      else if (f.expanded.has(day.day) || f.selecting) await records(day.day);
+    // (a few days at a time: one after another, 30 of them kept the page waiting)
+    for (let i = 0; i < d.days.length; i += 6) {
+      if (!valid() || ticket !== drawSeq) return;
+      await Promise.all(
+        d.days.slice(i, i + 6).map(({ day }) => {
+          if (f.expanded.has(day) && byHour(day)) return hours(day);
+          return f.expanded.has(day) || f.selecting ? records(day) : null;
+        }),
+      );
     }
     if (!valid() || ticket !== drawSeq) return;
     const pager = () =>
       `<div class="row pager"><span class="grow">Days ${(d.total ? f.offset + 1 : 0).toLocaleString()}–${Math.min(f.offset + 30, d.total).toLocaleString()} of ${d.total.toLocaleString()}</span><button data-prev ${f.offset === 0 ? 'disabled' : ''} aria-label="Previous days">‹</button><button data-next ${f.offset + 30 >= d.total ? 'disabled' : ''} aria-label="Next days">›</button></div>`;
-    el.innerHTML = `${!v.share?.healthy ? `<div class="card bad">Can't reach your footage share. ${esc(v.share?.lastError || '')}</div>` : ''}<div class="toolbar footage-actions"><a class="index-pill index-desktop" data-index href="#/activity" hidden></a><div class="grow"></div><a class="trips-link" href="#/drives">Trips & map</a>${f.selecting ? `<button data-all>Select all</button><b class="selected-count">${f.selection.count().toLocaleString()} selected</b>` : ''}${admin ? `<button data-select>${f.selecting ? 'Done' : 'Select'}</button>` : ''}</div><div class="toolbar footage-filters"><div class="segments">${['all', 'Recent', 'Sentry', 'Saved', ...(v.inventory?.byCategory?.Other ? ['Other'] : [])].map((k) => `<button data-category="${k}" class="${f.category === k ? 'active' : ''}">${k === 'all' ? 'All' : k === 'Recent' ? 'Driving' : k} <small>${Number(k === 'all' ? v.inventory?.recordings || 0 : v.inventory?.byCategory?.[k]?.recordings || 0).toLocaleString()}</small></button>`).join('')}</div><button data-date>${f.from || f.to ? esc((f.from ? dayLabel(f.from) : 'Any start') + ' – ' + (f.to ? dayLabel(f.to) : 'Any end')) : 'Any date'}</button><select data-prot aria-label="Protected" title="${esc(PROTECTED_HELP)}">${protectedOptions(f.prot)}</select>${f.from || f.to ? '<button data-clear-date aria-label="Clear date range">×</button>' : ''}${pager()}</div><a class="index-pill index-phone" data-index href="#/activity" hidden></a>${driveGone(d.error) ? `<div class="card bad">${esc(d.error)}${admin ? ` <button data-drive-gone>${DRIVE_GONE.button}</button>` : ''}</div>` : ''}${d.days.length ? '' : `<div class="empty">${d.error && !driveGone(d.error) ? esc(d.error) : 'No footage matches these filters.'}</div>`}${d.days
+    el.innerHTML = `${!v.share?.healthy ? `<div class="card bad">Can't reach your footage share. ${esc(shareTrouble(v.share))}</div>` : ''}<div class="toolbar footage-actions"><a class="index-pill index-desktop" data-index href="#/activity" hidden></a><div class="grow"></div><a class="trips-link" href="#/drives">Trips & map</a>${f.selecting ? `<button data-all>Select all</button><b class="selected-count">${f.selection.count().toLocaleString()} selected</b>` : ''}${admin ? `<button data-select>${f.selecting ? 'Done' : 'Select'}</button>` : ''}</div><div class="toolbar footage-filters"><div class="segments">${['all', 'Recent', 'Sentry', 'Saved', ...(v.inventory?.byCategory?.Other ? ['Other'] : [])].map((k) => `<button data-category="${k}" class="${f.category === k ? 'active' : ''}">${k === 'all' ? 'All' : k === 'Recent' ? 'Driving' : k} <small>${Number(k === 'all' ? v.inventory?.recordings || 0 : v.inventory?.byCategory?.[k]?.recordings || 0).toLocaleString()}</small></button>`).join('')}</div><button data-date>${f.from || f.to ? esc((f.from ? dayLabel(f.from) : 'Any start') + ' – ' + (f.to ? dayLabel(f.to) : 'Any end')) : 'Any date'}</button><select data-prot aria-label="Protected" title="${esc(PROTECTED_HELP)}">${protectedOptions(f.prot)}</select>${f.from || f.to ? '<button data-clear-date aria-label="Clear date range">×</button>' : ''}${pager()}</div><a class="index-pill index-phone" data-index href="#/activity" hidden></a>${driveGone(d.error) ? `<div class="card bad">${esc(d.error)}${admin ? ` <button data-drive-gone>${DRIVE_GONE.button}</button>` : ''}</div>` : ''}${d.days.length ? '' : `<div class="empty">${esc(noDays(d))}</div>`}${d.days
       .map((day) => {
         const recs = f.dayRecs.get(day.day) || [],
           selected = f.selection.dayState(dayIds(day.day)),

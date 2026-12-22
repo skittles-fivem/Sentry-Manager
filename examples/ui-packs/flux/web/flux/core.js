@@ -95,17 +95,37 @@ export const dayTitle = (day) => {
 };
 
 // ---------- toasts ----------
-export function toast(msg, kind = 'ok') {
+/** A short message. action: { label, run } puts a button in it (Undo), and it stays 10 s then
+ *  (UNDO_MS in web/footageDays.js), or for as long as the button has the pointer or the keyboard. */
+export function toast(msg, kind = 'ok', action = null) {
   const box = $('#toasts');
   const el = document.createElement('div');
   el.className = `toast ${kind}`;
   el.innerHTML = `${icon(kind === 'bad' ? 'alert' : 'check')}<span></span>`;
   el.querySelector('span').textContent = msg;
-  box.append(el);
-  setTimeout(() => {
+  let timer = 0;
+  const close = () => {
     el.classList.add('out');
     setTimeout(() => el.remove(), 300);
-  }, kind === 'bad' ? 8000 : 4200);
+  };
+  const end = () => {
+    if (action && el.matches(':hover, :focus-within')) timer = setTimeout(end, 1000); else close();
+  };
+  if (action) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn sm';
+    b.textContent = action.label;
+    b.onclick = () => {
+      b.disabled = true; // (once)
+      clearTimeout(timer);
+      close();
+      Promise.resolve().then(action.run).catch((err) => toast(err?.message || String(err), 'bad'));
+    };
+    el.append(b);
+  }
+  box.append(el);
+  timer = setTimeout(end, action ? 10000 : kind === 'bad' ? 8000 : 4200);
 }
 
 // ---------- dialogs ----------

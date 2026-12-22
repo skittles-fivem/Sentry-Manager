@@ -273,8 +273,9 @@ impl App {
         self.scan_with(vid, light, true)
     }
 
-    /// scan_now, walking the footage again even when a scan finished while this one waited: after
-    /// files were put back, which that scan may have walked before.
+    /// scan_now after files were put back: a scan that began its walk before they were is no
+    /// answer. A whole one that began after them is, so several put back at once are followed by
+    /// one or two walks in all, not one each.
     pub fn scan_fresh(self: &Arc<Self>, vid: &str, light: bool) -> Res<VehicleState> {
         self.scan_with(vid, light, false)
     }
@@ -286,6 +287,7 @@ impl App {
         }
         let lock = self.footage.scan_lock(vid);
         let asked = lock.done.load(std::sync::atomic::Ordering::SeqCst);
+        let put_back = lock.restores.load(std::sync::atomic::Ordering::SeqCst);
         let _one = lock.running.lock().unwrap();
         // (the vehicle as it is now: its footage source, and its share, may have changed while this waited)
         let v = self.vehicle(vid).ok_or_else(|| Fail::new(404, "No such vehicle."))?;
@@ -306,6 +308,14 @@ impl App {
                         return Ok(s);
                     }
                 }
+            }
+        }
+        if !share_answer && lock.walk_restores.load(std::sync::atomic::Ordering::SeqCst) >= put_back {
+            // (never the answer of a light scan: it may have skipped the folder a file went back to,
+            // as the times of folders are coarse on some shares; nor of one that failed)
+            let failed = lock.failed.lock().unwrap().is_some();
+            if let Some(s) = self.state_of(vid).filter(|s| !failed && s.scanned && s.root == key && s.light_scans == 0) {
+                return Ok(s);
             }
         }
         let prev = {

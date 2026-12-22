@@ -4,6 +4,7 @@
 import { $, $$, api, esc, icon, store, toast, reducedMotion, clockPref } from './core.js';
 import { state, emit, on, loadVehicles, loadNotes, loadJobs, unreadCount, binCount } from './state.js';
 import { hiddenRoute } from '/web/hiddenTabs.js';
+import { comingBack } from '/web/footagePlace.js';
 
 const ROUTES = {
   home: { label: 'Today', icon: 'home', group: 'main', load: () => import('./pages/home.js') },
@@ -84,13 +85,13 @@ export function updateBadges() {
 
 // ---------- the server's bars at the top of the page ----------
 // web/critical.js may show a red critical-update bar (fixed at the top) and an
-// amber startup-check bar (in the page, it scrolls away). The side bar and the
-// phone top bar move down under them (--bars-top) instead of hiding behind them.
+// amber startup-check bar and a bar after an update (in the page, they scroll away). The side bar and
+// the phone top bar move down under them (--bars-top) instead of hiding behind them.
 let barsRaf = 0;
 function fitUnderBars() {
   barsRaf = 0;
   let y = 0;
-  for (const id of ['sentry-critical-update', 'sentry-health-bar']) {
+  for (const id of ['sentry-critical-update', 'sentry-health-bar', 'sentry-app-updated']) {
     const el = document.getElementById(id);
     if (el) y = Math.max(y, el.getBoundingClientRect().bottom);
   }
@@ -140,6 +141,8 @@ async function render() {
   const seq = ++current.seq;
   const { route, params, query } = parseHash();
   const changed = route !== current.route;
+  // (back from the Viewer: Footage goes to the row it was left at, not to its top)
+  const back = comingBack();
   runCleanup();
   current.route = route;
   // navigation highlight (More stands for every page behind it on phones)
@@ -197,7 +200,7 @@ async function render() {
       void view.offsetWidth;
       view.classList.add('enter');
     }
-    window.scrollTo({ top: 0, behavior: 'instant' });
+    if (!back) window.scrollTo({ top: 0, behavior: 'instant' });
     // keyboard and screen-reader users land on the new page
     if (document.activeElement && document.activeElement.closest('#side-nav, #tabbar')) view.focus({ preventScroll: true });
   }
@@ -243,7 +246,11 @@ function connect() {
     const es = new EventSource('/api/events');
     es.addEventListener('open', () => {
       retry = 1000;
-      if (opened) heard(['vehicles', 'inventory', 'notifications', 'bin', 'jobs']);
+      if (opened) {
+        heard(['vehicles', 'inventory', 'notifications', 'bin', 'jobs']);
+        // (web/critical.js: was the server updated meanwhile?)
+        window.dispatchEvent(new Event('sentry-live-again'));
+      }
       opened = true;
     });
     es.addEventListener('changed', async (e) => {

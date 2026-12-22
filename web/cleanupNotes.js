@@ -89,3 +89,16 @@ export function ranText(moved, binDays, waits, bin = null) {
   if (!n && Number(binDays) > 0) return `Items older than ${days(binDays)} were cleared from the Recycle Bin.`;
   return `${n.toLocaleString()} recording${n === 1 ? '' : 's'} moved to the Recycle Bin.`;
 }
+
+/** For the questions before footage is moved to the Recycle Bin, and the message after: no space is free yet. Plain text. */
+export const SPACE_LATER = 'The space comes free when the Recycle Bin is emptied.';
+
+/**
+ * The opening words before "120 recordings (300 GB) to the Recycle Bin." from a policy's preview.
+ * `policy`: the saved one the preview belongs to; `on`: the page's own words for a rule that is
+ * on. Off, only "Run now" moves anything. { off, text }: off: not a warning (no amber).
+ */
+export function nextRunWords(policy, on = 'With the saved settings the next run moves') {
+  if (policy?.enabled) return { off: false, text: on };
+  return { off: true, text: 'This rule is off, so nothing is moved by itself. Turned on, it would move' };
+}

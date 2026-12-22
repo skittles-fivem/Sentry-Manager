@@ -69,6 +69,8 @@ These routes of the Node server answer more than it did:
 - `GET /api/telemetry` takes `every=8`: only every 8th record and the last,
   enough for a line on a map, as `{ v, every: 8, frames }` with an ETag of its
   own. A clip without records, and any other value, answers as without it.
+  Of a clip not read before, only those frames are read from the share, where
+  the clip allows it, and the request waits behind requests for whole clips.
 - `GET /api/vehicles/:id/recordings/:rid/thumbnail` takes `at`, an hour
   (`YYYY-MM-DD_HH`) or a clip's time (`YYYY-MM-DD_HH-MM-SS`): a picture from
   that recording's own clips of that time. 400 for anything else. Without it
@@ -112,6 +114,15 @@ These routes of the Node server answer more than it did:
   CAN Bridge's lines (scope `can`) out, before their limit is applied. With
   `scope=can` they give only those: the Nerd panel's *CAN log*. The full
   download and the archives hold every line.
+- `GET /api/logs` takes `known`, the `mark` of its last answer for the same
+  level and limit (empty the first time): `{ lines, mark }`, or
+  `{ same: true, mark }` when nothing was logged or cleared since. Without it,
+  or with `scope=can`, the answer is `{ lines }` as before.
+- `GET /api/bin` takes `brief=1`: each item has `fileCount` and `conflict`
+  (a file could not go back, its name was taken) instead of
+  `files`.
+- `DELETE /api/stars/:id` adds `unprotected: true` when the recording lost its
+  protection with the star.
 - `GET /api/logs/search` takes `from` and `to` as days (`YYYY-MM-DD`, in the
   server's time zone) or as ISO times with a zone. The download is named by
   the first 10 characters of each.

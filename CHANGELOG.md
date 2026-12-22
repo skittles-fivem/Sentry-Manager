@@ -6,6 +6,49 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): Quicker, and fewer small annoyances
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### New
+
+- Horizon Viewer: One camera, a switch that loads and plays only the large camera. It is made for a phone away from home or a slow connection, and stays off until you turn it on.
+- Footage in Horizon and Flux: pick a date to go straight to that day. If there is no footage on it, the closest day opens and the page says so.
+- Viewer in Horizon and Flux: Previous day and Next day, and with a Sentry or Saved event open, buttons to the event before and after it.
+- Undo for 10 seconds after moving recordings to the Recycle Bin, and after removing a star. A star comes back with its note. Moving a whole day has no Undo: put it back from the Recycle Bin.
+- Recycle Bin: Horizon and Flux can delete only the items you tick, with one question that says how many and how big. Original, Aurora and Daylight can put several items back at once.
+- Alerts have a button that opens the page where you deal with them, and the footage check opens the day of a clip that will not play.
+- Setting up two-step sign-in shows a QR code to scan. The sign-in code page has a button for a recovery code, so it can be typed on an iPhone.
+- A page left open while the server is updated says so and offers a Reload button. It never reloads by itself.
+
+### Improved
+
+- Viewer: speed, gear and pedals no longer wait behind the map line of the whole day, and are asked for before the next clip starts. The map line reads about an eighth of what it did for H.264 and H.265 clips.
+- While a long conversion runs, the newest seven days of footage still get their moments, places and driving totals. Older days follow when it ends.
+- Conversions give way to the pages, to previews you ask for and to exports. With nothing else to do they run as fast as before.
+- Clips converted in place keep their card picture, and their match with the car data when every frame kept its exact time, so these are not made or read again.
+- Putting several items back from the Recycle Bin looks through the car's footage once or twice in all, not once for every item.
+- One damaged clip no longer makes a graphics card decode every later clip the slow way. A helper server with an NVIDIA or VA-API card keeps the video on the card while converting, and goes on as before if it cannot.
+- Going back from the Viewer returns to the hour or recording you pressed. Horizon and Flux also keep the search and the Protected filter. Show in Footage in Horizon, Flux and Aurora opens the day at the recording you are watching.
+- Export remembers the camera choice you used last. On a phone it opens as a small strip, so you can still play and scrub while you mark the start and the end.
+- Viewer: a moment you pick starts playing with the cameras in sight, an event says in plain words what happened and which camera saw it, and a clip that cannot play says what helps.
+- The pages say what time the server uses for conversion hours and cleanup, and how far that is from yours. Horizon and Flux let you pick the hours from a list in your own clock.
+- Health says at the top whether everything is working. The low-space alert says how much is left and what to do, and a share problem shows the advice next to the error.
+- Settings > Updates has a Copy button and the steps for Synology and TrueNAS. In Horizon the 24-hour clock and kilometers are now under Settings > Appearance, which was called Background.
+- Footage in Horizon and Flux: the search finds times and dates the way you see them. In Horizon and Original the buttons for ticked recordings stay in sight, and Horizon has Shift + click to tick everything in between.
+- In a big conversion the clip list shows clips of every kind: being converted, the latest failed and finished, and the next ones waiting.
+
+### Fixed
+
+- Pop out: in Horizon, Flux, Aurora and Daylight the camera did not open in its own window. It does now, and keeps playing when you go to another tab or app.
+- The time left of a conversion no longer counts the hours it was paused in Horizon, Flux and Aurora.
+- After a speed test, Use N at once now sets the number for the graphics card that was tested in Horizon, Flux and Aurora.
+- While a new car's footage is looked through for the first time, the pages say so instead of saying there is no footage.
+- Horizon, Flux and Aurora: with one event open, tapping a moment outside it did nothing. It now opens the day at that moment. In Horizon and Flux, scrolling with a thumb on the timeline no longer jumps the video.
+- A cleanup rule that is off no longer says that it will move recordings, and moving footage to the Recycle Bin says that the space comes free when the bin is emptied.
+- Horizon and Flux: Check now under Automatic conversion keeps what you typed, and a cancelled conversion can be cleared from the page.
+- Daylight and Aurora: Play starts playing at once, and in Daylight an event opens just before it happened, not at its first minute.
+
 ## Build 194: The right time on every clip
 
 _December 22, 2026_

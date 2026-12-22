@@ -24,14 +24,17 @@ or press **e** in any of them.
    paused, and the stretch is drawn on the timeline.
 3. Play or scrub to the end and press **Set end here**. The panel stays
    open beside the player, so you can keep playing, scrubbing and switching
-   clips. On a phone it covers the controls: close it with **✕**, move, and
-   open it again; the start and end are kept.
+   clips. On a phone it opens small, with only the player's time, **Set start
+   here** and **Set end here**, so you can play and scrub beside it. Press
+   **Larger** for the times, the cameras and **Export video**.
 4. The panel lists **the clips the stretch covers**: each clip's time, its
    type (Recent, Sentry, Saved), how many cameras it has, and which part of
    it is used (`0:40–1:00`, or *whole clip*). It also says how long the
    video will be.
 5. Choose **All cameras in one video (grid)**, **Each camera, separate
    files**, or one camera, and mph or km/h, then press **Export video**.
+   The camera choice is remembered in this browser; footage without that
+   camera shows the grid.
 6. The bar shows the progress (**Jobs** shows it too). When it is done,
    press **Download video** (or, for separate files, the download for each
    camera). **Jobs** (**Activity** in the Sentry interface) has the same

@@ -3,6 +3,7 @@
 
 export { footMinutes, trackLength } from './duration.js';
 import { trackLength } from './duration.js';
+import { UNDO_MS } from '/web/footageDays.js';
 
 export const $ = (sel, root = document) => root.querySelector(sel);
 export const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -95,7 +96,8 @@ export const dayParts = (day) => {
 export const timeOf = (stamp) => (stamp ? wall(stamp, false) : '');
 
 // ---------- toasts ----------
-export function toast(msg, kind = 'ok') {
+/** A short message. action: one button in it, { label, run }: the message stays UNDO_MS then. */
+export function toast(msg, kind = 'ok', action = null) {
   const box = $('#toasts');
   if (!box) return;
   const el = document.createElement('div');
@@ -103,12 +105,23 @@ export function toast(msg, kind = 'ok') {
   el.setAttribute('role', kind === 'bad' || kind === true ? 'alert' : 'status');
   el.innerHTML = `${icon(kind === 'bad' || kind === true ? 'warn' : 'check')}<span></span>`;
   el.querySelector('span').textContent = msg;
-  box.append(el);
-  while (box.children.length > 4) box.firstElementChild.remove();
-  setTimeout(() => {
+  const go = () => {
+    // (the keyboard is on its button: it goes once it has left)
+    if (el.isConnected && el.contains(document.activeElement)) { setTimeout(go, 1000); return; }
     el.classList.add('out');
     setTimeout(() => el.remove(), 350);
-  }, kind === 'bad' || kind === true ? 8000 : 4500);
+  };
+  if (action) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn sm';
+    b.textContent = action.label;
+    b.addEventListener('click', () => { el.remove(); action.run(); });
+    el.append(b);
+  }
+  box.append(el);
+  while (box.children.length > 4) box.firstElementChild.remove();
+  setTimeout(go, action ? UNDO_MS : kind === 'bad' || kind === true ? 8000 : 4500);
 }
 
 // ---------- dialogs ----------

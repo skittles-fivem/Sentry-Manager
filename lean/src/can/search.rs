@@ -474,12 +474,8 @@ impl CanSearch {
             }
             let mut pts: Vec<(f64, f64)> = Vec::new();
             for key in ks {
-                if let Some(m) = format::read_minute_file(&self.file_of(key, *t)) {
-                    if let Some(p) = m.signals.get(&st.name) {
-                        for (ms, v) in p {
-                            pts.push((t + ms, *v));
-                        }
-                    }
+                if let Some(p) = format::read_minute_signal(&self.file_of(key, *t), &st.name) {
+                    pts.extend(p.into_iter().map(|(ms, v)| (t + ms, v)));
                 }
             }
             if ks.len() > 1 {

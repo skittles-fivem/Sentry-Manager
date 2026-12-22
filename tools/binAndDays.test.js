@@ -120,19 +120,20 @@ async function binPage(pack) {
   const parts = new Map();
   const el = { innerHTML: '', querySelector(s) { if (!parts.has(s)) parts.set(s, part()); return parts.get(s); } };
   const cars = [{ id: 'a', name: 'Car A' }, { id: 'b', name: 'Car B' }];
-  const t = { cur: cars[0], posts: [], asked: [], answers: {}, el };
+  const t = { cur: cars[0], cars, posts: [], asked: [], answers: {}, el };
   const api = async (url, opts) => {
-    if (opts?.body) { t.posts.push([url, opts.body]); return { deleted: 1, bytes: 1, failed: 0 }; }
+    if (opts?.body) { t.posts.push([url, opts.body]); await t.posted?.(); return { deleted: 1, bytes: 1, failed: 0 }; }
     if (/\/policy$/.test(url)) return { policy: { enabled: true, binDays: 7 } };
     const id = new URLSearchParams(url.split('?')[1]).get('vehicle');
     return t.answers[id] ? t.answers[id]() : { items: [{ id: `item-${id}`, label: `rec-${id}`, bytes: 1, files: [], reason: 'user' }] };
   };
   const text = (x) => String(x);
   const none = () => '';
-  const confirm = async (q) => { t.asked.push(q.body); await t.during?.(); return true; };
+  const confirm = async (q) => { t.asked.push(q.body); await t.during?.(); return !t.no; };
   const run = async (btn, fn) => fn();
+  const kept = { get: (key, first) => first, set() {} };
   const core = {
-    h: text, esc: text, ico: none, icon: none, api, app: { vehicles: cars }, state: { vehicles: cars }, car: () => t.cur, current: () => t.cur,
+    local: kept, store: kept, h: text, esc: text, ico: none, icon: none, api, app: { vehicles: cars }, state: { vehicles: cars }, car: () => t.cur, current: () => t.cur,
     size: text, bytes: text, count: (n, w) => `${n} ${w}`, plural: (n, w) => `${n} ${w}`, stampFull: none, isoish: none, toast() {},
     ask: confirm, confirmDialog: confirm, act: run, busy: run, segs: none, onSegs() {}, pill: none, loadCars: async () => {}, loadVehicles: async () => {},
     debounce: (f) => f, blank: (a, b = '') => a + b, paint(node, html) { node.innerHTML = html; }, liveDraw(region, draw) { draw(); }
@@ -149,6 +150,15 @@ async function binPage(pack) {
   t.list = () => el.querySelector(list).innerHTML;
   t.empty = el.querySelector(empty);
   t.note = () => el.querySelector(note).textContent;
+  const [sub, del, restore, filter] = pack === 'horizon' ? ['#b-sub', '#b-del', '#b-restore', '#b-q'] : ['#bin-sub', '#bin-del-sel', '#bin-restore-sel', '#bin-text'];
+  t.sub = () => el.querySelector(sub).textContent;
+  t.del = el.querySelector(del);
+  t.restore = el.querySelector(restore);
+  t.filter = (value) => el.querySelector(filter).on.input({ target: { value } });
+  t.tick = (id) => el.querySelector(list).on.click({ target: {
+    id: '', checked: true, matches: () => true,
+    closest: (s) => (s === 'li[data-id]' || s === 'tr[data-item]' ? { dataset: { id, item: id } } : null)
+  } });
   return t;
 }
 
@@ -204,6 +214,69 @@ for (const pack of ['horizon', 'flux']) {
     await tick();
     assert.match(t.list(), /rec-a/);
     assert.doesNotMatch(t.list(), /rec-b/);
+  });
+}
+
+for (const pack of ['horizon', 'flux']) {
+  const item = (id, bytes = 1) => ({ id, label: id, bytes, fileCount: 2, conflict: id === 'c', reason: 'user' });
+  const filled = async (ids) => {
+    const t = await binPage(pack);
+    t.reads = 0;
+    t.answers.a = () => { t.reads++; return { items: ids.map((id, i) => item(id, i + 1)) }; };
+    t.m.onTopics(['bin']);
+    await tick();
+    t.reads = 0;
+    return t;
+  };
+
+  test(`${pack}: Delete selected forever sends the ticked items only, and names those the filter hides`, async () => {
+    const t = await filled(['a', 'b', 'c', 'd', 'e']);
+    assert.match(t.list(), /2 file/);
+    assert.equal(t.list().match(/name (is )?taken/g).length, 1, 'the brief list says which has a conflict');
+    // nothing ticked: no request, which without a list would mean the whole bin
+    assert.equal(t.del.disabled, true);
+    await t.del.onclick();
+    assert.deepEqual([t.posts, t.asked], [[], []]);
+    await t.tick('b');
+    await t.tick('d');
+    assert.equal(t.del.disabled, false);
+    assert.match(t.sub(), /2 selected \(6\)/);
+    t.no = true;
+    await t.del.onclick();
+    assert.match(t.asked[0], /2 item[^]*>6<[^]*Car A[^]*cannot be undone/);
+    assert.doesNotMatch(t.asked[0], /not shown/);
+    assert.deepEqual(t.posts, [], 'Cancel');
+    t.no = false;
+    t.filter('b');
+    t.during = async () => {
+      t.answers.a = () => ({ items: ['a', 'b', 'c', 'd', 'e', 'new'].map((id) => item(id)) });
+      t.m.onTopics(['bin']);
+      await tick();
+    };
+    await t.del.onclick();
+    assert.match(t.asked[1], /1 of these is not shown now/);
+    assert.deepEqual(t.posts, [['/api/bin/empty', { confirm: true, vehicle: 'a', ids: ['b', 'd'] }]]);
+  });
+
+  test(`${pack}: Restore selected reads the list once, after the last item`, async () => {
+    const t = await filled(['a', 'b', 'c']);
+    for (const id of ['a', 'b', 'c']) await t.tick(id);
+    t.posted = async () => { t.m.onTopics(['bin']); await tick(); };
+    await t.restore.onclick({ currentTarget: null });
+    assert.deepEqual([t.posts.length, t.reads], [3, 1]);
+    t.m.onTopics(['bin']);
+    await tick();
+    assert.equal(t.reads, 2, 'a later change is followed again');
+  });
+
+  test(`${pack}: an empty list says what other vehicles have`, async () => {
+    const t = await filled([]);
+    assert.match(t.list(), /The Recycle Bin is empty\./);
+    t.cars[1].binItems = 12;
+    t.m.onTopics(['bin']);
+    await tick();
+    assert.match(t.list(), /Nothing here for Car A\. 12 item of other vehicles\.[^]*data-every/);
+    assert.match(read(`${PACKS}/${pack === 'horizon' ? 'horizon/web/hz' : 'flux/web/flux'}/pages/bin.js`), /\.set\('bin[.:]scope', x\)/);
   });
 }
 

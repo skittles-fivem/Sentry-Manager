@@ -23,7 +23,8 @@ pub const HOME_ONLY_PAGES_TEXT: &str = "From outside the home network, admin acc
 pub const TWO_FACTOR_SETUP_TEXT: &str = "Turn on two-step sign-in first: every account needs it (Settings → Security).";
 pub const UI_COOKIE: &str = "sm_ui_original";
 
-const PUBLIC_STATIC: [&str; 8] = ["/web/s6/login.css", "/login", "/web/login.js", "/web/shell.css", "/web/icon.png", "/login/code", "/web/login-code.js", "/web/login-two-factor.js"];
+// (qr.js: the QR code of the two-step set-up, which can come before the sign-in; the same list is in ui/mod.rs)
+const PUBLIC_STATIC: [&str; 9] = ["/web/s6/login.css", "/login", "/web/login.js", "/web/shell.css", "/web/icon.png", "/login/code", "/web/login-code.js", "/web/login-two-factor.js", "/web/qr.js"];
 const BAN_STEPS: [&str; 5] = ["/api/auth/login", "/api/auth/2fa/code", "/api/auth/setup", "/api/auth/confirm", "/api/auth/password"];
 const SETUP_ONLY_API: [&str; 6] = ["GET /api/auth/me", "GET /api/auth/2fa", "POST /api/auth/2fa/start", "POST /api/auth/2fa/enable", "POST /api/auth/confirm", "POST /api/auth/logout"];
 

@@ -9,7 +9,20 @@ share. That is a rename, so it is instant. From the Recycle Bin you restore a
 recording to exactly where it was, or delete it for good, which always asks
 you to confirm (and for your password, unless you entered it in the last 10
 minutes). Protected recordings, and recordings the converter is working on,
-can't be trashed.
+can't be trashed. The space comes free when the Recycle Bin is emptied, not
+before.
+
+**Undo.** After you move recordings, the message has an **Undo** button for 10
+seconds that puts them back. It brings back only the footage, not CAN data
+deleted with it. A whole day moves in the background, so its message has
+**Open Recycle Bin** instead (in the Sentry interface also after more than 50
+recordings).
+
+**Several at once.** In the Recycle Bin, tick items (or *Select all*) and
+press **Restore** to put them back one by one; one that cannot be restored does
+not stop the rest. In Horizon and Flux **Delete selected forever** deletes only
+the ticked ones. It asks first, says how many and how big they are, and
+cannot be undone.
 
 An item whose files are not in the Recycle Bin of the vehicle's current
 folder or share (it was changed since) cannot be restored or deleted here.
@@ -41,7 +54,9 @@ waiting for their check. Watch-only accounts cannot delete footage at all.
 
 A **policy** keeps a number of days per category (Recent, Sentry, Saved,
 Other) and moves older recordings to the Recycle Bin once a day. It previews
-what the next run would move. Protected recordings are always skipped. A
+what the next run would move. The time is in the server's time zone; the page
+shows which zone that is and what time it is there, and `TZ` in `.env` changes
+it. Protected recordings are always skipped. A
 policy turned on, or whose rule or time you change, after its time today first
 runs the next day. A recording a policy moved comes back from the Recycle Bin
 protected, so the next run doesn't move it again (so does anything you restore

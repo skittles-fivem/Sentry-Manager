@@ -51,7 +51,9 @@ document.getElementById('more').onclick = (e) => {
     if (ev.target.closest('a')) close();
   };
 };
-document.getElementById('bell').onclick = act((e) => notifications(e.currentTarget, current));
+document.getElementById('bell').onclick = act((e) =>
+  notifications(e.currentTarget, current, openFor),
+);
 export function applyGlass() {
   document.documentElement.classList.toggle('no-glass', state.glass === 0);
   document.documentElement.style.setProperty('--lg-glass', String(state.glass / 50));
@@ -85,6 +87,12 @@ export function selectVehicle(id) {
   if (picker) picker.value = id;
   return true;
 }
+/** Opens a page for a vehicle (null: the one that is picked): the vehicle first, so the page is of the right car. */
+export function openFor(id, href) {
+  const picked = selectVehicle(id);
+  if (location.hash !== href) location.hash = href; // (that draws the page)
+  else if (picked) render(true);
+}
 export const pages = {};
 // quiet: a redraw after a live update; the page on screen stays until the new
 // one is ready, and stays as it is when the server can't be reached
@@ -115,7 +123,9 @@ export async function render(vehicleChanged = false, { quiet = false } = {}) {
     history.replaceState(null, '', '#/' + aliases[route]);
     route = aliases[route];
     if (notes)
-      notifications(document.getElementById('bell'), current).catch((e) => toast(e.message, true));
+      notifications(document.getElementById('bell'), current, openFor).catch((e) =>
+        toast(e.message, true),
+      );
   }
   const [name, sub] = route.split('/'),
     q = new URLSearchParams((sub || name).split('?')[1] || ''),
@@ -168,6 +178,7 @@ export async function render(vehicleChanged = false, { quiet = false } = {}) {
         state,
         current,
         render,
+        openFor,
         sub: route.split('/').slice(1).join('/'),
         alive: () => ticket === seq,
       })) || (() => {});
@@ -324,7 +335,11 @@ function connectEvents() {
   const events = new EventSource('/api/events');
   events.addEventListener('open', () => {
     eventsRetry = 1000;
-    if (eventsOpened) heard(['inventory', 'notifications', 'vehicles', 'bin', 'jobs']);
+    if (eventsOpened) {
+      heard(['inventory', 'notifications', 'vehicles', 'bin', 'jobs']);
+      // (web/critical.js looks whether the server was updated meanwhile)
+      window.dispatchEvent(new Event('sentry-live-again'));
+    }
     eventsOpened = true;
   });
   events.addEventListener('error', () => {
@@ -356,7 +371,7 @@ connectEvents();
 function fitUnderBarsSoon() {
   requestAnimationFrame(() => {
     let top = 0;
-    for (const id of ['sentry-critical-update', 'sentry-health-bar']) {
+    for (const id of ['sentry-critical-update', 'sentry-health-bar', 'sentry-app-updated']) {
       const el = document.getElementById(id);
       if (el && !el.hidden) top = Math.max(top, el.getBoundingClientRect().bottom);
     }

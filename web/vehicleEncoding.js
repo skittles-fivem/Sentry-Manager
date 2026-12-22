@@ -42,7 +42,8 @@
   const label = (list, id) => (list.find((x) => x[0] === id) || [])[1];
   // (a code without words of its own is never shown bare)
   const errorText = (err) => ERRORS[err?.code] || (err?.code && err.message === err.code ? `That didn’t work (${String(err.code).toLowerCase().replace(/_/g, ' ')}). The server log has more.` : err?.message) || 'That didn’t work.';
-  const hour = (h) => `${String(h).padStart(2, '0')}:00`;
+  // an hour of the day in the chosen clock: "22:00" or "10:00 PM"
+  const hour = (h, h24 = true) => (h24 ? `${String(h).padStart(2, '0')}:00` : `${h % 12 || 12}:00 ${h < 12 ? 'AM' : 'PM'}`);
 
   // ---------- plain words ----------
 
@@ -102,19 +103,19 @@
     const n = Number(config.concurrency) || 1;
     return `${config.profileId === 'smallest' ? 'This server’s CPU' : 'This server’s default device'}, ${n} clip${n === 1 ? '' : 's'} at once`;
   }
-  function windowWords(settings) {
+  function windowWords(settings, h24 = true) {
     const w = settings?.window;
     if (!w) return 'any time';
     if (w.follow === 'off-peak') return 'only when electricity is off-peak';
-    return `only from ${hour(w.startHour)} to ${hour(w.endHour)}`;
+    return `only from ${hour(w.startHour, h24)} to ${hour(w.endHour, h24)}`;
   }
-  function autoWords(entry, settings) {
+  function autoWords(entry, settings, h24 = true) {
     if (!entry?.automatic) return 'Off — converts only when you start a run in the Encoder';
-    return `On — checks for new clips ${label(INTERVALS, settings?.intervalMinutes) || 'every hour'}, ${windowWords(settings)}`;
+    return `On — checks for new clips ${label(INTERVALS, settings?.intervalMinutes) || 'every hour'}, ${windowWords(settings, h24)}`;
   }
 
-  /** [label, words] rows for one vehicle's saved settings. */
-  function describe(entry, settings, devices) {
+  /** [label, words] rows for one vehicle's saved settings. `h24`: hours as "22:00", else "10:00 PM". */
+  function describe(entry, settings, devices, h24 = true) {
     const c = entry.config;
     const rows = [
       ['Codec', codecWords(c)],
@@ -123,7 +124,7 @@
     if (hasTarget(c)) rows.push(['Keep clips that miss the target', c.keepOffTarget === true ? 'On — kept converted even when not smaller enough' : 'Off — the original stays when its copy misses the target']);
     else rows.push(['Always convert', c.keepLarger === true ? 'On — every clip ends up converted, even the few that come out larger' : 'Off — a clip that still isn’t smaller stays as it was']);
     rows.push(['Output', outputWords(c)], ['Verify', verifyWords(c)], ['Clip groups and order', groupsWords(c)],
-      ['Devices', devicesWords(c, devices)], ['Automatic conversion', autoWords(entry, settings)]);
+      ['Devices', devicesWords(c, devices)], ['Automatic conversion', autoWords(entry, settings, h24)]);
     return rows;
   }
   /** "H.265 · Balanced · Replace · Quick" */
@@ -180,6 +181,14 @@
     const res = await fetch('/api/vehicles', { credentials: 'same-origin', headers: { 'X-Requested-With': 'sentry-six-manager' } });
     if (!res.ok) throw new Error('Can’t load the vehicles.');
     return (await res.json()).vehicles || [];
+  }
+
+  /** The clock chosen for everyone (Settings > Appearance): true for 24 hours, null when it could not be read. */
+  async function chosenClock() {
+    try {
+      const res = await fetch('/api/settings', { credentials: 'same-origin', headers: { 'X-Requested-With': 'sentry-six-manager' } });
+      return res.ok ? Boolean((await res.json())?.appearance?.clock24) : null;
+    } catch (_) { return null; }
   }
 
   // What setAuto needs besides one vehicle's settings: the shared schedule.
@@ -276,7 +285,9 @@
    * opts: classes (the interface's own class names), toast(text, bad),
    * confirm(text, { title, ok }?) -> Promise<boolean> (no title and button:
    * it asks about replacing originals), encoderHref, edit (a vehicle id to
-   * open for editing), onLoadEncoder(vehicle) (optional "Open in Encoder").
+   * open for editing), onLoadEncoder(vehicle) (optional "Open in Encoder"),
+   * h24: () => bool (the interface's own 12/24-hour clock; without it the one
+   * of /api/settings is read).
    */
   function mount(el, opts = {}) {
     const send = opts.scope?.invoke || invoke;
@@ -289,16 +300,22 @@
     let devicesTimer = 0; let devicesTries = 0;
     // the devices answer and web/cpuLimits.js: how many CPU encodes run at once here
     let devicesAnswer = null; let cpuLine = null;
+    // web/serverClock.js: which clock the hours run on
+    let clock24 = true; let clockLine = null;
+    const h24 = () => (typeof opts.h24 === 'function' ? Boolean(opts.h24()) : clock24);
     let editing = opts.edit || null; let dead = false; let draft = null;
 
     async function load() {
-      const [vs, st, caps, devs, limits] = await Promise.all([
+      const [vs, st, caps, devs, limits, clocks, chosen] = await Promise.all([
         vehicles(), send('getAuto'), send('getCapabilities').catch(() => ({})), send('devices').catch(() => null),
-        import('/web/cpuLimits.js').catch(() => null)
+        import('/web/cpuLimits.js').catch(() => null), import('/web/serverClock.js').catch(() => null),
+        typeof opts.h24 === 'function' ? null : chosenClock()
       ]);
       opts.scope?.check();
       cars = vs; state = st; replaceOk = caps?.replacement === 'available';
       cpuLine = typeof limits?.cpuLimitLine === 'function' ? limits.cpuLimitLine : null;
+      clockLine = typeof clocks?.fillServerClock === 'function' ? clocks.fillServerClock : null;
+      if (chosen !== null) clock24 = chosen;
       if (devs) tookDevices(devs);
       else if (!devicesTimer) { devicesTries = 0; retryDevices(); }
     }
@@ -336,7 +353,7 @@
       if (editing === v.id) return editor(v, entry);
       const tag = entry ? (entry.automatic ? '<span class="ve-tag on">Automatic on</span>' : '<span class="ve-tag">Saved · automatic off</span>') : '<span class="ve-tag">Not set up</span>';
       const body = entry
-        ? `<dl class="ve-rows">${describe(entry, state.settings, devices).map(([a, b]) => `<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join('')}</dl>
+        ? `<dl class="ve-rows">${describe(entry, state.settings, devices, h24()).map(([a, b]) => `<dt>${esc(a)}</dt><dd>${esc(b)}</dd>`).join('')}</dl>
           <div class="ve-actions"><button type="button" class="${k.primary}" data-ve-edit="${esc(v.id)}">Edit</button></div>`
         : `<p class="ve-empty">Not set up yet — uses the Encoder’s settings when you start a run.</p>
           <div class="ve-actions"><button type="button" class="${k.primary}" data-ve-edit="${esc(v.id)}">Set up</button></div>`;
@@ -405,8 +422,9 @@
               <label class="${k.field} ve-field"><span>How often</span><select class="${k.input}" name="intervalMinutes">${INTERVALS.map(([m, t]) => `<option value="${m}"${interval === m ? ' selected' : ''}>${t[0].toUpperCase()}${t.slice(1)}</option>`).join('')}</select></label>
               <label class="${k.field} ve-field"><span>When</span><select class="${k.input}" name="window"><option value="any"${winMode === 'any' ? ' selected' : ''}>Any time</option><option value="off-peak"${winMode === 'off-peak' ? ' selected' : ''}>Only when electricity is off-peak</option><option value="hours"${winMode === 'hours' ? ' selected' : ''}>Only between set hours</option></select></label>
               <div class="ve-choices" data-ve-show="hours"${winMode === 'hours' ? '' : ' hidden'}>
-                <label class="${k.field} ve-field"><span>From</span><select class="${k.input}" name="startHour">${hours.map((h) => `<option value="${h}"${(w?.startHour ?? 1) === h ? ' selected' : ''}>${hour(h)}</option>`).join('')}</select></label>
-                <label class="${k.field} ve-field"><span>To</span><select class="${k.input}" name="endHour">${hours.map((h) => `<option value="${h}"${(w?.endHour ?? 6) === h ? ' selected' : ''}>${hour(h)}</option>`).join('')}</select></label></div>
+                <label class="${k.field} ve-field"><span>From</span><select class="${k.input}" name="startHour">${hours.map((h) => `<option value="${h}"${(w?.startHour ?? 1) === h ? ' selected' : ''}>${hour(h, h24())}</option>`).join('')}</select></label>
+                <label class="${k.field} ve-field"><span>To</span><select class="${k.input}" name="endHour">${hours.map((h) => `<option value="${h}"${(w?.endHour ?? 6) === h ? ' selected' : ''}>${hour(h, h24())}</option>`).join('')}</select></label>
+                <p class="ve-hint" style="flex:1 1 100%" data-server-clock hidden></p></div>
               <p class="ve-hint">How often and when are shared by every vehicle that converts automatically.</p>
             </div></fieldset>
           <p class="ve-error" data-ve-error hidden></p>
@@ -485,6 +503,7 @@
         }
         form.addEventListener('change', () => sync(form));
         form.addEventListener('submit', (e) => { e.preventDefault(); submit(form); });
+        clockLine?.(el, { h24 });
       }
     }
     function sync(form) {

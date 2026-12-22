@@ -5,12 +5,14 @@
 // and the files of each with their codecs and downloads.
 
 import {
-  $, $$, esc, icon, api, current, vehiclePicker, bytes, plural, dayParts, dayTitle, timeOf, humanize, toast, confirmDialog, empty, loadVehicles, footMinutes, hourOpts, clockPref
+  $, $$, esc, icon, api, current, vehiclePicker, bytes, plural, dayParts, dayTitle, timeOf, toast, confirmDialog, empty, loadVehicles, footMinutes, hourOpts, clockPref
 } from '../core.js';
 import { mountSentryUsb } from '/web/sentryUsb.js';
 import { addHoursCss, dayView, viewSwitchHtml, hoursHtml, wireHours } from '/web/dayHours.js';
-import { missingText, CAME_LATER, laterText } from '/web/cleanupNotes.js';
-import { ofOneDay, leftText, crossingHtml, crossingChecked, runsOnText, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP } from '/web/footageDays.js';
+import { missingText, CAME_LATER, laterText, SPACE_LATER } from '/web/cleanupNotes.js';
+import { footageBack, leaveFootage, watchLeaving } from '/web/footagePlace.js';
+import { reasonText } from '/web/eventWords.js';
+import { ofOneDay, leftText, crossingHtml, crossingChecked, runsOnText, movingText, driveGone, DRIVE_GONE, sayDriveGone, protectedOptions, PROTECTED_HELP, undoMove } from '/web/footageDays.js';
 
 // "Also delete its CAN data" in a footage delete confirmation: shown only when a CAN Bridge key is
 // mapped to the car (can: the server's count, null otherwise), unticked; those logs go for good, now
@@ -49,6 +51,18 @@ const CAT_CHIP = { Recent: 'teal', Sentry: 'magenta', Saved: 'green', Other: 'vi
 const CODEC = { h265: 'H.265', av1: 'AV1', h264: 'H.264' };
 const ENCODED = new Set(['h265', 'av1']);
 const keep = { category: 'all', protectedOnly: false, vehicleId: null };
+
+/** The recording that holds a clip ("2026-12-01_10-04-33"): of several, the one that starts last (an event inside a drive). */
+export function recordingAt(recs, key) {
+  const at = String(key).replace(/^(\d{4}-\d\d-\d\d)_(\d\d)-(\d\d)-(\d\d).*$/, '$1 $2:$3:$4');
+  const text = (s) => String(s || '').replace('T', ' ');
+  let best = null;
+  for (const r of recs) {
+    if (r.clipCount === 0 || !r.start || text(r.start) > at || at > text(r.end || r.start)) continue;
+    if (!best || text(r.start) > text(best.start)) best = r;
+  }
+  return best;
+}
 
 const thumb = (v, id) => `/api/vehicles/${encodeURIComponent(v.id)}/recordings/${encodeURIComponent(id)}/thumbnail`;
 
@@ -152,12 +166,21 @@ export default {
       return {};
     }
     if (keep.vehicleId !== v.id) Object.assign(keep, { vehicleId: v.id });
+    // back from the Viewer: the hour or recording that was pressed (before anything rewrites the address)
+    const back = footageBack(v.id);
+    // "Show in Footage" (?at=<clip>) and a clip that will not play (?all=1) show every kind of
+    // footage for this visit: a filter left on would hide what was asked for
+    let at = ctx.query?.get('at') || '';
+    let scrollTo = Boolean(at) && !back;
+    let filt = at || ctx.query?.get('all') || back?.more?.all ? { category: 'all', protectedOnly: false } : keep;
+    // a filter picked here is the one that is remembered again
+    const setFilter = (change) => { filt = Object.assign(keep, filt, change); };
     let days = [];
     let total = 0;
     let dates = [];
-    let chosen = ctx.params[0] || null;
+    let chosen = ctx.params[0] || back?.day || null;
     let recs = [];
-    let view = dayView(); // 'hours' or 'recordings', remembered in this browser
+    let view = at ? 'recordings' : back?.more?.view || dayView(); // 'hours' or 'recordings', remembered in this browser
     let shown = ''; // the view whose answer is here
     let byHour = []; // the day's hours with footage
     addHoursCss();
@@ -169,8 +192,8 @@ export default {
     let dayHtml = '';
 
     body.innerHTML = `<div class="foot-bar">
-        <div class="field"><span>Show</span><div class="seg" role="group" aria-label="Category">${CATS.map(([k, label]) => `<button type="button" data-cat="${k}" aria-pressed="${keep.category === k}">${label}</button>`).join('')}</div></div>
-        <label class="field" title="${esc(PROTECTED_HELP)}">Protected<select class="input" id="prot">${protectedOptions(keep.protectedOnly)}</select></label>
+        <div class="field"><span>Show</span><div class="seg" role="group" aria-label="Category">${CATS.map(([k, label]) => `<button type="button" data-cat="${k}" aria-pressed="${filt.category === k}">${label}</button>`).join('')}</div></div>
+        <label class="field" title="${esc(PROTECTED_HELP)}">Protected<select class="input" id="prot">${protectedOptions(filt.protectedOnly)}</select></label>
         <label class="field" style="margin-left:auto">Jump to a date<input class="input" type="date" id="jump"></label>
       </div>
       <p class="muted small" id="foot-sum"></p>
@@ -186,7 +209,23 @@ export default {
     const dayBox = $('#day', body);
     const usb = mountSentryUsb($('#foot-usb', body), v, { tagClass: (tone) => USB_TAG[tone], h24: () => hourOpts().hour12 === false });
 
-    const q = (extra = {}) => new URLSearchParams({ category: keep.category, ...(keep.protectedOnly ? { protected: keep.protectedOnly } : {}), ...extra });
+    const q = (extra = {}) => new URLSearchParams({ category: filt.category, ...(filt.protectedOnly ? { protected: filt.protectedOnly } : {}), ...extra });
+    // (more: this visit shows every kind of footage, or another view, than the remembered ones)
+    const now = () => ({ vehicle: v.id, day: chosen, more: { all: filt !== keep, view } });
+    const offLeaving = watchLeaving(dayBox, now);
+    // the clip asked for is only for the first look: another view or filter is a look of its own
+    const dropAt = () => {
+      if (!at) return;
+      at = '';
+      if (chosen) history.replaceState(null, '', `#/footage/${encodeURIComponent(chosen)}`);
+    };
+    // nothing to show: which filter hides it, and a way out of it
+    const filtered = () => filt.category !== 'all' || Boolean(filt.protectedOnly);
+    const noMatch = () => empty('Nothing matches', `The filter is set to: ${esc([filt.category === 'all' ? '' : CATS.find(([k]) => k === filt.category)?.[1] || filt.category, !filt.protectedOnly ? '' : filt.protectedOnly === 'nostar' ? 'protected without a star' : 'protected'].filter(Boolean).join(', '))}.`, '<button class="btn" type="button" data-show-all>Show everything</button>');
+    const drawFilter = () => {
+      $$('[data-cat]', body).forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.cat === filt.category)));
+      $('#prot', body).value = filt.protectedOnly || '';
+    };
     // the strip of days could not be read: said, with a retry (the days read before stay)
     const reload = async () => {
       try {
@@ -203,6 +242,8 @@ export default {
     // One read of older days at a time (a second press shares it), and never across a full
     // read: both would start from the same place and list the same days twice.
     let daySeq = 0;
+    // a day moved to the Recycle Bin, and the one to show once it is gone: { day, next }
+    let goneTo = null;
     let full = null;
     let adding = null;
     async function loadDays(append = false) {
@@ -236,14 +277,21 @@ export default {
         list = [...list, ...more];
         if (!more.length || list.length >= out.total) break;
         // the chosen day may be further back (an old day's address, opened again)
-        const further = !append && chosen && (out.dates || []).includes(chosen) && list[list.length - 1].day > chosen;
+        const seen = goneTo && goneTo.day === chosen && !(out.dates || []).includes(chosen) ? goneTo.next : chosen;
+        const further = !append && seen && (out.dates || []).includes(seen) && list[list.length - 1].day > seen;
         if (list.length >= want && !further) break;
       }
       meta = out;
       total = out.total;
       dates = out.dates || [];
       days = list;
-      if (!chosen || (!days.some((d) => d.day === chosen) && !append)) chosen = days[0]?.day || null;
+      if (!chosen || (!days.some((d) => d.day === chosen) && !append)) {
+        // (the day beside the one deleted, not the newest: the next to look at)
+        const beside = goneTo && goneTo.day === chosen && days.find((d) => d.day === goneTo.next)?.day;
+        chosen = beside || days[0]?.day || null;
+        if (beside) history.replaceState(null, '', `#/footage/${encodeURIComponent(beside)}`);
+        goneTo = null;
+      }
       drawStrip();
     }
 
@@ -257,7 +305,7 @@ export default {
       gone.innerHTML = gone.hidden ? '' : `<p>${esc(meta.error)}</p><button class="btn sm" type="button" data-drive-gone>${DRIVE_GONE.button}</button>`;
       if (!days.length) {
         strip.innerHTML = '';
-        dayBox.innerHTML = empty(meta?.error ? 'The footage can’t be read' : meta?.scanning ? 'Scanning…' : 'No footage here', meta?.error ? esc(meta.error) : keep.category !== 'all' || keep.protectedOnly ? 'Try another filter.' : 'Recordings show up here once the vehicle has some.');
+        dayBox.innerHTML = !meta?.error && !meta?.scanning && filtered() ? noMatch() : empty(meta?.error ? 'The footage can’t be read' : meta?.scanning ? 'Scanning…' : 'No footage here', meta?.error ? esc(meta.error) : 'Recordings show up here once the vehicle has some.');
         return;
       }
       const html = days.map((d) => frame(v, d, d.day === chosen)).join('')
@@ -274,9 +322,9 @@ export default {
       if (!chosen) return;
       const day = chosen;
       // an answer counts only while the page still asks for the same day and filters
-      const { category, protectedOnly } = keep;
+      const { category, protectedOnly } = filt;
       const asked = view;
-      const late = () => dead || day !== chosen || asked !== view || category !== keep.category || protectedOnly !== keep.protectedOnly;
+      const late = () => dead || day !== chosen || asked !== view || category !== filt.category || protectedOnly !== filt.protectedOnly;
       if (!dayBox.querySelector('.day-head') || dayBox.dataset.day !== day) { dayBox.innerHTML = '<p class="loading">Loading the recordings…</p>'; dayHtml = ''; }
       dayBox.dataset.day = day;
       try {
@@ -301,9 +349,9 @@ export default {
 
     // the day by the hour, earliest first as its recordings are
     function hoursPart() {
-      if (!byHour.length) return empty('Nothing that day', keep.protectedOnly || keep.category !== 'all' ? 'No footage matches this filter.' : 'No footage that day.');
+      if (!byHour.length) return filtered() ? noMatch() : empty('Nothing that day', 'No footage left on this day.');
       const open = (h) => `#/viewer/${encodeURIComponent(v.id)}/day/${encodeURIComponent(chosen)}?hour=${String(h).padStart(2, '0')}`;
-      return hoursHtml(byHour, { latestFirst: false, vehicleId: v.id, h24: clockPref.h24, bytes, play: open, export: (h) => `${open(h)}&export=1`, link: 'btn sm', tag: hourTag });
+      return hoursHtml(byHour, { latestFirst: false, vehicleId: v.id, h24: clockPref.h24, bytes, play: (h) => `${open(h)}&autoplay=1`, export: (h) => `${open(h)}&export=1`, link: 'btn sm', tag: hourTag });
     }
 
     function drawDay() {
@@ -312,7 +360,7 @@ export default {
       const sel = recs.filter((r) => selected.has(r.id));
       const plays = hourly ? byHour.length > 0 : recs.some((r) => r.clipCount !== 0);
       const html = `<div class="day-head"><div><p class="muted small">${d ? `${plural(d.recordings, 'recording')} · ${footMinutes(d.minutes)} · ${esc(bytes(d.bytes))}` : ''}</p><h2>${esc(dayTitle(chosen))}</h2></div>
-        <div class="row">${plays ? `<a class="btn primary" href="#/viewer/${encodeURIComponent(v.id)}/day/${encodeURIComponent(chosen)}">${icon('play')} Play day</a>` : ''}
+        <div class="row">${plays ? `<a class="btn primary" href="#/viewer/${encodeURIComponent(v.id)}/day/${encodeURIComponent(chosen)}?autoplay=1">${icon('play')} Play day</a>` : ''}
           ${hourly ? '' : `<button class="btn" type="button" data-select-all>${icon('select')} Select all</button>`}
           <button class="btn" type="button" data-trash-day="day">${icon('trash')} Delete this day</button>
           <button class="btn" type="button" data-trash-day="through">Delete through this date</button></div></div>
@@ -324,11 +372,24 @@ export default {
           <button class="btn sm" type="button" data-bulk="unprotect"${sel.some((r) => r.protected) ? '' : ' disabled'}>${icon('unlock')} Unprotect</button>
           <button class="btn sm danger" type="button" data-bulk="trash">${icon('trash')} Move to Bin</button>
           <button class="btn sm ghost" type="button" data-bulk="clear">Clear</button></div>` : ''}
-        ${hourly ? hoursPart() : recs.length ? `<div class="recs">${recs.map((r) => card(v, r, selected.has(r.id), open.has(r.id))).join('')}</div>` : empty('Nothing that day', keep.protectedOnly ? 'No protected recordings that day.' : 'No recordings match this filter.')}`;
+        ${hourly ? hoursPart() : recs.length ? `<div class="recs">${recs.map((r) => card(v, r, selected.has(r.id), open.has(r.id))).join('')}</div>` : filtered() ? noMatch() : empty('Nothing that day', 'No footage left on this day.')}`;
       if (html === dayHtml && dayBox.querySelector('.day-head')) return;
       dayHtml = html;
       dayBox.innerHTML = html;
       if (!hourly) for (const id of open) loadFiles(id);
+      back?.show(dayBox);
+      showAt();
+    }
+    // the recording with the clip asked for: marked, and in sight once
+    function showAt() {
+      const r = at && shown === 'recordings' ? recordingAt(recs, at) : null;
+      const row = r && $(`.rec[data-id="${CSS.escape(r.id)}"]`, dayBox);
+      if (!row) return;
+      row.classList.add('at');
+      if (!scrollTo) return;
+      scrollTo = false;
+      row.scrollIntoView({ block: 'center', behavior: 'instant' });
+      if (!document.activeElement || document.activeElement === document.body) row.querySelector('[data-play]')?.focus({ preventScroll: true });
     }
 
     async function loadFiles(id) {
@@ -336,7 +397,7 @@ export default {
       if (!list) return;
       try {
         const d = await api(`/api/vehicles/${encodeURIComponent(v.id)}/recordings/${encodeURIComponent(id)}`);
-        const ev = d.event ? `<li><span>${icon('pin', 'ico-sm')} ${esc([humanize(d.event.reason), d.event.city, d.event.street].filter(Boolean).join(' · ') || 'Event')}</span><span></span><span></span></li>` : '';
+        const ev = d.event ? `<li><span>${icon('pin', 'ico-sm')} ${esc([reasonText(d.event.reason), d.event.city, d.event.street].filter(Boolean).join(' · ') || 'Event')}</span><span></span><span></span></li>` : '';
         list.innerHTML = ev + d.files.map((f) => `<li><span title="${esc(f.rel)}">${esc(f.rel.split('/').pop())}</span><span>${'codec' in f ? (f.codec ? `<span class="chip ${ENCODED.has(f.codec) ? 'violet' : ''}" style="font-size:12px;padding:1px 8px">${esc(CODEC[f.codec] || f.codec)}</span>` : '<span class="muted">checking</span>') : ''} <span class="muted">${esc(bytes(f.size))}</span></span><a class="btn icon ghost" href="/api/media?path=${encodeURIComponent(f.path)}" download aria-label="Download ${esc(f.rel.split('/').pop())}">${icon('download', 'ico-sm')}</a></li>`).join('');
       } catch (err) {
         list.innerHTML = `<li><span>${esc(err.message)}</span></li>`;
@@ -351,20 +412,37 @@ export default {
       await loadDay();
     }
 
+    // the day to show once this one is gone: the next older, or newer (everything older went with it)
+    function dayBeside(day, through) {
+      const i = dates.indexOf(day);
+      goneTo = i < 0 ? null : { day, next: (through ? '' : dates[i + 1]) || dates[i - 1] || '' };
+    }
+
     async function trash(ids) {
       const list = recs.filter((r) => ids.includes(r.id));
       const size = list.reduce((n, r) => n + r.bytes, 0);
       const can = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-preview`, { body: { ids } }).then((x) => x.can, () => null);
       if (!(await confirmDialog({
         title: `Move ${plural(ids.length, 'recording')} to the Recycle Bin?`,
-        body: `<p>${esc(bytes(size))} moves to the Recycle Bin on the same share. It stays there until you empty it, or until your cleanup policy does if it is set to. You can restore it until then.</p>${list.some((r) => r.protected) ? '<p>Protected recordings are skipped.</p>' : ''}${canWithHtml(can, false)}`,
+        body: `<p>${esc(bytes(size))} moves to the Recycle Bin on the same share. It stays there until you empty it, or until your cleanup policy does if it is set to. You can restore it until then. ${SPACE_LATER}</p>${list.some((r) => r.protected) ? '<p>Protected recordings are skipped.</p>' : ''}${canWithHtml(can, false)}`,
         ok: 'Move to Bin'
       }))) return;
       const withCan = withCanChecked();
+      // (before it is sent: a live update can list the days again before the answer is here)
+      dayBeside(chosen, false);
       try {
         const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash`, { body: { ids, ...(withCan ? { withCan: true } : {}) } });
         const why = out.skipped?.length ? ` ${out.skipped.length} skipped (${[...new Set(out.skipped.map((s) => s.reason))].join(', ')}).` : '';
-        toast(`${plural(out.moved?.length || 0, 'recording')} moved to the Bin (${bytes(out.bytes)}).${why}${canToast(out.can)}`, out.skipped?.length && !out.moved?.length ? 'bad' : 'ok');
+        toast(`${plural(out.moved?.length || 0, 'recording')} moved to the Bin (${bytes(out.bytes)}).${out.moved?.length ? ` ${SPACE_LATER}` : ''}${why}${canToast(out.can)}${out.moved?.length && out.can?.removed ? ' Undo brings back only the footage.' : ''}`, out.skipped?.length && !out.moved?.length ? 'bad' : 'ok', out.moved?.length ? {
+          label: 'Undo',
+          async run() {
+            const done = await undoMove(v.id, list, out.moved, api);
+            if (!done) return; // (signed out)
+            toast(done.text, done.ok ? 'ok' : 'bad');
+            await loadVehicles().catch(() => {});
+            if (!dead) await reload();
+          }
+        } : null);
         ids.forEach((id) => selected.delete(id));
       } catch (err) { toast(err.message, 'bad'); }
       await loadVehicles().catch(() => {});
@@ -375,7 +453,7 @@ export default {
     async function trashDays(through) {
       // the day and filter asked about are the ones moved, whatever the page shows by then
       const day = chosen;
-      const { category } = keep;
+      const { category } = filt;
       const req = { day, through, category };
       let pre;
       try {
@@ -389,22 +467,24 @@ export default {
       if (!(await confirmDialog({
         title: through ? 'Delete through this date?' : 'Delete this day?',
         body: `${pre.recordings ? `<p>${plural(pre.recordings, 'recording')} from ${what}${category === 'all' ? '' : ` (${esc(category)} only)`}, ${esc(bytes(pre.bytes))}${through && pre.days > 1 ? ` over ${plural(pre.days, 'day')}` : ''}, move to the Recycle Bin.</p>` : ''}${crossingHtml(pre, through, bytes)}
-          <p class="muted">They stay in the Bin until you empty it, or until your cleanup policy does if it is set to.${pre.protected ? ` ${plural(pre.protected, 'protected recording')} stay${pre.protected === 1 ? 's' : ''}.` : ''}${runsOnText(pre)}${laterText(pre.arrivedLater)}</p>${canWithHtml(pre.can || (!pre.recordings && pre.crossing?.can), through)}`,
+          <p class="muted">They stay in the Bin until you empty it, or until your cleanup policy does if it is set to.${pre.protected ? ` ${plural(pre.protected, 'protected recording')} stay${pre.protected === 1 ? 's' : ''}.` : ''}${runsOnText(pre)}${laterText(pre.arrivedLater)} ${SPACE_LATER}</p>${canWithHtml(pre.can || (!pre.recordings && pre.crossing?.can), through)}`,
         ok: through ? 'Delete through this date' : 'Delete this day',
         danger: true
       }))) return;
       const withCan = withCanChecked();
       const crossing = crossingChecked();
       if (!pre.recordings && !crossing) { toast('Nothing was moved.'); return; }
+      if (chosen === day) dayBeside(day, through); // (before it is sent, as above)
       try {
         const out = await api(`/api/vehicles/${encodeURIComponent(v.id)}/trash-days`, { body: { ...req, ...(withCan ? { withCan: true } : {}), ...(crossing ? { crossing: true } : {}) } });
-        toast(`Moving ${movingText(out, bytes)} to the Bin${withCan ? ', and deleting its CAN data' : ''}. Jobs shows the progress.`);
+        toast(`Moving ${movingText(out, bytes)} to the Bin${withCan ? ', and deleting its CAN data' : ''}. Jobs shows the progress. ${SPACE_LATER}`, 'ok', { label: 'Open Recycle Bin', run: () => ctx.go('#/bin') });
         selected.clear();
       } catch (err) { toast(err.message, 'bad'); }
     }
 
     const offHours = wireHours(dayBox, {
       async onView(to) {
+        dropAt();
         view = to;
         selected.clear();
         await loadDay();
@@ -415,6 +495,7 @@ export default {
 
     const choose = (day, scroll = true) => {
       if (!day || day === chosen) return;
+      at = '';
       chosen = day;
       selected.clear();
       history.replaceState(null, '', `#/footage/${encodeURIComponent(day)}`);
@@ -437,10 +518,20 @@ export default {
       }
       const cat = t.closest('[data-cat]');
       if (cat) {
-        keep.category = cat.dataset.cat;
-        $$('[data-cat]', body).forEach((b) => b.setAttribute('aria-pressed', String(b === cat)));
+        dropAt();
+        setFilter({ category: cat.dataset.cat });
+        drawFilter();
         selected.clear();
         await reload();
+        return;
+      }
+      if (t.closest('[data-show-all]')) {
+        dropAt();
+        setFilter({ category: 'all', protectedOnly: false });
+        drawFilter();
+        await reload();
+        // (the button is gone: the keyboard goes to the filter it changed)
+        if (!dead && document.activeElement === document.body) $('[data-cat="all"]', body)?.focus({ preventScroll: true });
         return;
       }
       const fr = t.closest('.frame[data-day]');
@@ -473,7 +564,11 @@ export default {
       const rec = t.closest('.rec');
       if (!rec) return;
       const id = rec.dataset.id;
-      if (t.closest('[data-play]')) { ctx.go(`#/viewer/${encodeURIComponent(v.id)}/${encodeURIComponent(id)}`); return; }
+      if (t.closest('[data-play]')) {
+        leaveFootage({ ...now(), row: id });
+        ctx.go(`#/viewer/${encodeURIComponent(v.id)}/${encodeURIComponent(id)}?autoplay=1`);
+        return;
+      }
       const pr = t.closest('[data-protect]');
       if (pr) { protect([id], pr.dataset.protect === 'on'); return; }
       if (t.closest('[data-trash]')) { trash([id]); return; }
@@ -485,7 +580,7 @@ export default {
     });
     body.addEventListener('change', async (e) => {
       const t = e.target;
-      if (t.id === 'prot') { keep.protectedOnly = t.value; selected.clear(); await reload(); return; }
+      if (t.id === 'prot') { dropAt(); setFilter({ protectedOnly: t.value }); selected.clear(); await reload(); return; }
       if (t.id === 'jump' && t.value) {
         const want = t.value;
         const has = dates.includes(want) ? want : dates.find((d) => d <= want) || dates[dates.length - 1];
@@ -521,13 +616,15 @@ export default {
     });
 
     await reload();
-    if (chosen) $(`.frame[data-day="${CSS.escape(chosen)}"]`, strip)?.scrollIntoView({ block: 'nearest', inline: 'center' });
+    // the chosen day in the middle of the strip (sideways only: the page may be at a recording by now)
+    const on = !dead && chosen && $(`.frame[data-day="${CSS.escape(chosen)}"]`, strip);
+    if (on) strip.scrollLeft += on.getBoundingClientRect().left - strip.getBoundingClientRect().left - (strip.clientWidth - on.offsetWidth) / 2;
     return {
       async refresh() {
         usb.refresh();
         await reload();
       },
-      destroy() { dead = true; offHours(); usb.destroy(); }
+      destroy() { dead = true; offHours(); offLeaving(); usb.destroy(); }
     };
   }
 };

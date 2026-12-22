@@ -307,10 +307,54 @@ impl Thumbnails {
 
     /// The cache file of a clip as it is now: sha1 of "real path|size|floor(mtimeMs)", as thumbnails.js names it.
     pub fn key(real: &Path, md: &std::fs::Metadata) -> String {
-        let mtime = crate::scanner::ms_of(md.mtime(), md.mtime_nsec()).floor();
+        Self::key_of(real, md.size(), crate::scanner::ms_of(md.mtime(), md.mtime_nsec()))
+    }
+
+    fn key_of(real: &Path, size: u64, mtime_ms: f64) -> String {
         let mut h = sha1_smol::Sha1::new();
-        h.update(format!("{}|{}|{}", real.to_string_lossy(), md.size(), mtime as i64).as_bytes());
+        h.update(format!("{}|{size}|{}", real.to_string_lossy(), mtime_ms.floor() as i64).as_bytes());
         h.digest().to_string()
+    }
+
+    /// A clip was converted in place and shows the same frames at the same times: the picture made
+    /// of the original, a file of that size and time, is kept for it with what is known of its
+    /// light, so ffmpeg does not make it again. Nothing changes when the clip has a picture of its
+    /// own already, or the original had none. `real`: the clip's checked real path.
+    pub fn carry_over(&self, real: &Path, old_size: u64, old_mtime_ms: f64) {
+        let Ok(md) = std::fs::metadata(real) else { return };
+        let (old, new) = (Self::key_of(real, old_size, old_mtime_ms), Self::key(real, &md));
+        let file = |key: &str, ext: &str| self.dir.join(format!("{key}{ext}"));
+        let (out, dark) = (file(&new, ".jpg"), file(&new, ".dark.jpg"));
+        // (most clips never had a picture: looked at first, so a request for one of those does not wait
+        // here and go without)
+        if old == new || !(has_bytes(&file(&old, ".jpg")) || has_bytes(&file(&old, ".dark.jpg"))) {
+            return;
+        }
+        // (its turn is taken as one that makes a picture takes it: a request waits for this one,
+        // and a picture being made now is left to be made)
+        if !self.busy.lock().unwrap().insert(out.clone()) {
+            return;
+        }
+        if !has_bytes(&out) && !has_bytes(&dark) {
+            for (from, to) in [(file(&old, ".jpg"), &out), (file(&old, ".dark.jpg"), &dark)] {
+                if !has_bytes(&from) {
+                    continue;
+                }
+                // (read before the file moves: the list only counts pictures that are there)
+                let light = self.seen.lock().unwrap().get_or_insert_with(|| self.looked_at_before()).get(&from).copied();
+                if std::fs::rename(&from, to).is_ok() {
+                    if let Some(light) = light {
+                        self.see(to, light);
+                    }
+                    if let Some(seen) = self.seen.lock().unwrap().as_mut() {
+                        seen.remove(&from);
+                    }
+                }
+                break;
+            }
+        }
+        self.busy.lock().unwrap().remove(&out);
+        self.changed.notify_all();
     }
 
     /// A JPEG of this clip (made if needed, again when a power cut left it empty); Ok(None) when
@@ -779,6 +823,42 @@ mod tests {
         assert_eq!(start(&ffmpeg).picture(&clip).unwrap().unwrap(), again);
         assert_eq!((frames(&log).len(), looks()), made);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_clip_converted_in_place_keeps_its_picture_and_what_is_known_of_its_light() {
+        // lit at 3 seconds, or dark all through
+        for lit in ["3", "never"] {
+            let (dir, clip, log) = dark_dir(&format!("carried-{lit}"));
+            let runs = || (frames(&log).len(), frames(&PathBuf::from(format!("{}.looks", log.display()))).len());
+            let ffmpeg = fake::ffmpeg_dark(&dir, &log, lit);
+            let start = || Thumbnails::new(dir.join("cache"), ffmpeg.clone(), 1);
+            let t = start();
+            let was = t.picture(&clip).unwrap().unwrap();
+            assert_eq!(was.dark.is_some(), lit == "never");
+            let made = runs();
+            let md = std::fs::metadata(&clip).unwrap();
+            let old = (md.len(), crate::scanner::ms_of(md.mtime(), md.mtime_nsec()));
+            std::fs::write(&clip, b"converted, another size").unwrap();
+            // (an original of another size or time is not this one's)
+            t.carry_over(&clip, old.0 + 1, old.1);
+            t.carry_over(&clip, old.0, old.1 - 5000.0);
+            assert!(was.file.exists());
+            t.carry_over(&clip, old.0, old.1);
+            let now = t.picture(&clip).unwrap().unwrap();
+            assert!(now.file != was.file && !was.file.exists());
+            assert_eq!((now.dark, runs()), (was.dark, made), "nothing runs");
+            assert_eq!(start().picture(&clip).unwrap().unwrap(), now, "also after a restart");
+            assert_eq!((runs(), pictures(&dir.join("cache"))), (made, 1));
+            // a picture the clip has of its own is not replaced
+            let older = t.dir.join(format!("{}.jpg", Thumbnails::key_of(&clip, 1, 1.0)));
+            std::fs::write(&older, b"\xff\xd8older").unwrap();
+            let kept = std::fs::read(&now.file).unwrap();
+            t.carry_over(&clip, 1, 1.0);
+            assert!(older.exists());
+            assert_eq!((t.picture(&clip).unwrap().unwrap(), std::fs::read(&now.file).unwrap()), (now, kept));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

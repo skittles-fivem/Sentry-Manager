@@ -3,9 +3,10 @@
 // Per car (Encoding per vehicle) is its sub-tab (Policies | Per car, web/subTabs.js): #/policies/<tab>,
 // each the page module it always was, taken down with the page.
 import { pickSubTab, subTabsHtml } from '/web/subTabs.js';
-import { emptyLine, firstRunText, ranText, BIN_WAITS } from '/web/cleanupNotes.js';
+import { emptyLine, firstRunText, ranText, nextRunWords, BIN_WAITS } from '/web/cleanupNotes.js';
+import { fillServerClock } from '/web/serverClock.js';
 import perCar from './vehicles.js';
-import { h, ico, api, app, car, size, count, stamp, toast, ask, act, pill, panelHead, blank, liveDraw } from '../core.js';
+import { h, ico, api, app, car, size, count, stamp, toast, ask, act, pill, panelHead, blank, liveDraw, clockPref } from '../core.js';
 
 const CATS = [['Recent', 'cyan'], ['Sentry', 'org'], ['Saved', 'grn'], ['Other', '']];
 
@@ -32,18 +33,21 @@ const retention = {
           if (d.error) return `<section class="panel hud">${panelHead(h(v.name))}<p class="badtx">${h(d.error)}</p></section>`;
           const p = d.policy;
           const pv = d.preview || {};
+          const next = nextRunWords(p);
           return `<form class="panel hud form pol${v.id === cur?.id ? ' cyan' : ''}" data-v="${h(v.id)}">
             ${panelHead(`${ico('policy')}${h(v.name)}`, p.enabled ? pill('runs daily', 'grn') : pill('off', ''))}
             <label class="chk"><input type="checkbox" name="enabled"${p.enabled ? ' checked' : ''}> Run this policy every day</label>
             <div class="keep">${CATS.map(([c, tone]) => `<label class="fld keep-i k-${tone || 'none'}"><span>${c}</span><span class="keep-in"><input class="in num" type="number" inputmode="numeric" min="1" max="3650" name="keep-${c}" value="${h(p.keepDays?.[c] ?? '')}" placeholder="forever" aria-label="Keep ${c} recordings for this many days"><span class="small faint">days</span></span></label>`).join('')}</div>
             <label class="fld" style="max-width:220px">Run at (server time)<input class="in num" type="time" name="runAt" value="${h(p.runAt || '03:30')}"></label>
+            <p class="small faint wrap-any" data-server-clock hidden></p>
             <label class="fld" style="max-width:320px">Empty the Recycle Bin after (days)<input class="in num" type="number" inputmode="numeric" min="1" max="365" name="binDays" value="${h(p.binDays ?? '')}" placeholder="never: you empty it"></label>
             <label class="fld" style="max-width:320px">Keep the footage under (GB)<input class="in num" type="number" inputmode="decimal" min="1" step="any" name="maxGB" value="${h(p.maxGB ?? '')}" placeholder="no limit"></label>
-            <div class="note ${pv.recordings ? 'org' : ''}">${pv.recordings ? `With the saved settings the next run moves <b>${count(pv.recordings, 'recording')}</b> (<b>${size(pv.bytes)}</b>) to the Recycle Bin.` : pv.known === false ? `The footage could not be read yet, so what would move is not known.${pv.reason ? ` ${h(pv.reason)}` : ''}` : 'With the saved settings nothing would move right now.'}
+            <div class="note ${pv.recordings && !next.off ? 'org' : ''}">${pv.recordings ? `${h(next.text)} <b>${count(pv.recordings, 'recording')}</b> (<b>${size(pv.bytes)}</b>) to the Recycle Bin.` : pv.known === false ? `The footage could not be read yet, so what would move is not known.${pv.reason ? ` ${h(pv.reason)}` : ''}` : 'With the saved settings nothing would move right now.'}
               ${p.lastTryAt && p.lastResult?.error ? `<br><span class="small">The last try, ${h(stamp(p.lastTryAt))}, did not run: ${h(p.lastResult.error)}</span>` : p.lastRunAt ? `<br><span class="small">Last run ${h(stamp(p.lastRunAt))}: ${p.lastResult?.error ? h(p.lastResult.error) : h(`${p.lastResult?.moved ?? 0} moved, ${p.lastResult?.skipped ?? 0} skipped`)}.${p.lastResult?.binWaits ? BIN_WAITS : ''}</span>` : p.lastResult?.error ? `<br><span class="small">The last try did not run: ${h(p.lastResult.error)}</span>` : firstRunText(p) ? `<br><span class="small">${h(firstRunText(p))}</span>` : ''}</div>
             <div class="row"><button class="btn go" type="submit">Save policy</button><button class="btn" type="button" data-run>${ico('play')}Run now…</button></div>
           </form>`;
         }).join('')}</div>`;
+      fillServerClock(el, { h24: () => clockPref.h24 });
       status(`${all.filter(([, d]) => d.policy?.enabled).length} of ${count(all.length, 'vehicle')} on a schedule`);
       el.querySelectorAll('form.pol').forEach((form) => {
         const id = form.dataset.v;

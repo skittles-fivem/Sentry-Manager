@@ -118,7 +118,7 @@ async function panelOn(t, answers, view = {}) {
     const el = made.at(-1);
     await panel.open();
     await settled();
-    return { panel, $: (k) => el.querySelector(`[data-x="${k}"]`), click: async (k, data) => { await el.querySelector(`[data-x="${k}"]`).click(data); await settled(); } };
+    return { panel, el, $: (k) => el.querySelector(`[data-x="${k}"]`), click: async (k, data) => { await el.querySelector(`[data-x="${k}"]`).click(data); await settled(); } };
   };
   return {
     open, asked, toasts, settled, ticking: () => ticks.size,
@@ -408,4 +408,88 @@ test('a cancel that comes too late shows the finished video, and one that fails 
   assert.match($('state').textContent, /^Ready/);
   assert.equal($('download').hidden, false);
   panel.destroy();
+});
+
+/** Something on globalThis for one test. */
+function put(t, name, value) {
+  const was = Object.getOwnPropertyDescriptor(globalThis, name);
+  Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+  t.after(() => { if (was) Object.defineProperty(globalThis, name, was); else delete globalThis[name]; });
+}
+
+test('the camera chosen last is chosen again, and clips without it do not change the choice', async (t) => {
+  const kept = new Map();
+  put(t, 'localStorage', { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v) });
+  const both = DAY_A.map((c) => ({ ...c, files: { ...c.files, back: c.files.front.replace('front', 'back') } }));
+  const view = { clips: both };
+  const page = await panelOn(t, () => ({ exports: [] }), view);
+  // (the list of a pretend page has the options its html names)
+  const camera = ($) => {
+    const sel = $('camera');
+    Object.defineProperty(sel, 'options', { get: () => [...sel.innerHTML.matchAll(/value="(\w+)"/g)].map((m) => ({ value: m[1] })) });
+    return sel;
+  };
+  const first = await page.open();
+  const sel = camera(first.$);
+  first.panel.reset();
+  await first.click('set-start');
+  assert.equal(sel.value, 'grid');
+  first.el.on.change({ target: { value: 'back', dataset: {}, matches: (s) => s.includes('"camera"') } });
+  assert.deepEqual([sel.value, kept.get('sentry-export-camera')], ['back', 'back']);
+  first.panel.destroy();
+  view.clips = DAY_A;
+  const next = await page.open();
+  const again = camera(next.$);
+  await next.click('set-start');
+  assert.equal(again.value, 'grid', 'these clips have no rear camera');
+  assert.equal(kept.get('sentry-export-camera'), 'back');
+  view.clips = both;
+  await page.tick();
+  await next.click('set-start');
+  assert.equal(again.value, 'back');
+  next.panel.destroy();
+});
+
+test('on a phone the panel opens small, and whole when there is something to read or to press', async (t) => {
+  put(t, 'matchMedia', () => ({ matches: true }));
+  const page = await panelOn(t, (method) => (method === 'POST' ? exported('done') : { exports: [exported('done')] }), { clips: DAY_A });
+  const { panel, $, click } = await page.open();
+  const again = async () => { panel.close(); await panel.open(); await page.settled(); };
+  await again();
+  assert.equal($('size').textContent, 'Larger');
+  assert.match($('hint').textContent, /ready to download: press Larger/);
+  await click('size');
+  assert.equal($('size').textContent, 'Smaller');
+  await again();
+  panel.close();
+  await panel.openWith();
+  assert.equal($('size').textContent, 'Smaller', 'its marks are set: Export is shown');
+  await again();
+  assert.equal($('size').textContent, 'Larger');
+  await click('size');
+  await click('go');
+  await again();
+  assert.equal($('size').textContent, 'Smaller', 'a finished export has its download');
+  panel.destroy();
+});
+
+test('the keys that move the video get out of the panel from a button, and no others', async (t) => {
+  const page = await panelOn(t, () => ({ exports: [] }), { clips: DAY_A });
+  const { panel, el } = await page.open();
+  const out = (key, button) => {
+    let stopped = false;
+    el.on.keydown({ key, target: { closest: (s) => (button && s.includes('button') ? {} : null) }, preventDefault() {}, stopPropagation() { stopped = true; } });
+    return !stopped;
+  };
+  assert.deepEqual(['ArrowLeft', 'ArrowRight', ',', '.'].map((k) => out(k, true)), [true, true, true, true]);
+  assert.deepEqual(['e', ' ', 'Enter', 'ArrowUp'].map((k) => out(k, true)), [false, false, false, false]);
+  assert.deepEqual(['ArrowLeft', '.', '1'].map((k) => out(k, false)), [false, false, false], 'typed in a box or a list');
+  panel.destroy();
+});
+
+test('the small panel keeps clear of the player controls on a phone held sideways too', () => {
+  const src = read('web/exportPanel.js');
+  // (the same screens as those it opens small on)
+  assert.match(src, /@media \(max-width:600px\),\(max-height:480px\)\{\.xp\.xp-small\{bottom:var\(--xp-low,8px\)/);
+  assert.match(src, /matchMedia\?\.\('\(max-width:600px\), \(max-height:480px\)'\)/);
 });

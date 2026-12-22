@@ -4,47 +4,89 @@
 //! modification time (the Node server's names: sha1 of "t2|path|size|mtime"),
 //! so a converted clip (new size and time) is read again. At most
 //! `telemetryReads` clips are read at once; the cache keeps the newest 4,000.
+//!
+//! The line on a map (?every=8) needs every 8th frame alone: it is read and
+//! cached by itself (<key>-8.json) until the whole clip is.
 
 use super::js;
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_FILE: u64 = 1024 * 1024 * 1024;
 const MAX_CACHE_FILES: usize = 4000;
 
-/// scanner.js limiter: at most max() at once, read each time. Background readers (the speed
-/// index's full reads) leave the way to someone waiting for a clip in the Viewer: a Viewer read
-/// may take one slot over max() while background reads hold them all, and background reads
-/// wait while a Viewer read waits.
+/// scanner.js limiter: at most max() at once, read each time. Who waits for the clip on the
+/// screen goes first, then the lines on the map (every clip of a day), then background readers
+/// (the speed index's full reads): each waits while one before it waits, and may take one slot
+/// over max() while readers after it hold them all.
 pub struct Limiter {
     max: Box<dyn Fn() -> usize + Send + Sync>,
     busy: Mutex<Busy>,
     freed: Condvar,
 }
 
+/// Who a slot is for, the first to go first.
+#[derive(Clone, Copy, PartialEq)]
+enum For {
+    Screen,
+    Line,
+    Background,
+}
+
 #[derive(Default)]
 struct Busy {
+    /// reads now, and of those the ones for a line on a map and in the background
     now: usize,
+    line: usize,
     background: usize,
+    /// waiting for a slot: for the screen, for a line on a map, in the background
     waiting: usize,
-    /// background reads waiting for a slot
+    line_waiting: usize,
     background_waiting: usize,
 }
 
-pub struct Slot<'a>(&'a Limiter, bool);
+impl Busy {
+    fn waiting_for(&mut self, who: For) -> &mut usize {
+        match who {
+            For::Screen => &mut self.waiting,
+            For::Line => &mut self.line_waiting,
+            For::Background => &mut self.background_waiting,
+        }
+    }
+
+    fn room(&self, who: For, max: usize) -> bool {
+        // (reads that go as soon as this one or sooner: one more may start while they are fewer
+        // than max, but never more than one over it in all)
+        let (first, ahead) = match who {
+            For::Screen => (true, self.now - self.line - self.background),
+            For::Line => (self.waiting == 0, self.now - self.background),
+            For::Background => (self.waiting == 0 && self.line_waiting == 0, self.now),
+        };
+        first && (self.now < max || (ahead < max && self.now < max + 1))
+    }
+
+    /// One read more of these, or one less.
+    fn count(&mut self, who: For, more: bool) {
+        let step = |n: &mut usize| if more { *n += 1 } else { *n -= 1 };
+        step(&mut self.now);
+        match who {
+            For::Screen => {}
+            For::Line => step(&mut self.line),
+            For::Background => step(&mut self.background),
+        }
+    }
+}
+
+pub struct Slot<'a>(&'a Limiter, For);
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        let mut b = self.0.busy.lock().unwrap();
-        b.now -= 1;
-        if self.1 {
-            b.background -= 1;
-        }
-        drop(b);
+        self.0.busy.lock().unwrap().count(self.1, false);
         self.0.freed.notify_all();
     }
 }
@@ -55,19 +97,25 @@ impl Limiter {
     }
     /// Wait for a free slot; it is given back when the slot is dropped.
     pub fn take(&self) -> Slot<'_> {
-        self.take_by(None).expect("waits until there is one")
+        self.take_by(For::Screen, None).expect("waits until there is one")
     }
     /// take(), but None when no slot came free by `until` (one free now is given even after it).
     pub fn take_until(&self, until: Instant) -> Option<Slot<'_>> {
-        self.take_by(Some(until))
+        self.take_by(For::Screen, Some(until))
     }
-    fn take_by(&self, until: Option<Instant>) -> Option<Slot<'_>> {
+    /// take_until() for a line on a map: after those who wait for the clip on the screen.
+    pub fn take_line_until(&self, until: Instant) -> Option<Slot<'_>> {
+        self.take_by(For::Line, Some(until))
+    }
+    /// A slot for background reading: only while nobody waits for one of the others.
+    pub fn take_background(&self) -> Slot<'_> {
+        self.take_by(For::Background, None).expect("waits until there is one")
+    }
+    fn take_by(&self, who: For, until: Option<Instant>) -> Option<Slot<'_>> {
         let mut b = self.busy.lock().unwrap();
-        b.waiting += 1;
+        *b.waiting_for(who) += 1;
         let got = loop {
-            let max = (self.max)().max(1);
-            let foreground = b.now - b.background;
-            if b.now < max || (foreground < max && b.now < max + 1) {
+            if b.room(who, (self.max)().max(1)) {
                 break true;
             }
             b = match until {
@@ -81,29 +129,17 @@ impl Limiter {
                 }
             };
         };
-        b.waiting -= 1;
+        *b.waiting_for(who) -= 1;
         if got {
-            b.now += 1;
+            b.count(who, true);
         }
-        let last = b.waiting == 0;
+        let last = *b.waiting_for(who) == 0;
         drop(b);
-        if last {
-            // (background readers wait for nobody to be waiting: a slot left free goes to them)
+        if last && who != For::Background {
+            // (those who go later wait for nobody to be waiting: a slot left free goes to them)
             self.freed.notify_all();
         }
-        got.then(|| Slot(self, false))
-    }
-    /// A slot for background reading: only while nobody waits for one with take().
-    pub fn take_background(&self) -> Slot<'_> {
-        let mut b = self.busy.lock().unwrap();
-        b.background_waiting += 1;
-        while b.now >= (self.max)().max(1) || b.waiting > 0 {
-            b = self.freed.wait(b).unwrap();
-        }
-        b.background_waiting -= 1;
-        b.now += 1;
-        b.background += 1;
-        Slot(self, true)
+        got.then(|| Slot(self, who))
     }
 }
 
@@ -190,7 +226,16 @@ pub struct Telemetry {
 
 /// The records as the dashboard takes them: {"v":1,"frames":[[ms, base64], …]}
 pub fn body_of(frames: &[(f64, Vec<u8>)]) -> String {
-    let mut s = String::from("{\"v\":1,\"frames\":[");
+    text_of("{\"v\":1,\"frames\":[", frames)
+}
+
+/// The records of a line on a map, as every_8th writes them.
+fn line_of(frames: &[(f64, Vec<u8>)]) -> String {
+    text_of("{\"v\":1,\"every\":8,\"frames\":[", frames)
+}
+
+fn text_of(head: &str, frames: &[(f64, Vec<u8>)]) -> String {
+    let mut s = String::from(head);
     for (i, (t, rec)) in frames.iter().enumerate() {
         if i > 0 {
             s.push(',');
@@ -217,6 +262,16 @@ pub fn every_8th(body: &[u8]) -> Option<String> {
     Some(format!("{{\"v\":1,\"every\":8,\"frames\":[[{}]]}}", kept.join("],[")))
 }
 
+/// A whole body thinned for a line on a map (one without frames as it is).
+fn thin(body: Bytes) -> Bytes {
+    every_8th(&body).map_or(body, Bytes::from)
+}
+
+/// The name a clip's line is cached and read under.
+fn line_name(key: &str) -> String {
+    format!("{key}-8")
+}
+
 impl Telemetry {
     pub fn new(dir: PathBuf, limit: Arc<Limiter>) -> Telemetry {
         Telemetry { dir, limit, pending: Mutex::new(HashMap::new()), since_sweep: Mutex::new(0), waiting: Places::new(WAITING_MOST, WAITING_EACH), line_wait: LINE_WAIT }
@@ -231,14 +286,16 @@ impl Telemetry {
     /// The file a clip's records are read from: itself, but for a front camera's file that does
     /// not open (the car lost power while writing it) the first of the same moment's other
     /// cameras that opens and has records, when any does. Err: the server is too busy to tell.
-    pub fn source(&self, real: &Path, who: &str) -> Result<PathBuf, Refused> {
+    /// `line`: asked for a line on a map (it waits its turn as one).
+    pub fn source(&self, real: &Path, who: &str, line: bool) -> Result<PathBuf, Refused> {
         let opens = |p: &Path| std::fs::File::open(p).is_ok_and(|f| crate::mp4::open_tree(&f).is_ok());
         let own = || Ok(real.to_path_buf());
         let Some(stem) = real.to_str().and_then(|p| p.strip_suffix("-front.mp4")) else { return own() };
         let Ok((_, key)) = self.identity(real) else { return own() };
         // (records read from it before: it is fine)
         let none = body_of(&[]).len() as u64;
-        if std::fs::metadata(self.dir.join(format!("{key}.json"))).is_ok_and(|m| m.len() > none) || opens(real) {
+        let kept = |name: &str| std::fs::metadata(self.cache_file(name)).is_ok_and(|m| m.len() > none);
+        if kept(&key) || kept(&line_name(&key)) || opens(real) {
             return own();
         }
         for cam in ["back", "left_repeater", "right_repeater", "left_pillar", "right_pillar"] {
@@ -246,8 +303,9 @@ impl Telemetry {
             if !std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) || !opens(&p) {
                 continue;
             }
-            match self.for_file(&p, who) {
-                Ok((_, body)) if body.len() as u64 > none => return Ok(p),
+            let found = self.identity(&p).and_then(|(md, key)| if line { self.line(&p, &md, &key, who) } else { self.body(&p, &md, &key, who) });
+            match found {
+                Ok(body) if body.len() as u64 > none => return Ok(p),
                 Err(e) if e.0 == 503 => return Err(e),
                 _ => {}
             }
@@ -279,58 +337,120 @@ impl Telemetry {
     /// request waiting for it (they share the one body). `who` asks: when too many wait, or the
     /// line does not move, the answer is busy().
     pub fn body(&self, real: &Path, md: &std::fs::Metadata, key: &str, who: &str) -> Result<Bytes, Refused> {
-        let key = key.to_string();
-        let cached = self.dir.join(format!("{key}.json"));
-        if let Ok(body) = std::fs::read_to_string(&cached) {
-            if !body.is_empty() {
-                return Ok(Bytes::from(body));
-            }
+        if let Some(body) = self.cached(key) {
+            return Ok(body);
         }
-        let Some(_place) = self.waiting.take(who) else { return Err(busy()) };
+        self.once(key, who, |until| {
+            let slot = self.limit.take_until(until).ok_or_else(busy)?;
+            self.read_whole(slot, real, md.size(), key)
+        })
+    }
+
+    /// body() for a line on a map: every 8th frame and the last. Of a clip not read whole before,
+    /// only those frames are read, where that does; it waits behind the clip on the screen.
+    pub fn line(&self, real: &Path, md: &std::fs::Metadata, key: &str, who: &str) -> Result<Bytes, Refused> {
+        let name = line_name(key);
+        if let Some(body) = self.cached(key) {
+            return Ok(thin(body));
+        }
+        if let Some(body) = self.cached(&name) {
+            return Ok(body);
+        }
+        // (the whole clip is being read now: its answer does)
+        let whole = self.pending.lock().unwrap().get(key).cloned();
+        if let Some(job) = whole {
+            let _place = self.waiting.take(who).ok_or_else(busy)?;
+            return Self::answer_of(&job, Instant::now() + self.line_wait * 2).map(thin);
+        }
+        self.once(&name, who, |until| {
+            let slot = self.limit.take_line_until(until).ok_or_else(busy)?;
+            // (read whole while this one waited)
+            if let Some(body) = self.cached(key) {
+                return Ok(thin(body));
+            }
+            match crate::telemetry::read_every_8th(real, md.size()) {
+                Some(frames) => {
+                    drop(slot);
+                    let body = Bytes::from(line_of(&frames));
+                    self.keep(&name, &body);
+                    Ok(body)
+                }
+                None => self.read_whole(slot, real, md.size(), key).map(thin),
+            }
+        })
+    }
+
+    fn cache_file(&self, name: &str) -> PathBuf {
+        self.dir.join(format!("{name}.json"))
+    }
+
+    fn cached(&self, name: &str) -> Option<Bytes> {
+        std::fs::read_to_string(self.cache_file(name)).ok().filter(|b| !b.is_empty()).map(Bytes::from)
+    }
+
+    /// Every record of a clip, read in this slot and cached.
+    fn read_whole(&self, slot: Slot, real: &Path, size: u64, key: &str) -> Result<Bytes, Refused> {
+        let read = crate::telemetry::read_records(real, size);
+        drop(slot);
+        let body = match read {
+            Ok(frames) => Bytes::from(body_of(&frames)),
+            Err(crate::telemetry::Fail::Parse(_)) => Bytes::from(body_of(&[])),
+            Err(crate::telemetry::Fail::Io(e)) => {
+                eprintln!("GET /api/telemetry: {e}");
+                return Err(Refused(500, "Internal error".into()));
+            }
+        };
+        self.keep(key, &body);
+        // (the line on a map is made from this one now)
+        let _ = std::fs::remove_file(self.cache_file(&line_name(key)));
+        Ok(body)
+    }
+
+    fn keep(&self, name: &str, body: &Bytes) {
+        // (a file of its own each time: a clip may be read whole for its line and for itself at once)
+        static WRITES: AtomicU64 = AtomicU64::new(0);
+        let cached = self.cache_file(name);
+        let _ = std::fs::create_dir_all(&self.dir);
+        let tmp = PathBuf::from(format!("{}.{}.{}.tmp", cached.display(), std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
+        if std::fs::write(&tmp, body).and_then(|_| std::fs::rename(&tmp, &cached)).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        let mut n = self.since_sweep.lock().unwrap();
+        *n += 1;
+        if *n >= 100 {
+            *n = 0;
+            self.sweep();
+        }
+    }
+
+    /// `read` once for every request asking for `name` meanwhile; it is told until when to wait
+    /// in line.
+    fn once(&self, name: &str, who: &str, read: impl FnOnce(Instant) -> Result<Bytes, Refused>) -> Result<Bytes, Refused> {
+        let _place = self.waiting.take(who).ok_or_else(busy)?;
         let asked = Instant::now();
         let (job, mine) = {
             let mut p = self.pending.lock().unwrap();
-            match p.get(&key) {
+            match p.get(name) {
                 Some(j) => (j.clone(), false),
                 None => {
                     let j: Pending = Arc::new((Mutex::new(None), Condvar::new()));
-                    p.insert(key.clone(), j.clone());
+                    p.insert(name.to_string(), j.clone());
                     (j, true)
                 }
             }
         };
         if mine {
-            let out = match self.limit.take_until(asked + self.line_wait) {
-                None => Err(busy()),
-                Some(_slot) => match crate::telemetry::read_records(real, md.size()) {
-                    Ok(frames) => Ok(Bytes::from(body_of(&frames))),
-                    Err(crate::telemetry::Fail::Parse(_)) => Ok(Bytes::from(body_of(&[]))),
-                    Err(crate::telemetry::Fail::Io(e)) => {
-                        eprintln!("GET /api/telemetry: {e}");
-                        Err(Refused(500, "Internal error".into()))
-                    }
-                },
-            };
-            if let Ok(body) = &out {
-                let _ = std::fs::create_dir_all(&self.dir);
-                let tmp = PathBuf::from(format!("{}.{}.tmp", cached.display(), std::process::id()));
-                if std::fs::write(&tmp, body).is_ok() {
-                    let _ = std::fs::rename(&tmp, &cached);
-                }
-                let mut n = self.since_sweep.lock().unwrap();
-                *n += 1;
-                if *n >= 100 {
-                    *n = 0;
-                    self.sweep();
-                }
-            }
+            let out = read(asked + self.line_wait);
             // (out of the pending first: whoever asks from now on is not given a busy answer of before)
-            self.pending.lock().unwrap().remove(&key);
+            self.pending.lock().unwrap().remove(name);
             *job.0.lock().unwrap() = Some(out);
             job.1.notify_all();
         }
         // (one who shares the job waits for its place in line and for the read)
-        let until = asked + self.line_wait * 2;
+        Self::answer_of(&job, asked + self.line_wait * 2)
+    }
+
+    fn answer_of(job: &Pending, until: Instant) -> Result<Bytes, Refused> {
         let mut r = job.0.lock().unwrap();
         while r.is_none() {
             let left = until.saturating_duration_since(Instant::now());
@@ -395,12 +515,13 @@ mod tests {
         // none of the others has any: the front file's own (empty) answer, kept
         clip(&cam("back"), 4, &[None; 8], 4);
         std::fs::write(cam("left_repeater"), b"").unwrap();
-        let source = |p: PathBuf| t.source(&p, "a").unwrap();
+        let source = |p: PathBuf| t.source(&p, "a", false).unwrap();
         assert_eq!(source(cam("front")), cam("front"));
         assert_eq!(&t.for_file(&cam("front"), "a").unwrap().1[..], body_of(&[]).as_bytes());
         // one has: its records, also after the empty answer was kept
         drive(&cam("right_repeater"), &[10.0, 11.0], 41.0, -87.0);
         assert_eq!(source(cam("front")), cam("right_repeater"));
+        assert_eq!(t.source(&cam("front"), "a", true).unwrap(), cam("right_repeater"), "for the line on the map too");
         // only a front file that does not open: never one that opens, nor another camera's
         assert_eq!(source(cam("left_repeater")), cam("left_repeater"));
         clip(&cam("front"), 4, &[None; 8], 4);
@@ -449,6 +570,115 @@ mod tests {
         assert!(t.for_file(&clips[0], "a").is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
+    /// the clip's metadata and key, and its line on a map
+    fn line(t: &Telemetry, clip: &Path) -> (String, Result<Bytes, Refused>) {
+        let (md, key) = t.identity(clip).unwrap();
+        let got = t.line(clip, &md, &key, "a");
+        (key, got)
+    }
+
+    #[test]
+    fn a_line_on_a_map_is_read_and_kept_by_itself_until_the_whole_clip_is() {
+        use crate::viewer::testkit::{clip, drive, tmp};
+        let dir = tmp("telemetry-line");
+        let t = Telemetry::new(dir.join("cache"), Limiter::new(|| 1));
+        let front = dir.join("2026-12-12_20-00-00-front.mp4");
+        drive(&front, &[10.0, 11.0, 12.0, 13.0, 14.0], 41.0, -87.0);
+        let kept = || {
+            let mut names: Vec<String> = std::fs::read_dir(&t.dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        };
+        let (key, thinned) = line(&t, &front);
+        let thinned = thinned.unwrap();
+        assert_eq!(kept(), [format!("{key}-8.json")], "the whole clip was not read for it");
+        // from its cache: not a byte of the clip's
+        std::fs::write(t.cache_file(&line_name(&key)), "kept").unwrap();
+        assert_eq!(&line(&t, &front).1.unwrap()[..], b"kept");
+        // the whole one has every frame, takes its place, and is what the line is made of
+        let whole = t.for_file(&front, "a").unwrap().1;
+        assert_eq!(whole.iter().filter(|c| **c == b'[').count(), 21, "20 frames");
+        assert_eq!(kept(), [format!("{key}.json")]);
+        assert_eq!(every_8th(&whole).unwrap().as_bytes(), &thinned[..]);
+        assert_eq!(line(&t, &front).1.unwrap(), thinned);
+        assert_eq!(kept(), [format!("{key}.json")]);
+        // a clip without records: read whole, its empty answer kept as before
+        let parked = dir.join("2026-12-12_20-01-00-front.mp4");
+        clip(&parked, 4, &[None; 20], 4);
+        let (key, none) = line(&t, &parked);
+        assert_eq!(&none.unwrap()[..], body_of(&[]).as_bytes());
+        assert!(kept().contains(&format!("{key}.json")) && kept().len() == 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A read of this kind on a thread of its own, which notes its name and rests in its slot.
+    fn reader(l: &Arc<Limiter>, order: &Arc<Mutex<Vec<&'static str>>>, name: &'static str, who: For) -> std::thread::JoinHandle<bool> {
+        let (l, order) = (l.clone(), order.clone());
+        std::thread::spawn(move || {
+            let slot = l.take_by(who, Some(Instant::now() + Duration::from_secs(20)));
+            if slot.is_some() {
+                order.lock().unwrap().push(name);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            slot.is_some()
+        })
+    }
+
+    fn until_waiting(l: &Limiter, waiting: (usize, usize, usize)) {
+        loop {
+            let b = l.busy.lock().unwrap();
+            if (b.waiting, b.line_waiting, b.background_waiting) == waiting {
+                return;
+            }
+            drop(b);
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn the_clip_on_the_screen_goes_before_the_lines_on_the_map_and_those_before_the_index() {
+        let l = Limiter::new(|| 1);
+        let far = || Instant::now() + Duration::from_secs(20);
+        let line = l.take_line_until(far()).unwrap();
+        // one over the limit for the screen, at once, and no more than one
+        let screen = l.take_until(Instant::now()).expect("not behind a line on a map");
+        assert!(l.take_until(Instant::now()).is_none() && l.take_line_until(Instant::now()).is_none());
+        assert_eq!(l.busy.lock().unwrap().now, 2);
+        // all of them wait, the last to go first in line
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut all = vec![reader(&l, &order, "index", For::Background)];
+        until_waiting(&l, (0, 0, 1));
+        all.extend((0..3).map(|_| reader(&l, &order, "line", For::Line)));
+        until_waiting(&l, (0, 3, 1));
+        all.push(reader(&l, &order, "screen", For::Screen));
+        until_waiting(&l, (1, 3, 1));
+        drop(line);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(order.lock().unwrap().is_empty(), "the screen's own read has the one slot");
+        drop(screen);
+        assert!(all.into_iter().all(|h| h.join().unwrap()));
+        assert_eq!(*order.lock().unwrap(), ["screen", "line", "line", "line", "index"]);
+        let b = l.busy.lock().unwrap();
+        assert_eq!((b.now, b.line, b.background, b.waiting, b.line_waiting, b.background_waiting), (0, 0, 0, 0, 0, 0));
+    }
+
+    #[test]
+    fn lines_on_the_map_go_on_after_a_wait_for_the_screen_was_given_up() {
+        let l = Limiter::new(|| 2);
+        let (a, _b) = (l.take(), l.take());
+        // (it waits for one of the two, and gives up)
+        let l2 = l.clone();
+        let screen = std::thread::spawn(move || l2.take_until(Instant::now() + Duration::from_secs(2)).is_some());
+        until_waiting(&l, (1, 0, 0));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let line = reader(&l, &order, "line", For::Line);
+        until_waiting(&l, (1, 1, 0));
+        assert!(!screen.join().unwrap());
+        assert!(order.lock().unwrap().is_empty());
+        drop(a);
+        assert!(line.join().unwrap());
+    }
+
     #[test]
     fn a_wait_with_a_time_limit_still_takes_a_free_slot() {
         let l = Limiter::new(|| 1);

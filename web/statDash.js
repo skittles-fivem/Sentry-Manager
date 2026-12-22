@@ -1512,7 +1512,7 @@ export function attachStatDash({ stage, videos = () => [], main = () => null, ov
     }
     return null;
   };
-  const ours = (n) => Boolean(n?.closest?.('.sentry-sd, .sentry-x-steps, .sentry-x-resume, #sentry-critical-update, #sentry-health-bar'));
+  const ours = (n) => Boolean(n?.closest?.('.sentry-sd, .sentry-x-steps, .sentry-x-resume, #sentry-critical-update, #sentry-health-bar, #sentry-app-updated'));
   /** Bars fixed along the window's bottom: how far up they reach (px) and the lowest z-index among them. */
   function bottomBars() {
     const H = winH();

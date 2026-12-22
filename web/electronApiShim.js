@@ -206,6 +206,14 @@
     });
   }
 
+  /** The vehicle shown, as the server has it now; null when it cannot be read. */
+  const freshVehicle = () => fetch('/api/vehicles', { credentials: 'same-origin' })
+    .then((r) => (r.ok ? r.json() : null)).then((d) => d?.vehicles?.find((v) => v.id === params.get('vehicle')) || null).catch(() => null);
+  /** Whether a vehicle's footage is still being looked through for the first time (not: a scan that failed, a share that is away). */
+  function firstScan(v) {
+    return Boolean(v) && v.inventory === null && !v.scanError && v.share?.healthy === true;
+  }
+
   // The days that may hold what a link asks for, best first. The Viewer lists
   // a RecentClips clip under its own date and an event under its folder's, so
   // a drive past midnight goes on under the next day, and an event just after
@@ -669,8 +677,9 @@
             q.set('at', `${pos.clip}~${pos.second}`);
             location.search = q.toString();
           },
+          // (offerResume: a day opened again: only when it was the last one watched, and not when a moment was asked for)
           clock,
-          offerResume: !params.get('at') && !params.get('date'),
+          offerResume: ['at', 'hour', 'export'].some((k) => params.get(k)) ? false : params.get('date') || true,
           // Studio's floating panels can cover the cameras
           stepsFixed: true
         });
@@ -689,7 +698,12 @@
       if (wantAt[0]) {
         const since = Date.now();
         const seekAt = setInterval(() => {
-          if (window.sentryViewer?.seekTo(wantAt[0], Math.max(0, (Number(wantAt[1]) || 0) - 3)) || Date.now() - since > 180000) clearInterval(seekAt);
+          // (the page opens it itself when the day it loads has the clip: renderer/script.js)
+          if (window.sentryViewer?.momentOpened?.()) clearInterval(seekAt);
+          else if (window.sentryViewer?.seekTo(wantAt[0], Math.max(0, (Number(wantAt[1]) || 0) - 3)) || Date.now() - since > 180000) {
+            window.sentryViewer?.momentOpened?.(true);
+            clearInterval(seekAt);
+          }
           // that day is loaded and does not have the clip: the next one that may
           else if (tries.length > 1 && window.sentryViewer?.lacks?.(wantAt[0], tries[0])) {
             tries.shift();
@@ -710,7 +724,7 @@
       // Studio reads the folders in the background; once that has gone
       // quiet without clips, say why
       const started = Date.now();
-      const timer = setInterval(() => {
+      const timer = setInterval(async () => {
         const overlay = document.getElementById('dropOverlay');
         if (!overlay || overlay.classList.contains('hidden')) return clearInterval(timer);
         if (reads.active || !reads.at || Date.now() - reads.at < 2000) {
@@ -718,6 +732,7 @@
         }
         clearInterval(timer);
         if (reads.error) say(`Can't open the footage: ${reads.error.message}`, true);
+        else if (firstScan(await freshVehicle())) say('Looking through the footage for the first time. This can take a few minutes; then press Try again.', true);
         else say(`No dashcam clips found in ${startFolder}. Footage appears here once the car has recorded some.`, true);
         return undefined;
       }, 500);

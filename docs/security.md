@@ -368,15 +368,24 @@ convert or change settings, and cannot read the logs, snapshots or support
 bundle. There is always at least one admin. Adding, changing or removing an
 account asks for your password again.
 
+Someone who forgot their password or lost the phone: remove their account,
+then add it again with the same name, a new password and the same role. Only
+its Viewer dashboards and which alerts it has read are lost.
+
+Your own password is changed in **Settings → Account**.
+
 ## Two-step sign-in
 
 Turned on per account on the Account page: an authenticator app on your phone
 (Google Authenticator, Microsoft Authenticator, 1Password, Bitwarden, Aegis…)
-gets a setup key (typed in, or opened in the app with the link on a phone),
+gets a setup key (scanned as a QR code, typed in, or opened in the app with
+the link on a phone),
 and from then on signing in asks for its 6-digit code after the password, on
 a page every interface uses. Each code works once. Ten one-time recovery
 codes are shown when it is turned on: keep them, for when the phone is lost.
-Nothing is sent anywhere: the app makes the codes itself from the key.
+To sign in with one, press **Use a recovery code instead** on the code page.
+Nothing is sent anywhere: the app makes the codes itself from the key, and the
+page draws the QR code itself.
 
 ## Signed-in devices
 

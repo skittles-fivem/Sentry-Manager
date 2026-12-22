@@ -1,16 +1,16 @@
 // Recycle Bin: restore, delete forever or empty, per vehicle or for all of them.
-import { h, ico, api, app, car, size, count, stampFull, toast, ask, act, segs, onSegs, pill, loadCars, debounce, blank, paint, liveDraw } from '../core.js';
+import { h, ico, api, app, local, car, size, count, stampFull, toast, ask, act, segs, onSegs, pill, loadCars, debounce, blank, paint, liveDraw } from '../core.js';
 import { readBinNote, KEPT_SAFE } from '/web/cleanupNotes.js';
 import { movedWhen, filesElsewhere, offTheList } from '/web/footageDays.js';
 
 export default {
   async mount(el, { status }) {
-    let scope = 'car';
+    let scope = local.get('bin.scope', 'car') === 'all' ? 'all' : 'car'; // (the choice is remembered)
     let items = [];
     let q = '';
     const sel = new Set();
     el.innerHTML = `<section class="ptitle hud"><div><h1 class="chrome">Recycle Bin</h1><p id="b-sub"></p></div>
-        <div class="pacts"><button class="btn" type="button" id="b-restore" disabled>${ico('refresh')}Restore selected</button><button class="btn danger" type="button" id="b-empty">${ico('bin')}Empty…</button></div></section>
+        <div class="pacts"><button class="btn" type="button" id="b-restore" disabled>${ico('refresh')}Restore selected</button><button class="btn danger" type="button" id="b-del" disabled>${ico('x')}Delete selected forever</button><button class="btn danger" type="button" id="b-empty">${ico('bin')}Empty…</button></div></section>
       <p class="note grn hud-note" id="b-note" hidden></p>
       <section class="panel hud">
         <div class="row" style="margin-bottom:12px">${segs('bs', [['car', 'This vehicle'], ['all', 'Every vehicle']], scope, 'Vehicles')}
@@ -25,6 +25,8 @@ export default {
     let failed = '';
     let note = null;
     let asked = 0;
+    let restoring = false; // several items are being put back: the list is read once, after the last
+    const matches = (i) => !q || `${i.label} ${i.reason}`.toLowerCase().includes(q);
     async function load(live = false) {
       const mine = ++asked;
       const v = scope === 'car' ? car() : null;
@@ -39,7 +41,7 @@ export default {
         draw();
       }
       try {
-        const [out, words] = await Promise.all([api(`/api/bin${v ? `?vehicle=${encodeURIComponent(v.id)}` : ''}`), readBinNote(v ? [v] : app.vehicles, api)]);
+        const [out, words] = await Promise.all([api(`/api/bin?brief=1${v ? `&vehicle=${encodeURIComponent(v.id)}` : ''}`), readBinNote(v ? [v] : app.vehicles, api)]);
         if (mine !== asked) return; // a newer load is under way
         const first = !shown;
         items = out.items;
@@ -53,6 +55,13 @@ export default {
         if (!shown) { failed = err.message; draw(); } else if (!live) toast(err.message, 'bad');
       }
     }
+    /** An empty list: this vehicle's may be, while the menu counts the items of every vehicle. */
+    function noneHtml() {
+      if (items.length) return blank('Nothing matches.');
+      const others = shown.id ? app.vehicles.reduce((n, x) => n + (x.id === shown.id ? 0 : x.binItems || 0), 0) : 0;
+      if (!others) return blank('The Recycle Bin is empty.');
+      return blank(h(`Nothing here for ${shown.name}. ${count(others, 'item')} of other vehicles.`), '<button class="btn" type="button" data-every>Show every vehicle</button>');
+    }
     function draw() {
       $('#b-note').hidden = !note;
       $('#b-note').className = `note hud-note ${note?.auto ? 'org' : 'grn'}`;
@@ -62,24 +71,27 @@ export default {
         status('');
         $('#b-empty').disabled = true;
         $('#b-restore').disabled = true;
+        $('#b-del').disabled = true;
         $('#b-all').checked = false;
         paint($('#b-list'), `<li>${failed ? blank(h(failed), `<button class="btn" type="button" data-retry>${ico('refresh')}Try again</button>`) : blank('Loading…')}</li>`);
         return;
       }
-      const rows = items.filter((i) => !q || `${i.label} ${i.reason}`.toLowerCase().includes(q));
+      const rows = items.filter(matches);
+      const picked = items.filter((i) => sel.has(i.id));
       const total = items.reduce((n, i) => n + i.bytes, 0);
-      $('#b-sub').textContent = `${count(items.length, 'item')} · ${size(total)}${shown.id ? ` · ${shown.name}` : ' · every vehicle'}`;
+      $('#b-sub').textContent = `${count(items.length, 'item')} · ${size(total)}${shown.id ? ` · ${shown.name}` : ' · every vehicle'}${picked.length ? ` · ${picked.length.toLocaleString()} selected (${size(picked.reduce((n, i) => n + i.bytes, 0))})` : ''}`;
       status(`${count(items.length, 'item')} · ${size(total)}`);
       $('#b-empty').disabled = !items.length;
-      $('#b-restore').disabled = !sel.size;
+      $('#b-restore').disabled = !picked.length;
+      $('#b-del').disabled = !picked.length;
       $('#b-all').checked = rows.length > 0 && rows.every((i) => sel.has(i.id));
       const name = (id) => app.vehicles.find((x) => x.id === id)?.name || id;
       paint($('#b-list'), rows.map((i) => `<li class="binit${sel.has(i.id) ? ' sel' : ''}" data-id="${h(i.id)}">
           <label class="chk"><input type="checkbox" aria-label="Select ${h(i.label)}"${sel.has(i.id) ? ' checked' : ''}></label>
-          <div class="bin-main"><b>${h(i.label)}</b><span class="small dim">${count(i.files?.length || 0, 'file')} · ${size(i.bytes)} · moved ${h(movedWhen(i, stampFull))}${scope === 'all' ? ` · ${h(name(i.vehicleId))}` : ''}</span>
-            ${(i.files || []).some((f) => f.conflict) ? '<span class="small warm">Some files could not be restored: the name is taken.</span>' : ''}</div>
+          <div class="bin-main"><b>${h(i.label)}</b><span class="small dim">${count(i.fileCount ?? i.files?.length ?? 0, 'file')} · ${size(i.bytes)} · moved ${h(movedWhen(i, stampFull))}${scope === 'all' ? ` · ${h(name(i.vehicleId))}` : ''}</span>
+            ${i.conflict ?? (i.files || []).some((f) => f.conflict) ? '<span class="small warm">Some files could not be restored: the name is taken.</span>' : ''}</div>
           ${pill(i.reason === 'policy' ? 'by policy' : 'by you', i.reason === 'policy' ? 'mag' : '')}
-          <div class="row bin-acts"><button class="btn sm" type="button" data-restore>${ico('refresh')}Restore</button><button class="btn sm danger" type="button" data-del>${ico('x')}Delete forever</button></div></li>`).join('') || `<li>${blank(items.length ? 'Nothing matches.' : 'The Recycle Bin is empty.')}</li>`);
+          <div class="row bin-acts"><button class="btn sm" type="button" data-restore>${ico('refresh')}Restore</button><button class="btn sm danger" type="button" data-del>${ico('x')}Delete forever</button></div></li>`).join('') || `<li>${noneHtml()}</li>`);
     }
     async function restore(ids) {
       let done = 0;
@@ -89,18 +101,21 @@ export default {
       let failed = 0;
       let error = '';
       let safe = '';
-      for (const id of ids) {
-        try {
-          const out = await api(`/api/bin/${encodeURIComponent(id)}/restore`, { body: {} });
-          done++;
-          files += out.restored || 0;
-          clash += out.conflicts || 0;
-          missing += out.missing || 0;
-          failed += out.failed || 0;
-          if (out.failed && !error) error = out.error || 'unknown error';
-          if (out.protected) safe = KEPT_SAFE;
-        } catch (err) { toast(err.message, 'bad'); }
-      }
+      restoring = true;
+      try {
+        for (const id of ids) {
+          try {
+            const out = await api(`/api/bin/${encodeURIComponent(id)}/restore`, { body: {} });
+            done++;
+            files += out.restored || 0;
+            clash += out.conflicts || 0;
+            missing += out.missing || 0;
+            failed += out.failed || 0;
+            if (out.failed && !error) error = out.error || 'unknown error';
+            if (out.protected) safe = KEPT_SAFE;
+          } catch (err) { toast(err.message, 'bad'); }
+        }
+      } finally { restoring = false; }
       const why = [clash ? `${clash} file(s) could not be (name taken)` : '', missing ? `${missing} file(s) not found in the Recycle Bin` : '', failed ? `${failed} file(s) could not be moved back: ${error}` : ''].filter(Boolean).join('; ');
       if (done) toast(`${why ? `Restored ${files} file(s); ${why}.` : `Restored ${count(done, 'item')}.`}${safe}`, why ? 'bad' : 'ok');
       ids.forEach((id) => sel.delete(id));
@@ -109,6 +124,7 @@ export default {
     }
     $('#b-list').addEventListener('click', async (e) => {
       if (e.target.closest('[data-retry]')) { load(); return; }
+      if (e.target.closest('[data-every]')) { el.querySelector('[data-segs="bs"] [data-v="all"]').click(); return; }
       const li = e.target.closest('li[data-id]');
       if (!li) return;
       const id = li.dataset.id;
@@ -130,8 +146,25 @@ export default {
         await load();
       }
     });
-    $('#b-all').onchange = (e) => { items.filter((i) => !q || `${i.label} ${i.reason}`.toLowerCase().includes(q)).forEach((i) => (e.target.checked ? sel.add(i.id) : sel.delete(i.id))); draw(); };
+    $('#b-all').onchange = (e) => { items.filter(matches).forEach((i) => (e.target.checked ? sel.add(i.id) : sel.delete(i.id))); draw(); };
     $('#b-restore').onclick = (e) => act(e.currentTarget, () => restore([...sel]));
+    $('#b-del').onclick = async () => {
+      // (just these, whatever is ticked or comes in while the question is open: without a list the
+      // server would empty the whole bin)
+      const picked = items.filter((i) => sel.has(i.id));
+      if (!shown || !picked.length) return;
+      const { id, name } = shown;
+      const ids = picked.map((i) => i.id);
+      const unseen = picked.filter((i) => !matches(i)).length;
+      if (!(await ask({ title: `Delete ${count(ids.length, 'item')} forever?`, body: `<p>${count(ids.length, 'item')} (<b>${size(picked.reduce((n, i) => n + i.bytes, 0))}</b>) of ${h(id ? name : 'every vehicle')} ${ids.length === 1 ? 'is' : 'are'} deleted for good. This cannot be undone.</p>${unseen ? `<p><b>${ids.length === 1 ? 'It is' : `${unseen.toLocaleString()} of these ${unseen === 1 ? 'is' : 'are'}`} not shown now, because of the filter.</b></p>` : ''}`, yes: 'Delete forever', danger: true }))) return;
+      await act($('#b-del'), async () => {
+        const out = await api('/api/bin/empty', { body: { confirm: true, vehicle: id, ids } });
+        ids.forEach((x) => sel.delete(x));
+        toast(`Deleted ${count(out.deleted, 'item')} (${size(out.bytes)}).${out.failed ? ` ${count(out.failed, 'item')} could not be deleted: the server log says why.` : ''}`, out.failed ? 'bad' : 'ok');
+      });
+      await loadCars().catch(() => {});
+      await load();
+    };
     $('#b-empty').onclick = async () => {
       if (!shown) return;
       const { id, name } = shown;
@@ -145,9 +178,9 @@ export default {
       await loadCars().catch(() => {});
       await load();
     };
-    onSegs(el, 'bs', (x) => { scope = x; load(); });
+    onSegs(el, 'bs', (x) => { scope = x; local.set('bin.scope', x); load(); });
     $('#b-q').addEventListener('input', debounce((e) => { q = e.target.value.toLowerCase(); draw(); }, 120));
     await load();
-    return { onTopics(t) { if (t.includes('bin')) load(true).catch(() => {}); }, onCar() { load().catch(() => {}); } };
+    return { onTopics(t) { if (t.includes('bin') && !restoring) load(true).catch(() => {}); }, onCar() { load().catch(() => {}); } };
   }
 };

@@ -36,7 +36,7 @@ pub const UI_COOKIE: &str = "sm_ui_original";
 const ENCODER_PAGE: &str = "/studio/encoder.html";
 const PREFETCH_WINDOW_MS: u64 = 2000;
 const LOGIN_PAGES: [&str; 3] = ["login.html", "login-code.html", "login-two-factor.html"];
-const PUBLIC_STATIC: [&str; 8] = ["/web/s6/login.css", "/login", "/web/login.js", "/web/shell.css", "/web/icon.png", "/login/code", "/web/login-code.js", "/web/login-two-factor.js"];
+const PUBLIC_STATIC: [&str; 9] = ["/web/s6/login.css", "/login", "/web/login.js", "/web/shell.css", "/web/icon.png", "/login/code", "/web/login-code.js", "/web/login-two-factor.js", "/web/qr.js"];
 
 // (the security headers, CSP and /healthz are core's: core/http.rs security_headers, core/server.rs)
 

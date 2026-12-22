@@ -697,8 +697,25 @@ impl ClipStrips {
         if !md.is_file() || md.size() == 0 {
             return None;
         }
-        let m = js::js_round(crate::scanner::ms_of(md.mtime(), md.mtime_nsec()));
-        Some(self.dir.join(format!("{}.jpg", js::sha1_hex(format!("{}\0{}\0{}", video.to_string_lossy(), md.size(), js::num(m)).as_bytes()))))
+        Some(self.cache_path_of(video, md.size(), crate::scanner::ms_of(md.mtime(), md.mtime_nsec())))
+    }
+
+    /// The strip of a clip of this size and time
+    fn cache_path_of(&self, video: &Path, size: u64, mtime_ms: f64) -> PathBuf {
+        let m = js::js_round(mtime_ms);
+        self.dir.join(format!("{}.jpg", js::sha1_hex(format!("{}\0{size}\0{}", video.to_string_lossy(), js::num(m)).as_bytes())))
+    }
+
+    /// The clip was converted in place and shows the same pictures: the strip made from the
+    /// original (of this size and time) becomes the converted clip's, unless it has one of its own.
+    pub fn carry_over(&self, video: &Path, old_size: u64, old_mtime_ms: f64) {
+        let Some(new) = self.cache_path_for(video) else { return };
+        let old = self.cache_path_of(video, old_size, old_mtime_ms);
+        let made = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.len() > 0);
+        // (one that cannot be moved is made again when it is asked for)
+        if old != new && made(&old) && !made(&new) {
+            let _ = std::fs::rename(&old, &new);
+        }
     }
 
     fn generate(&self, video: &Path, target: &Path) -> Option<PathBuf> {

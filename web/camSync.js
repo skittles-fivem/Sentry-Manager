@@ -207,9 +207,9 @@ export function whenSeen(el) {
 
 /**
  * The next clip, loaded ahead: hidden players open the next minute's cameras
- * in its last `lead` seconds, so the change to it starts at once (the
- * browser shares what they loaded with the page's own players of the same
- * address). const ahead = clipAhead(); ahead.follow(mainVideo, () => urls);
+ * in its last `lead` seconds (real ones, at any speed), so the change to it
+ * starts at once (the browser shares what they loaded with the page's own
+ * players of the same address). const ahead = clipAhead(); ahead.follow(mainVideo, () => urls);
  * ahead.clear() on a clip change; ahead.destroy() when leaving.
  */
 export function clipAhead({ lead = 12 } = {}) {
@@ -244,7 +244,11 @@ export function clipAhead({ lead = 12 } = {}) {
   const onTime = () => {
     const m = watched;
     if (!m || warmed || !(m.duration > 0) || m.paused) return;
-    if (m.duration - m.currentTime <= lead) { warmed = true; warm(urlsOf?.() || []); }
+    // at 4x a clip's last 12 real seconds are its last 48; not in its first 3 (or its first half,
+    // when it is that short): the clip just opened still loads then
+    const rate = m.playbackRate > 0 ? m.playbackRate : 1;
+    if (m.currentTime < Math.min(3 * rate, m.duration / 2)) return;
+    if ((m.duration - m.currentTime) / rate <= lead) { warmed = true; warm(urlsOf?.() || []); }
   };
   return {
     /** Load `next()`'s addresses when `master` is in its last seconds. */

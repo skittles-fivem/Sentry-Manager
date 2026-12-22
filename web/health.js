@@ -3,7 +3,10 @@
 // with a download, and the support bundle. Plain markup with classes
 // (sentry-health-*), colours inherited from the page.
 //
-//   const page = createHealthPage(el, { h24: () => bool });   // page.destroy() when leaving
+//   const page = createHealthPage(el, { h24: () => bool, openDay: (vehicleId, day) => {} });   // page.destroy() when leaving
+//
+// openDay (optional) opens Footage on that day ("2026-12-20") of that vehicle: the day of a
+// clip that will not play is then a button.
 //
 // Times follow the 12/24-hour clock: h24() when the interface gives it, else
 // the one chosen for everyone (Settings > Appearance, /api/settings).
@@ -26,6 +29,10 @@ const CSS = `
 .sentry-health .sh-ok{background:#1f8a4c}.sentry-health .sh-warn{background:#b7791f}.sentry-health .sh-bad{background:#c0392b}.sentry-health .sh-skip{background:#6b7280}
 .sentry-health .sh-detail{opacity:.8;overflow-wrap:anywhere}
 .sentry-health .sh-hint{font-size:13px;opacity:.85}
+.sentry-health .sh-sum{margin:0;font-weight:700}
+.sentry-health .sh-day{all:unset;cursor:pointer;text-decoration:underline;text-underline-offset:2px;white-space:nowrap}
+.sentry-health .sh-day:focus-visible{outline:2px solid currentColor;outline-offset:2px}
+@media (pointer:coarse){.sentry-health .sh-day{display:inline-block;padding:8px 0}}
 .sentry-health table{border-collapse:collapse;width:100%}
 .sentry-health td{padding:6px 8px 6px 0;border-top:1px solid rgba(127,127,127,.2);vertical-align:top}
 .sentry-health .sh-log{max-height:340px;overflow:auto;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;border:1px solid rgba(127,127,127,.3);border-radius:7px;padding:6px 8px}
@@ -59,7 +66,27 @@ export function footageCheckText(r) {
   return `${r.checked} of ${r.files} files checked${left}: ${bad ? `${bad} will not play` : left ? 'nothing wrong found so far' : 'all fine'}`;
 }
 
-export function createHealthPage(el, { h24 = null } = {}) {
+const CHIP = { ok: 'OK', warn: 'CHECK', bad: 'FAIL', skip: 'SKIP' };
+/**
+ * The checks as HTML: one line that says whether anything is wrong, what is wrong first (each
+ * with its group, a vehicle's name for one), then every check by group. No checks: '' (never
+ * "everything is working" for checks that did not run).
+ */
+export function checksHtml(checks) {
+  const list = Array.isArray(checks) ? checks : [];
+  if (!list.length) return '';
+  const row = (c, where = '') => `<div class="sh-check">
+      <span class="sh-chip sh-${esc(c.status)}">${CHIP[c.status] || esc(c.status)}</span><b>${esc(`${where}${c.label}`)}</b>
+      ${c.detail ? `<span class="sh-detail">${esc(c.detail)}</span>` : ''}${c.hint ? `<span class="sh-hint">${esc(c.hint)}</span>` : ''}</div>`;
+  const wrong = [...list.filter((c) => c.status === 'bad'), ...list.filter((c) => c.status === 'warn')];
+  const sum = wrong.length ? `${wrong.length} thing${wrong.length === 1 ? ' needs' : 's need'} a look.` : list.some((c) => c.status === 'ok') ? 'Everything is working.' : '';
+  const groups = new Map();
+  for (const c of list) (groups.get(c.group) || groups.set(c.group, []).get(c.group)).push(c);
+  return `${sum ? `<p class="sh-sum" data-sum>${sum}</p>` : ''}${wrong.length ? `<div data-wrong><div class="sh-group">Look at these first</div>${wrong.map((c) => row(c, c.group ? `${c.group}: ` : '')).join('')}</div>` : ''}${
+    [...groups].map(([g, of]) => `<div class="sh-group">${esc(g)}</div>${of.map((c) => row(c)).join('')}`).join('')}`;
+}
+
+export function createHealthPage(el, { h24 = null, openDay = null } = {}) {
   let clock24 = false;
   if (typeof h24 !== 'function') api('/api/settings').then((st) => { clock24 = Boolean(st?.appearance?.clock24); if (alive && lastChecks) drawChecks(lastChecks); if (alive && lastSnaps && $('[data-confirm]')?.hidden) drawSnaps(lastSnaps); }).catch(() => {});
   const stamp = (t) => new Date(t).toLocaleString(undefined, { hour12: !(typeof h24 === 'function' ? h24() : clock24) });
@@ -110,12 +137,7 @@ export function createHealthPage(el, { h24 = null } = {}) {
     if (!alive) return;
     lastChecks = res;
     $('[data-when]').textContent = res?.at ? `last run ${stamp(res.at)}` : '';
-    const groups = new Map();
-    for (const c of res?.checks || []) (groups.get(c.group) || groups.set(c.group, []).get(c.group)).push(c);
-    const word = { ok: 'OK', warn: 'CHECK', bad: 'FAIL', skip: 'SKIP' };
-    $('[data-checks]').innerHTML = [...groups].map(([g, list]) => `<div class="sh-group">${esc(g)}</div>${list.map((c) => `<div class="sh-check">
-      <span class="sh-chip sh-${esc(c.status)}">${word[c.status] || esc(c.status)}</span><b>${esc(c.label)}</b>
-      ${c.detail ? `<span class="sh-detail">${esc(c.detail)}</span>` : ''}${c.hint ? `<span class="sh-hint">${esc(c.hint)}</span>` : ''}</div>`).join('')}`).join('') || '<p class="sh-muted">No results yet.</p>';
+    $('[data-checks]').innerHTML = checksHtml(res?.checks) || '<p class="sh-muted">No results yet.</p>';
   }
   async function runChecks(fresh) {
     const b = $('[data-run]');
@@ -208,7 +230,10 @@ export function createHealthPage(el, { h24 = null } = {}) {
       if (r) checking[busy ? 'add' : 'delete'](v.id);
       const state = !r ? 'Could not be read.' : busy ? `Checking: ${r.done} of ${r.total} files…`
         : r.problems?.length ? `<b>${esc(footageCheckText(r))}</b>` : esc(footageCheckText(r));
-      const list = r?.problems?.length ? `<table>${r.problems.slice(0, 100).map((p) => `<tr><td>${esc(p.day || '')}</td><td>${esc(p.rel.split('/').pop())}</td><td class="sh-muted">${esc(p.problem)}</td></tr>`).join('')}</table>${r.problems.length + (r.more || 0) > 100 ? '<p class="sh-muted">… and more: <a href="/api/support-bundle" download>download a support bundle</a> for the full list (broken-clips.txt).</p>' : ''}` : '';
+      // (the other cameras of that minute are files of their own)
+      const next = r?.problems?.length && openDay ? '<p class="sh-muted" style="margin:0">Press a day to open it in Footage. The other cameras of that minute may still play, and from there the recording can be moved to the Recycle Bin.</p>' : '';
+      const dayCell = (p) => (openDay && /^\d{4}-\d{2}-\d{2}$/.test(p.day || '') ? `<button type="button" class="sh-day" data-open-day="${esc(p.day)}" data-of="${esc(v.id)}" aria-label="Open ${esc(p.day)} in Footage">${esc(p.day)}</button>` : esc(p.day || ''));
+      const list = r?.problems?.length ? `${next}<table>${r.problems.slice(0, 100).map((p) => `<tr><td>${dayCell(p)}</td><td>${esc(p.rel.split('/').pop())}</td><td class="sh-muted">${esc(p.problem)}</td></tr>`).join('')}</table>${r.problems.length + (r.more || 0) > 100 ? '<p class="sh-muted">… and more: <a href="/api/support-bundle" download>download a support bundle</a> for the full list (broken-clips.txt).</p>' : ''}` : '';
       if (checking.has(v.id) && !polls.has(v.id)) polls.set(v.id, setTimeout(() => { polls.delete(v.id); drawIntegrity(); }, r ? 2000 : 5000));
       return `<div class="sh-group">${esc(v.name)}</div><div class="sh-row"><span>${state}</span><button type="button" class="sh-btn" data-check="${esc(v.id)}"${busy ? ' disabled' : ''}>${r?.checked ? 'Check again' : 'Check now'}</button></div>${list}`;
     }).join('') || '<p class="sh-muted">No vehicles yet.</p>';
@@ -219,6 +244,10 @@ export function createHealthPage(el, { h24 = null } = {}) {
     b.disabled = true;
     try { await api(`/api/vehicles/${encodeURIComponent(b.dataset.check)}/integrity`, { method: 'POST' }); } catch (err) { alert(err.message); }
     drawIntegrity();
+  });
+  el.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-open-day]');
+    if (b) openDay?.(b.dataset.of, b.dataset.openDay);
   });
   api('/api/vehicles').then((d) => { vehicles = d.vehicles || []; drawIntegrity(); }).catch(() => { $('[data-integrity]').innerHTML = '<p class="sh-muted">Could not load the vehicles.</p>'; });
 

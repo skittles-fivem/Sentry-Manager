@@ -533,6 +533,8 @@ impl Service {
         let replace = config.get("outputMode").and_then(Value::as_str) == Some("replace");
         let tidy = |d: &super::super::scanner::TidyDir| -> bool { !stopped(rt) && !rt.aborted() && self.tidy_backups(rt, d) };
         let tidy_ref: Option<super::super::scanner::Tidy> = if replace { Some(&tidy) } else { None };
+        // the clips the footage list already read as H.264: their headers are not read again
+        let originals = if replace { self.0.o.known_originals.as_ref().and_then(|f| f(&config)) } else { None };
         let scan = super::super::scanner::scan_tidy(&config, Some(&signal), Some(&retry), tidy_ref, &mut |d| {
             if stopped(rt) {
                 return false;
@@ -574,7 +576,7 @@ impl Service {
             } else {
                 let mut found = d.value.clone();
                 found["ino"] = json!(d.ino);
-                self.converted_codec_of(rt, &found).map(|_| "already-converted")
+                self.converted_codec_of(rt, &found, originals.as_deref()).map(|_| "already-converted")
             };
             if let Some(code) = done {
                 pending.push(Self::create_queue_item(rt, &d.value, vec![("state", ItemState::Skipped.into()), ("eligibleVideo", json!(false)), ("resultCode", json!(code))]));
@@ -690,8 +692,10 @@ impl Service {
     /// convertedCodecOf(runtime, discovered): 'h265' / 'av1' for a clip that
     /// is converted already, from the index (no file access) or else from its
     /// MP4 header; None leaves it to the normal path, as does anything
-    /// unexpected. A share that drops meanwhile is waited for.
-    pub fn converted_codec_of(&self, rt: &Arc<Runtime>, discovered: &Value) -> Option<String> {
+    /// unexpected. A share that drops meanwhile is waited for. `original`: whether a clip is known
+    /// to be H.264 as it is now, so its header is not read (each clip is inspected before its
+    /// encode all the same, so a wrong yes only queues a clip that is skipped then).
+    pub fn converted_codec_of(&self, rt: &Arc<Runtime>, discovered: &Value, original: Option<&(dyn Fn(&Value) -> bool + Send + Sync)>) -> Option<String> {
         if discovered["kind"] != "video" {
             return None;
         }
@@ -699,6 +703,9 @@ impl Service {
             if let Some(c) = index.has(discovered) {
                 return Some(c);
             }
+        }
+        if original.is_some_and(|known| known(discovered)) {
+            return None;
         }
         let source = discovered["sourcePath"].as_str()?.to_string();
         let size = discovered["sourceBytes"].as_u64().unwrap_or(0);
@@ -1586,6 +1593,9 @@ impl Service {
                 return Err(service_error("ENCODER_FAILED"));
             }
             self.mark_broken_tiers(&selected, &mut failed_tiers);
+            if let Some(t) = &used_tier {
+                self.note_tier_ok(&t.0);
+            }
             let mut op = self.op(rt, &id, &signal, &persist);
             op.owned_paths = reserved.owned_paths.clone();
             op.owned_artifacts = reserved.owned_artifacts.clone();
@@ -1943,7 +1953,7 @@ impl Service {
         fields.push(("totalMs", json!(total)));
         // (never for a copy in another folder: its original is still there)
         if let Some(at) = original_ms.filter(|_| published.final_path == item.s("sourcePath")) {
-            fields.push(("replaced", json!({ "mtimeMs": at, "sameSeconds": verdict.same_seconds })));
+            fields.push(("replaced", json!({ "mtimeMs": at, "sameSeconds": verdict.same_seconds, "sameFrameTimes": verdict.same_frame_times })));
         }
         self.remember_converted(&published.final_path, codec);
         self.emit(rt, "item_timing", fields);

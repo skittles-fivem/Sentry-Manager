@@ -1,5 +1,8 @@
 // Words and small helpers the Footage and Recycle Bin pages of every interface share: a drive that
-// runs past midnight, a drive (disk) that is not mounted, and an item whose files are elsewhere.
+// runs past midnight, a drive (disk) that is not mounted, an item whose files are elsewhere, and
+// Undo after a move to the Recycle Bin.
+
+import { KEPT_SAFE } from './cleanupNotes.js';
 
 const n = (x, one, many = `${one}s`) => `${(Number(x) || 0).toLocaleString()} ${Number(x) === 1 ? one : many}`;
 
@@ -128,6 +131,76 @@ export async function offTheList(id, label, api, ask) {
   }))) return false;
   await api(`/api/bin/${encodeURIComponent(id)}/delete`, { body: { confirm: true, listOnly: true } });
   return true;
+}
+
+// a server's reason inside a longer line: without its own full stop
+const reason = (err) => String(err?.message || err || 'unknown error').replace(/\.\s*$/, '');
+// (the classic pages' api() gives the ended sign-in no number, only these words)
+const signedOut = (err) => err?.status === 401 || err?.message === 'Signed out';
+
+/** How long the message with Undo stays (a plain one goes sooner). */
+export const UNDO_MS = 10000;
+/**
+ * Undo after "Move to the Recycle Bin": puts back what was just moved. recs: the recordings asked
+ * for (category, start, id); moved: the ids the server moved (its answer's `moved`); api: the
+ * interface's own. Never throws: { ok, text } to say, ok false when something stayed in the bin;
+ * null when the sign-in ended (the page goes to it). Read the lists again after it.
+ *
+ *   toast(text, { action: { label: 'Undo', run: async () => {
+ *     const back = await undoMove(v.id, recs, out.moved, api);
+ *     if (back) { toast(back.text, ...); if (alive) reload(); }
+ *   } } })
+ */
+export async function undoMove(vehicleId, recs, moved, api) {
+  // the bin names an item after its recording, and the browser's clock and the server's need not
+  // agree: so the newest items of each name, as many as were moved now, never an older one
+  const left = new Map();
+  for (const r of recs) {
+    if (!moved.includes(r.id)) continue;
+    const label = `${r.category} ${r.start || ''}`.trim();
+    left.set(label, (left.get(label) || 0) + 1);
+  }
+  let restored = 0, conflicts = 0, missing = 0, failed = 0, error = '', refused = 0, why = '', safe = '';
+  let mine;
+  try {
+    const { items } = await api(`/api/bin?vehicle=${encodeURIComponent(vehicleId)}&brief=1`);
+    mine = [...items].sort((a, b) => (b.trashedAt || 0) - (a.trashedAt || 0)).filter((i) => {
+      const more = left.get(i.label) || 0;
+      if (more) left.set(i.label, more - 1);
+      return more > 0;
+    });
+  } catch (err) {
+    return signedOut(err) ? null : { ok: false, text: `Undo did not work: ${reason(err)}. It is still in the Recycle Bin.` };
+  }
+  if (!mine.length) return { ok: false, text: 'It is not in the Recycle Bin any more.' };
+  for (const i of mine) {
+    // each item on its own: one refused does not hide the ones that worked
+    try {
+      const r = await api(`/api/bin/${encodeURIComponent(i.id)}/restore`, { body: {} });
+      restored += Number(r?.restored) || 0;
+      conflicts += Number(r?.conflicts) || 0;
+      missing += Number(r?.missing) || 0;
+      failed += Number(r?.failed) || 0;
+      if (r?.failed && !error) error = r.error || '';
+      if (r?.protected) safe = KEPT_SAFE;
+    } catch (err) {
+      if (signedOut(err)) return null;
+      refused += 1;
+      why ||= reason(err);
+    }
+  }
+  const stayed = [
+    conflicts ? `${n(conflicts, 'file')} could not be, because a file with that name exists` : '',
+    missing ? `${n(missing, 'file')} ${missing === 1 ? 'was' : 'were'} not found in the Recycle Bin` : '',
+    failed ? `${n(failed, 'file')} could not be moved back: ${reason(error)}` : '',
+    refused ? `${n(refused, 'recording')} could not be restored: ${why}` : ''
+  ].filter(Boolean).join('. ');
+  // (deleted for good, or put back on another page, since the move)
+  const lost = [...left.values()].reduce((sum, x) => sum + x, 0);
+  const lostText = lost ? ` ${n(lost, 'recording')} ${lost === 1 ? 'was' : 'were'} not in the Recycle Bin any more.` : '';
+  if (stayed) return { ok: false, text: `Put back ${n(restored, 'file')}. ${stayed}. The rest is still in the Recycle Bin.${lostText}${safe}` };
+  if (lost) return { ok: false, text: `Put back ${n(restored, 'file')}.${lostText}${safe}` };
+  return { ok: true, text: `Put back where it was.${safe}` };
 }
 
 /** When an item was moved to the bin, as text; format: the interface's own date. */

@@ -8,6 +8,7 @@ import { resultText } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
 import { autoWhy, checkedNow, pausedLine, freshPause } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
+import { fillServerClock } from '/web/serverClock.js';
 import { api, esc, enc, icon, bytes, plural, pct, duration, meter, chip, emptyState, details, kv, confirmDialog, modal, toast, fail, busy, invoke, store, ago, fin, liveDraw, hourOpts, clockPref } from '../core.js';
 import { state, vehicle, setVehicle, vehiclePicker, vehicleById } from '../state.js';
 import { go } from '../app.js';
@@ -299,8 +300,9 @@ async function overview(ctx) {
         <label class="field"><span>When</span><select class="input" name="window"><option value="any"${win === 'any' ? ' selected' : ''}>Any time</option><option value="hours"${win === 'hours' ? ' selected' : ''}>Only between certain hours</option><option value="offpeak"${win === 'offpeak' ? ' selected' : ''}>Only when electricity is cheapest (off-peak)</option></select></label>
         <label class="field" data-hours${win === 'hours' ? '' : ' hidden'}><span>From</span><select class="input" name="start">${hours.map((h) => `<option value="${h}"${(s.window?.startHour ?? 1) === h ? ' selected' : ''}>${hourName(h)}</option>`).join('')}</select></label>
         <label class="field" data-hours${win === 'hours' ? '' : ' hidden'}><span>Until</span><select class="input" name="end">${hours.map((h) => `<option value="${h}"${(s.window?.endHour ?? 6) === h ? ' selected' : ''}>${hourName(h)}</option>`).join('')}</select></label>
+        <div class="full" data-hours${win === 'hours' ? '' : ' hidden'}><p class="muted small" data-server-clock hidden></p></div>
         <label class="check full" data-window${win === 'any' ? ' hidden' : ''}><input type="checkbox" name="hold"${s.holdManual ? ' checked' : ''}> <span>Pause conversions I start myself outside these times too</span></label>
-        <label class="field"><span>Format</span><select class="input" name="codec"><option value="h265"${ch.codec === 'h265' ? ' selected' : ''}>H.265 (plays everywhere)</option><option value="av1"${ch.codec === 'av1' ? ' selected' : ''}>AV1 (smallest, slower)</option></select></label>
+        <label class="field"><span>Format</span><select class="input" name="codec"><option value="h265"${ch.codec === 'h265' ? ' selected' : ''}>H.265 (plays on most newer devices)</option><option value="av1"${ch.codec === 'av1' ? ' selected' : ''}>AV1 (smallest, slower)</option></select></label>
         <label class="field"><span>How much smaller</span><select class="input" name="profile">${profiles.map((p) => `<option value="${p}"${ch.profile === p ? ' selected' : ''}>${esc(profileWord(p))}</option>`).join('')}</select></label>
         <label class="field" data-quality${ch.profile === 'quality' ? '' : ' hidden'}><span>Quality level</span><select class="input" name="quality">${Object.entries(QUALITY_WORD).map(([q, t]) => `<option value="${q}"${ch.quality === q ? ' selected' : ''}>${t}</option>`).join('')}</select></label>
         <label class="field"><span>Check each copy</span><select class="input" name="verify">${verifies.map(([k, t]) => `<option value="${k}"${ch.verify === k ? ' selected' : ''}>${t}</option>`).join('')}</select></label>
@@ -414,6 +416,7 @@ async function overview(ctx) {
     });
     const form = view.querySelector('#auto-form');
     if (form) {
+      fillServerClock(form, { h24: () => clockPref.h24 });
       view.querySelector('#auto-more').addEventListener('toggle', (e) => { autoOpen = e.target.open; });
       form.window.onchange = () => {
         form.querySelectorAll('[data-hours]').forEach((x) => { x.hidden = form.window.value !== 'hours'; });
@@ -589,7 +592,10 @@ async function wizard(ctx) {
   const { view } = ctx;
   const ch = lastChoices();
   if (!canReplace()) ch.mode = 'separate';
-  ch.vehicleId = vehicleById(ch.vehicleId) ? ch.vehicleId : vehicle()?.id;
+  // the car chosen at the top, not the one converted last; that one's folder is not for this car
+  const id = vehicle()?.id;
+  if (ch.vehicleId && ch.vehicleId !== id) ch.destination = '';
+  ch.vehicleId = id;
   let step = 1;
   let confirmed = false;
   if (!state.vehicles.length) {
@@ -625,7 +631,7 @@ async function wizard(ctx) {
       return `<h2>How small?</h2><p class="muted" style="margin:6px 0 18px">The defaults suit most people.</p>
         <h3 style="margin-bottom:10px">Format</h3>
         <div class="choices compact" role="group" aria-label="Format">
-          <button type="button" class="choice" data-codec="h265" aria-pressed="${ch.codec === 'h265'}"><span><b>H.265</b><span>Plays on nearly everything. Recommended.</span></span></button>
+          <button type="button" class="choice" data-codec="h265" aria-pressed="${ch.codec === 'h265'}"><span><b>H.265</b><span>Plays on most newer devices. Recommended.</span></span></button>
           <button type="button" class="choice" data-codec="av1" aria-pressed="${ch.codec === 'av1'}"><span><b>AV1</b><span>Even smaller, takes longer, needs newer players.</span></span></button></div>
         <h3 style="margin:22px 0 10px">How much smaller</h3>
         <div class="choices compact" role="group" aria-label="How much smaller">${[['conservative', 'Light', 'About 5% smaller, looks identical'], ['balanced', 'Balanced', 'About 20% smaller. Recommended'], ['aggressive', 'Strong', 'About half the size'], ['quality', 'Constant quality', 'Size varies: still scenes shrink most']].map(([p, t, d]) => `<button type="button" class="choice" data-profile="${p}" aria-pressed="${ch.profile === p}"><span><b>${t}</b><span>${d}</span></span></button>`).join('')}</div>

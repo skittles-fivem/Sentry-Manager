@@ -292,11 +292,18 @@ impl ConverterCtx for CoreConverter {
         });
     }
     fn clip_replaced(&self, clip: &ReplacedClip) {
-        let Some(viewer) = crate::viewer::get().cloned() else { return };
-        let clip = clip.clone();
+        let (viewer, srv, clip) = (crate::viewer::get().cloned(), self.srv.clone(), clip.clone());
         // (it reads the share a little: never on the job's thread. Without a thread the clip is
         // read again, as a new one)
         let _ = std::thread::Builder::new().name("clip-replaced".into()).spawn(move || {
+            // (the picture first: a page may ask for it any moment)
+            if let Some(srv) = srv.upgrade() {
+                keep_picture(&srv.app().thumbnails, &clip);
+                if let Some(can) = srv.can() {
+                    can.sync.clip_replaced(std::path::Path::new(&clip.path), clip.old_size, clip.old_mtime_ms, clip.new_size, clip.same_frame_times);
+                }
+            }
+            let Some(viewer) = viewer else { return };
             viewer.clip_replaced(&crate::viewer::ReplacedClip {
                 path: std::path::Path::new(&clip.path),
                 old_size: clip.old_size,
@@ -312,6 +319,39 @@ impl ConverterCtx for CoreConverter {
     fn log_info(&self, line: &str) {
         self.state.logger.scope("converter").info(line);
     }
+}
+
+/// The card picture of a clip converted in place stays its picture (its first frames are the same
+/// ones), when the clip is the file the converter saved.
+fn keep_picture(thumbnails: &crate::thumbnails::Thumbnails, clip: &ReplacedClip) {
+    let Ok(real) = std::fs::canonicalize(&clip.path) else { return };
+    if clip.same_seconds && std::fs::metadata(&real).is_ok_and(|m| m.is_file() && m.len() == clip.new_size) {
+        thumbnails.carry_over(&real, clip.old_size, clip.old_mtime_ms);
+    }
+}
+
+/// Which clips of a vehicle the footage list read as H.264, each only as long as the file has the
+/// size and time it had then: an in-place conversion does not read their headers again. None when
+/// the list cannot be read.
+fn known_originals(catalog: &crate::catalog::Catalog, vehicle: &str, root: &std::path::Path) -> Option<crate::converter::service::KnownOriginal> {
+    use std::hash::BuildHasher;
+    // (the real path, as the converter finds its clips; kept as a number each, not as text: a car
+    // has up to 100,000 clips and more. Two paths with one number would need the same size and
+    // time as well)
+    let root = std::fs::canonicalize(root).ok()?;
+    let hasher = std::collections::hash_map::RandomState::new();
+    let mut known: HashMap<u64, (u64, f64)> = HashMap::new();
+    catalog
+        .each_codec(vehicle, |rel, size, mtime_ms, codec| {
+            if codec == Some("h264") {
+                known.insert(hasher.hash_one(&*root.join(rel).to_string_lossy()), (size, mtime_ms));
+            }
+        })
+        .ok()?;
+    Some(Arc::new(move |clip: &Value| {
+        let (Some(path), Some(size), Some(mtime_ms)) = (clip["sourcePath"].as_str(), clip["sourceBytes"].as_u64(), clip["mtimeMs"].as_f64()) else { return false };
+        known.get(&hasher.hash_one(path)) == Some(&(size, mtime_ms))
+    }))
 }
 
 /// The Recycle Bin, for an original a replace left beside its converted copy
@@ -997,6 +1037,13 @@ pub fn spawn(srv: &Arc<Server>) {
                 o.hold_discovered = Some(Arc::new(move |_config: &Value, discovered: &Value| {
                     w.upgrade().is_some_and(|srv| super::arrival::holds(&srv, discovered["sourcePath"].as_str().unwrap_or("")))
                 }));
+                // clips whose codec the footage list has already
+                let w = Arc::downgrade(&s);
+                o.known_originals = Some(Arc::new(move |config: &Value| {
+                    let srv = w.upgrade()?;
+                    let v = vehicle_of(&srv, config["sourceRoot"].as_str()?)?;
+                    known_originals(&srv.app().catalog, &v.id, &v.root)
+                }));
                 // a helper server being benchmarked: no automatic conversion starts or resumes meanwhile
                 let w = Arc::downgrade(&s);
                 o.node_benchmark = Some(Arc::new(move || w.upgrade().is_some_and(|srv| srv.nodes().is_some_and(|n| n.bench.busy()))));
@@ -1179,6 +1226,54 @@ impl EventQueue {
     /// one update left the queue
     fn taken(&self, n: usize) {
         let _ = self.queued.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |q| Some(q.saturating_sub(n)));
+    }
+}
+
+#[cfg(test)]
+mod replaced_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    fn at(p: &std::path::Path) -> (u64, f64) {
+        let m = std::fs::metadata(p).unwrap();
+        (m.len(), crate::scanner::ms_of(m.mtime(), m.mtime_nsec()))
+    }
+
+    #[test]
+    fn a_clips_picture_is_kept_only_for_the_file_the_converter_saved() {
+        let d = crate::converter::testutil::tempdir().unwrap();
+        let (clip, log) = (d.path().join("a.mp4"), d.path().join("runs.log"));
+        std::fs::write(&clip, b"original").unwrap();
+        let real = std::fs::canonicalize(&clip).unwrap();
+        let t = crate::thumbnails::Thumbnails::new(d.path().join("cache"), crate::thumbnails::fake::ffmpeg(d.path(), &log), 1);
+        let was = t.for_clip(&real).unwrap().unwrap();
+        let old = at(&clip);
+        std::fs::write(&clip, b"conv").unwrap();
+        let told = |new_size: u64, same_seconds: bool| ReplacedClip { path: clip.to_string_lossy().into_owned(), old_size: old.0, old_mtime_ms: old.1, new_size, same_seconds, same_frame_times: false };
+        keep_picture(&t, &told(5, true));
+        keep_picture(&t, &told(4, false));
+        assert!(was.exists(), "another file, or frames moved: made again when asked");
+        keep_picture(&t, &told(4, true));
+        assert!(!was.exists());
+        assert!(t.for_clip(&real).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_clip_is_a_known_original_only_as_the_footage_list_read_it() {
+        let d = crate::converter::testutil::tempdir().unwrap();
+        let root = std::fs::canonicalize(d.path()).unwrap();
+        let cat = crate::catalog::Catalog::open(&root.join("catalog.sqlite")).unwrap();
+        let row = |rel: &str, codec: Option<&str>| (rel.to_string(), 10u64, 1.5f64, codec.map(String::from));
+        cat.update_codecs("v1", &[row("TeslaCam/a.mp4", Some("h264")), row("TeslaCam/b.mp4", Some("h265")), row("TeslaCam/c.mp4", None)], &[]).unwrap();
+        let known = known_originals(&cat, "v1", &root).unwrap();
+        // (the job's folder may be one below the vehicle's: the clip's whole path counts)
+        let clip = |rel: &str, size: u64, mtime: f64| known(&json!({ "sourcePath": root.join(rel), "sourceBytes": size, "mtimeMs": mtime }));
+        assert!(clip("TeslaCam/a.mp4", 10, 1.5));
+        assert!(!clip("TeslaCam/a.mp4", 11, 1.5) && !clip("TeslaCam/a.mp4", 10, 2.0), "changed since");
+        assert!(!clip("TeslaCam/b.mp4", 10, 1.5) && !clip("TeslaCam/c.mp4", 10, 1.5) && !clip("TeslaCam/d.mp4", 10, 1.5));
+        assert!(known_originals(&cat, "v1", &root.join("gone")).is_none(), "every header is read then");
+        rusqlite::Connection::open(root.join("catalog.sqlite")).unwrap().execute("DROP TABLE clip_codecs", []).unwrap();
+        assert!(known_originals(&cat, "v1", &root).is_none());
     }
 }
 

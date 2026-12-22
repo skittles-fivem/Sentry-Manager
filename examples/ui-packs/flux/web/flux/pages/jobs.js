@@ -1,5 +1,5 @@
 // Jobs: scans, conversions, Recycle Bin moves and policy runs.
-import { esc, api, state, current, dur, isoish, energy, watts, money, plural, icon, toast, confirmDialog, busy, fin, debounce, liveDraw } from '../core.js';
+import { esc, api, state, store, current, dur, isoish, energy, watts, money, plural, icon, toast, confirmDialog, busy, fin, debounce, liveDraw } from '../core.js';
 import { seg, wireSeg, chip, empty } from '../ui.js';
 import { jobDownloads } from '/web/exportPanel.js';
 
@@ -9,7 +9,7 @@ export default {
   async mount(el, { params }) {
     let filter = 'all';
     let text = '';
-    let scope = 'vehicle';
+    let scope = store.get('jobs:scope', 'vehicle') === 'all' ? 'all' : 'vehicle'; // (the choice is remembered)
     let list = [];
     let downloads = {}; // finished exports' videos, while they are still on the server
     let asked = 0; // (a newer load is under way: its answer counts)
@@ -43,9 +43,16 @@ export default {
         ${rows.map((j) => `<tr><td><b>${esc(j.title)}</b><div class="faint small mono">${esc(j.type)} · #${esc(j.id)}</div></td>
           <td>${j.status === 'running' ? `<span class="chip cyan"><i class="spin" aria-hidden="true"></i>running</span>` : chip(j.status, TONE[j.status] || '')}</td>
           <td class="small wrap">${esc(j.detail || '')}${downloads[j.id] ? `<div>${downloads[j.id]}</div>` : ''}</td><td class="num small nowrap">${esc(isoish(j.startedAt))}</td>
-          <td class="r num">${j.status === 'interrupted' ? '—' : j.finishedAt ? dur(j.tookMs ?? j.finishedAt - j.startedAt) : dur(Date.now() - j.startedAt)}</td>
+          <td class="r num">${j.status === 'interrupted' ? '—' : j.finishedAt ? dur(j.tookMs ?? j.finishedAt - j.startedAt) : `<span data-since="${esc(j.startedAt)}">${dur(Date.now() - j.startedAt)}</span>`}</td>
           ${withEnergy ? `<td class="r num small">${fin(j.energy?.wh) ? `${energy(j.energy.wh)}${fin(j.energy.avgW) ? ` · ${watts(j.energy.avgW)}` : ''}${fin(j.energy.cost) ? ` · ${money(j.energy.cost, cur)}` : ''}` : ''}</td>` : ''}</tr>`).join('') || `<tr><td colspan="6">${empty(list.length ? 'No job matches.' : 'No jobs yet. Scans, conversions, Recycle Bin moves and policy runs show up here.')}</td></tr>`}</tbody>`;
       $('#jobs-clear').disabled = !list.some((j) => j.status !== 'running');
+    }
+    /** The time of each running job goes on, without drawing the table again. */
+    function tickTook() {
+      for (const x of $('#jobs-table').querySelectorAll('[data-since]')) {
+        const t = dur(Date.now() - Number(x.dataset.since));
+        if (x.textContent !== t) x.textContent = t;
+      }
     }
     async function clearJobs() {
       const v = scope === 'vehicle' ? current() : null;
@@ -61,11 +68,11 @@ export default {
       await load();
     }
     wireSeg(el, 'jst', (x) => { filter = x; draw(); });
-    wireSeg(el, 'jscope', (x) => { scope = x; load(); });
+    wireSeg(el, 'jscope', (x) => { scope = x; store.set('jobs:scope', x); load(); });
     $('#jobs-text').addEventListener('input', debounce((e) => { text = e.target.value.toLowerCase(); draw(); }, 100));
     $('#jobs-clear').onclick = clearJobs;
     await load();
-    const tick = setInterval(() => { if (list.some((j) => j.status === 'running')) liveDraw(el, draw); }, 1000);
+    const tick = setInterval(() => { if (!document.hidden) liveDraw(el, tickTook); }, 1000);
     if (params.get('clear')) setTimeout(clearJobs, 50);
     return {
       unmount() { clearInterval(tick); },

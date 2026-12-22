@@ -854,7 +854,7 @@ mod tests {
         // and the list says so, with no time a wrong clock noted
         f.app.core.db().set(&undated_key("car"), &json!({ "it-00000000": early as i64 })).unwrap();
         f.app.core.db().add_bin_item(&one[0]).unwrap();
-        let listed = super::super::bin::list(&f.app, Some("car")).unwrap();
+        let listed = super::super::bin::list(&f.app, Some("car"), false).unwrap();
         assert_eq!(listed[0]["dateWrong"], true);
         if js::now() >= day("2026-11-01") + DAY_MS {
             assert_eq!(listed[0].get("countedFrom"), None);

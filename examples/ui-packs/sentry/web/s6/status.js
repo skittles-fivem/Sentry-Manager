@@ -35,6 +35,17 @@ export function bellTone(notes = []) {
   const tones = notes.filter((n) => !n.resolvedAt).map(noteTone);
   return tones.includes('bad') ? 'bad' : tones.includes('warn') ? 'warn' : '';
 }
+/** The first scan has not ended: what is there is not known yet (one that failed says so itself). It can
+ *  wait for its turn before it runs, so this does not ask whether it is scanning now. */
+export const firstScan = (v) => !!v && !v.inventory && !v.scanError && !!v.share?.healthy;
+export const FIRST_SCAN = 'Looking through the footage for the first time.';
+export const FIRST_SCAN_MORE = 'This can take a few minutes; it shows up here by itself.';
+/** Why a share cannot be reached or written to, with the server's advice after it, as plain text ('' for none). */
+export const shareTrouble = (share) =>
+  [share?.lastError, share?.hint]
+    .filter(Boolean)
+    .map((s) => (/[.!?]$/.test(String(s).trim()) ? String(s).trim() : String(s).trim() + '.'))
+    .join(' ');
 /** Days until the share is full; null when not known, or when the cleanup rules keep it from filling. */
 export const daysLeft = (vehicle) => (vehicle?.storage?.capped ? null : (vehicle?.storage?.daysLeft ?? null));
 export function attentionItems({
@@ -203,7 +214,7 @@ export function overviewStatus({
   if (!share?.healthy) {
     first = "Can't reach your footage share.";
     tone = 'bad';
-    sub = share?.lastError || 'The share has not been checked yet.';
+    sub = shareTrouble(share) || 'The share has not been checked yet.';
   } else if (vehicle.scanError) {
     // (the folder answers, but the footage is not there: its drive is not mounted)
     first = "Your footage can't be read.";
@@ -214,6 +225,11 @@ export function overviewStatus({
       ? 'Your footage is readable, but the share is full.'
       : 'Your footage is readable, but the share is read-only.';
     tone = 'warn';
+    // (a full one is said above, with what to do)
+    if (!share.full) sub = shareTrouble(share);
+  } else if (firstScan(vehicle)) {
+    first = FIRST_SCAN;
+    sub = FIRST_SCAN_MORE;
   } else if (!inv?.lastDay) {
     first = 'Your share is ready. No footage has been found yet.';
   } else if (

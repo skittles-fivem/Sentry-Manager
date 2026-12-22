@@ -9,13 +9,20 @@ use crate::inventory::Recording;
 use crate::viewer::ctx::{Ctx, Files, VehicleRef};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 pub struct CoreViewer {
     srv: Weak<Server>,
     state: Arc<crate::core::AppState>,
+    /// the clips conversions have in hand, and when they were asked for
+    in_hand: Mutex<Option<(Instant, HashSet<PathBuf>)>>,
 }
+
+/// How long the clips in hand are taken from the last answer: finding them goes through every
+/// clip of the running jobs, and a clip is not replaced until it was encoded and checked.
+const IN_HAND_FOR: Duration = Duration::from_secs(2);
 
 impl CoreViewer {
     fn srv(&self) -> Option<Arc<Server>> {
@@ -79,6 +86,17 @@ impl Ctx for CoreViewer {
     fn busy(&self) -> bool {
         // index.js speedIndexBusy: a conversion runs (the benchmark is not ported)
         self.srv().and_then(|s| s.converter().map(|c| c.running())).unwrap_or(false)
+    }
+    fn in_hand(&self, root: &Path, rel: &str) -> bool {
+        let Some(s) = self.srv() else { return false };
+        let Some(conv) = s.converter() else { return false };
+        let mut kept = self.in_hand.lock().unwrap();
+        if kept.as_ref().is_none_or(|(at, _)| at.elapsed() >= IN_HAND_FOR) {
+            *kept = Some((Instant::now(), conv.busy_paths().into_iter().map(PathBuf::from).collect()));
+        }
+        let Some((_, clips)) = kept.as_ref().filter(|(_, c)| !c.is_empty()) else { return false };
+        // (a job names its clips below its own folder: as the car's folder is set, or the real one)
+        clips.contains(&root.join(rel)) || std::fs::canonicalize(root).is_ok_and(|r| clips.contains(&r.join(rel)))
     }
     fn refuse_admin(&self, _headers: &axum::http::HeaderMap) -> Option<(u16, String)> {
         // (core refused a watch-only account, or an admin away from home where that is the
@@ -176,7 +194,7 @@ impl Ctx for CoreViewer {
 }
 
 pub fn make(srv: &Arc<Server>) -> Arc<crate::viewer::Viewer> {
-    crate::viewer::Viewer::start(Arc::new(CoreViewer { srv: Arc::downgrade(srv), state: srv.state.clone() }))
+    crate::viewer::Viewer::start(Arc::new(CoreViewer { srv: Arc::downgrade(srv), state: srv.state.clone(), in_hand: Mutex::new(None) }))
 }
 
 /// A viewer route for core's router.

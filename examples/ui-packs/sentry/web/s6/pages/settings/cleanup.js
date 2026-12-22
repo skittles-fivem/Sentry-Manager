@@ -1,7 +1,8 @@
 import { ownedRender, scope } from '../../core.js';
 import { esc } from '../../core.js';
 import { plural, size as bytes, ago as when } from '../../format.js';
-import { emptyLine, firstRunText, ranText, BIN_WAITS } from '/web/cleanupNotes.js';
+import { emptyLine, firstRunText, nextRunWords, ranText, BIN_WAITS } from '/web/cleanupNotes.js';
+import { fillServerClock } from '/web/serverClock.js';
 async function renderPage(page, ctx) {
   const { api, confirmDialog, toast } = ctx.scope;
   const { current, render } = ctx,
@@ -13,6 +14,8 @@ async function renderPage(page, ctx) {
     return;
   }
   const { policy, preview } = await api(`/api/vehicles/${v.id}/policy`);
+  // (the preview counts what the saved rule would move, also while it is off)
+  const next = nextRunWords(policy, 'With these settings, the next run moves');
   html += `<div class="card"><h2>Retention for ${esc(v.name)}</h2>
       <p>Recordings older than the number of days below are moved to the Recycle Bin once a day. Protected recordings are always skipped, and nothing is deleted for good unless you set the Recycle Bin to empty itself after some days. Leave a field empty to keep that category forever.</p>
       <form id="pol" style="margin-top:22px">
@@ -21,11 +24,13 @@ async function renderPage(page, ctx) {
         <div class="form" style="margin-top:16px"><label class="field">Run at (server time)<input class="input" type="time" name="runAt" value="${esc(policy.runAt)}"></label>
           <label class="field">Empty the Recycle Bin after (days)<input class="input" type="number" min="1" max="365" name="binDays" value="${esc(policy.binDays ?? '')}" placeholder="never: you empty it"></label>
           <label class="field">Keep the footage under (GB)<input class="input" type="number" min="1" step="any" name="maxGB" value="${esc(policy.maxGB ?? '')}" placeholder="no limit"></label></div>
-        <div class="note${preview.recordings ? ' amber' : ''}">${preview.recordings ? `With these settings, the next run moves ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : preview.known === false ? `The footage could not be read yet, so what would move is not known.${preview.reason ? ` ${esc(preview.reason)}` : ''}` : 'With these settings, nothing would be moved right now.'}
+        <p class="muted" data-server-clock hidden></p>
+        <div class="note${preview.recordings && !next.off ? ' amber' : ''}">${preview.recordings ? `${next.text} ${plural(preview.recordings, 'recording')} (${bytes(preview.bytes)}) to the Recycle Bin.` : preview.known === false ? `The footage could not be read yet, so what would move is not known.${preview.reason ? ` ${esc(preview.reason)}` : ''}` : 'With these settings, nothing would be moved right now.'}
           ${policy.lastTryAt && policy.lastResult?.error ? `<br>The last try, ${when(policy.lastTryAt)}, did not run: ${esc(policy.lastResult.error)}` : policy.lastRunAt ? `<br>Last run ${when(policy.lastRunAt)}: ${policy.lastResult?.error ? esc(policy.lastResult.error) : `${Number(policy.lastResult?.moved ?? 0).toLocaleString()} moved, ${Number(policy.lastResult?.skipped ?? 0).toLocaleString()} skipped`}.${policy.lastResult?.binWaits ? BIN_WAITS : ''}` : policy.lastResult?.error ? `<br>The last try did not run: ${esc(policy.lastResult.error)}` : firstRunText(policy) ? `<br>${esc(firstRunText(policy))}` : ''}</div>
         <div class="form-actions"><button class="btn" type="button" id="pol-run">Run now</button><button class="btn solid" type="submit">Save policy</button></div>
       </form></div>`;
   page.innerHTML = html;
+  void fillServerClock(page, { h24: () => ctx.state.h24 });
   const form = $('pol');
   const read = () => {
     const fd = new FormData(form);
