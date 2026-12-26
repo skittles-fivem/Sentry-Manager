@@ -385,6 +385,10 @@ impl Registry {
         let busy = self.encoding_now.lock().unwrap().clone();
         let probe = !busy.is_some_and(|f| f());
         let encoder_for = |family: &str, d: &Value| -> Option<Value> {
+            // (a node that has not tested its GPU yet: not known, as for one here)
+            if d["kind"] == "node" && d["online"] != json!(false) && d["encoders"].as_object().is_some_and(|e| !e.contains_key(family)) {
+                return None;
+            }
             match self.encoders.select_for(family, &device_of(d), probe) {
                 Ok(Some(c)) if !c.timed_out => Some(if c.hardware || d["kind"] == "cpu" { json!(c.codec) } else { Value::Null }),
                 Ok(_) => None,

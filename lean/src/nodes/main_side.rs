@@ -29,6 +29,8 @@ pub const SETTINGS_KEY: &str = "nodes";
 pub const POWERS_KEY: &str = "nodes-last-power";
 pub const MAX_NODES: usize = 8;
 pub const INFO_TTL_MS: i64 = 30_000;
+/// a node that has not tested one of its devices yet is asked again this soon
+const UNTESTED_TTL_MS: i64 = 3_000;
 const POWER_STALE_MS: i64 = 2 * INFO_TTL_MS + 15_000;
 pub const POLL_MS: u64 = 1000;
 const BUSY_WAIT_MS: i64 = 5 * 60_000;
@@ -47,9 +49,13 @@ pub const UNREACHABLE_LINE: &str = "unreachable=1";
 pub const LOST_LINE: &str = "lost=1";
 /// or it stayed busy with other clips.
 pub const BUSY_LINE: &str = "busy=1";
+/// the clip only waited at the node, for longer than QUEUE_WAIT_MS
+pub const WAITED_LINE: &str = "waited=1";
 /// The reason itself follows this on a line of its own, for the person reading the job: every
 /// failed encode says one.
 pub const WHY_LINE: &str = "why=";
+/// and which encoder the node uses for the clip (its GPU's, or its CPU's after it)
+pub const ENCODER_LINE: &str = "encoder=";
 
 // ---- upload slots: clips uploaded to one node at once (for every Nodes of this process, as Node's module map)
 
@@ -209,6 +215,8 @@ pub struct NodeDevice {
     pub name: String,
     /// None: unknown (offline); Some((h265, av1))
     pub encoders: (Option<String>, Option<String>),
+    /// H.265 and AV1: the node has not tested it yet (None above: "not known", not "cannot")
+    pub untested: [bool; 2],
     pub slots: Option<i64>,
     pub busy: Option<i64>,
     pub encoding: Option<i64>,
@@ -216,9 +224,22 @@ pub struct NodeDevice {
 }
 
 impl NodeDevice {
+    /// { h265, av1 }: null for one it cannot encode, left out while the node has not tested it
     fn encoders_json(&self) -> Value {
-        json!({ "h265": self.encoders.0, "av1": self.encoders.1 })
+        let mut m = Map::new();
+        for (family, encoder, untested) in [("h265", &self.encoders.0, self.untested[0]), ("av1", &self.encoders.1, self.untested[1])] {
+            if !untested {
+                m.insert(family.into(), json!(encoder));
+            }
+        }
+        Value::Object(m)
     }
+}
+
+/// What a node has. The header: a codec left out of a device's encoders is known here to be one it
+/// has not tested yet (without it the node waits for its tests, or answers 503).
+fn info_request<'a>(timeout_ms: u64) -> Options<'a> {
+    Options { headers: vec![("X-Node-Untested".into(), "1".into())], ..Options::get("/node/v1/info", timeout_ms) }
 }
 
 /// info.get(id): { at, online, encoders, slots, busy, name, error, devices, hardware }
@@ -235,6 +256,15 @@ pub struct Info {
     pub encoding: Option<i64>,
     pub devices: Option<Vec<NodeDevice>>,
     pub hardware: Value,
+    /// it encodes a clip on its CPU when its GPU cannot, if asked to (EncodeRequest::cpu_too)
+    pub cpu_fallback: bool,
+}
+
+impl Info {
+    fn ttl_ms(&self) -> i64 {
+        let untested = self.online && self.devices.iter().flatten().any(|d| d.untested.contains(&true));
+        if untested { UNTESTED_TTL_MS } else { INFO_TTL_MS }
+    }
 }
 
 fn clean_encoder(v: &Value) -> Option<String> {
@@ -266,6 +296,8 @@ pub fn parse_devices(value: &Value) -> Option<Vec<NodeDevice>> {
             kind,
             name,
             encoders: (clean_encoder(&enc["h265"]), clean_encoder(&enc["av1"])),
+            // (a node from before it told them apart sends null for both)
+            untested: ["h265", "av1"].map(|f| d["encoders"].is_object() && enc.get(f).is_none()),
             slots: count(&d["slots"], MAX_SLOTS),
             busy: count(&d["busy"], 10_000),
             encoding: count(&d["encoding"], 10_000),
@@ -312,6 +344,7 @@ fn stored_devices(node: &Value) -> Option<Vec<NodeDevice>> {
         kind: d["kind"].as_str().unwrap_or("").to_string(),
         name: d["name"].as_str().unwrap_or("").to_string(),
         encoders: (None, None),
+        untested: [false; 2],
         slots: None,
         busy: None,
         encoding: None,
@@ -332,6 +365,9 @@ pub struct EncodeRequest {
     pub hold_frames: i64,
     pub duration_us: Option<f64>,
     pub benchmark: bool,
+    /// a clip the node's GPU cannot encode is encoded on the node's CPU (this server's own
+    /// devices are all set to Off: nothing else can take it). An older node does not know it.
+    pub cpu_too: bool,
 }
 
 /// What a remote encode tells the converter, as ffmpeg's process would.
@@ -641,7 +677,7 @@ impl Nodes {
         // brought back; a list that cannot be read keeps it, as before)
         let still_listed = || !matches!(self.by_id(&id), Ok(None));
         let result: Result<Info, NodeError> = (|| {
-            let r = request(&Nodes::target(node), Options::get("/node/v1/info", 8000))?;
+            let r = request(&Nodes::target(node), info_request(8000))?;
             if r.status != 200 || !crate::ops::js::truthy(&r.json) {
                 let e = peer_text(&r.json["error"], 160);
                 return Err(NodeError::new(if e.is_empty() { format!("HTTP {}", r.status) } else { e }, 502, "NODE_ERROR"));
@@ -663,6 +699,7 @@ impl Nodes {
                 encoding: safe_int(&j["encoding"]),
                 devices: devices.clone(),
                 hardware: parse_hardware(&j["hardware"]),
+                cpu_fallback: j["cpuFallback"] == json!(true),
             };
             // remembered with the node when they change, for when it does not answer (a list that
             // cannot be read or kept is logged in stored or save: the node still answered)
@@ -701,7 +738,7 @@ impl Nodes {
                 // offline: its devices as last known, so their lanes stay
                 let known = before.as_ref().and_then(|b| b.devices.clone()).or_else(|| self.by_id(&id).ok().flatten().and_then(|n| stored_devices(&n)));
                 let stopped = before.as_ref().is_some_and(|b| b.online);
-                let info = Info { at: self.now(), online: false, error: Some(e.message), name: None, encoders: json!({}), slots: None, busy: None, encoding: None, devices: known, hardware: before.map(|b| b.hardware).unwrap_or(Value::Null) };
+                let info = Info { at: self.now(), online: false, error: Some(e.message), name: None, encoders: json!({}), slots: None, busy: None, encoding: None, devices: known, hardware: before.map(|b| b.hardware).unwrap_or(Value::Null), cpu_fallback: false };
                 let _g = self.0.saving.lock().unwrap();
                 if still_listed() {
                     self.0.info.lock().unwrap().insert(id.clone(), info.clone());
@@ -763,7 +800,7 @@ impl Nodes {
         let id = node["id"].as_str().unwrap_or("");
         let known = self.0.info.lock().unwrap().get(id).cloned();
         if let Some(k) = &known {
-            if self.now() - k.at < INFO_TTL_MS {
+            if self.now() - k.at < k.ttl_ms() {
                 return known;
             }
         }
@@ -820,6 +857,8 @@ impl Nodes {
             };
             let fallback = default_device_of(Some(devices));
             let set_on = at_once["device"].as_str().or(fallback.as_deref()).filter(|_| at_once.is_object());
+            // what its CPU encodes with, for a clip one of its GPUs cannot encode
+            let on_cpu = devices.iter().find(|d| d.id == "cpu" && online && i.cpu_fallback).map(|d| d.encoders_json());
             for d in devices {
                 let mut row = json!({
                     "id": format!("node:{nid}@{}", d.id), "kind": "node", "nodeId": nid, "nodeName": nname,
@@ -828,6 +867,9 @@ impl Nodes {
                     "node": null, "index": null, "pci": null, "slots": d.slots,
                     "online": online, "encoders": if online { d.encoders_json() } else { json!({ "h265": null, "av1": null }) }
                 });
+                if let Some(e) = on_cpu.as_ref().filter(|_| d.id != "cpu") {
+                    row["cpuFallback"] = e.clone();
+                }
                 if set_on == Some(d.id.as_str()) {
                     row["atOnce"] = json!({ "count": at_once["count"], "at": at_once["at"] });
                 }
@@ -1012,7 +1054,7 @@ impl Nodes {
         if target.pin.is_none() {
             return Err(NodeError::bad("This node's certificate is not known: remove it and pair it again."));
         }
-        let r = request(&target, Options::get("/node/v1/info", 8000))?;
+        let r = request(&target, info_request(8000))?;
         if r.status != 200 || !crate::ops::js::truthy(&r.json) {
             let e = peer_text(&r.json["error"], 160);
             return Err(NodeError::new(format!("The node answered at that address, but refused ({}). Its address was not changed.", if e.is_empty() { format!("HTTP {}", r.status) } else { e }), 502, "NODE_ERROR"));
@@ -1168,6 +1210,7 @@ impl Nodes {
                     std::thread::spawn(move || f.forget());
                     let why = match e.code {
                         "NODE_BUSY" => Some(BUSY_LINE),
+                        "NODE_WAITED" => Some(WAITED_LINE),
                         "NODE_UNREACHABLE" | "NODE_TIMEOUT" => Some(if s.reached.load(Ordering::SeqCst) { LOST_LINE } else { UNREACHABLE_LINE }),
                         _ => None,
                     };
@@ -1217,7 +1260,7 @@ impl Nodes {
         let mut not_now = String::new();
         let sent: Answer;
         loop {
-            let free = match request(target, Options { cancel: Some(controller), ..Options::get("/node/v1/info", 10_000) }) {
+            let free = match request(target, Options { cancel: Some(controller), ..info_request(10_000) }) {
                 Ok(a) => Some(a),
                 Err(e) if e.code == "CANCELLED" => return Err(e),
                 Err(_) => None,
@@ -1261,6 +1304,9 @@ impl Nodes {
                 let mut headers = vec![("Content-Type".to_string(), "video/mp4".to_string()), ("Content-Length".to_string(), size.to_string()), ("X-Node-Job".to_string(), settings.clone())];
                 if req.benchmark {
                     headers.push(("X-Node-Benchmark".into(), "1".into()));
+                }
+                if req.cpu_too {
+                    headers.push(("X-Node-Cpu-Fallback".into(), "1".into()));
                 }
                 let result = match file {
                     Err(e) => Err(NodeError::new(format!("This server could not read the clip ({}).", client::errno_name(&e)), 502, "NODE_UNREACHABLE")),
@@ -1324,6 +1370,7 @@ impl Nodes {
             return Ok(false);
         }
         let mut last_out: i64 = -1;
+        let mut encoder: Option<String> = None;
         let mut fails: u32 = 0;
         let mut last_ok = self.now();
         let queued_since = self.now();
@@ -1369,6 +1416,13 @@ impl Nodes {
                 return Err(NodeError::new(if e.is_empty() { format!("The node lost the clip ({}).", st.status) } else { e }, 502, "NODE_ERROR"));
             }
             let j = &st.json;
+            // which encoder has it there; another one starts the clip from the beginning
+            if let Some(e) = clean_encoder(&j["encoder"]).filter(|e| encoder.as_ref() != Some(e)) {
+                s.emit(format!("{ENCODER_LINE}{e}\n"));
+                if encoder.replace(e).is_some() {
+                    last_out = -1;
+                }
+            }
             let out = safe_int(&j["outTimeUs"]);
             let moved = out.is_some_and(|o| o > last_out);
             let state = j["state"].as_str().unwrap_or("");
@@ -1390,7 +1444,7 @@ impl Nodes {
             if state == "queued" {
                 let moved_at = self.0.last_moved.lock().unwrap().get(node_id).copied().unwrap_or(0);
                 if self.now() - queued_since.max(moved_at) > QUEUE_WAIT_MS {
-                    return Err(NodeError::new("The node stopped converting the clips waiting on it.", 503, "NODE_BUSY"));
+                    return Err(NodeError::new("The node stopped converting the clips waiting on it.", 503, if req.benchmark { "NODE_BUSY" } else { "NODE_WAITED" }));
                 }
                 s.emit("queued=1\n".into());
                 continue;

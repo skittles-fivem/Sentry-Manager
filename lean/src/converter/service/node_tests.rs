@@ -41,7 +41,7 @@ impl NodeLanes for Arc<FakeNode> {
     fn encode(&self, r: EncodeRequest) -> Result<RemoteEncode, String> {
         let (tx, rx) = mpsc::channel();
         let me = self.clone();
-        let target = r.target.clone();
+        let (target, cpu_too) = (r.target.clone(), r.cpu_too);
         self.sent.lock().unwrap().push(r);
         let gone = Arc::new(AtomicBool::new(false));
         let g2 = gone.clone();
@@ -72,6 +72,25 @@ impl NodeLanes for Arc<FakeNode> {
                 let _ = tx.send(ChildEvent::Stdout(format!("{line}\n{}The node connection failed (ECONNRESET).\n", crate::nodes::main_side::WHY_LINE)));
                 let _ = tx.send(ChildEvent::Close { code: Some(1), signal: None });
                 return;
+            }
+            if b == "waited" {
+                // (it waited there for long, and nothing moved)
+                let _ = tx.send(ChildEvent::Stdout(format!("{}\n{}The node stopped converting the clips waiting on it.\n", crate::nodes::main_side::WAITED_LINE, crate::nodes::main_side::WHY_LINE)));
+                let _ = tx.send(ChildEvent::Close { code: Some(1), signal: None });
+                return;
+            }
+            if b == "its gpu again" {
+                let _ = tx.send(ChildEvent::Stdout(format!("{}hevc_nvenc\n", crate::nodes::main_side::ENCODER_LINE)));
+            }
+            if b == "fail unless asked" && !cpu_too {
+                let _ = tx.send(ChildEvent::Close { code: Some(1), signal: None });
+                return;
+            }
+            if b == "its cpu" || b == "fail unless asked" {
+                // (its GPU could not, its CPU did)
+                for e in ["hevc_nvenc", "libx265"] {
+                    let _ = tx.send(ChildEvent::Stdout(format!("{}{e}\n", crate::nodes::main_side::ENCODER_LINE)));
+                }
             }
             let _ = tx.send(ChildEvent::Stdout("out_time_us=1000\nfps=50\nprogress=end\n".into()));
             if b == "fail" {
@@ -430,4 +449,156 @@ fn a_node_that_is_there_converts_the_clips_of_one_that_is_away() {
         assert!(job["items"].as_array().unwrap().iter().all(|i| i["attempts"].as_i64().unwrap_or(0) <= 1), "the wait is not an attempt");
         assert!(h.spawned().is_empty(), "nothing encoded here");
     }
+}
+
+/// A node whose GPU cannot encode the codec now, and what its CPU would use ("" for an older node).
+fn node_without_gpu(cpu: &str) -> Value {
+    let mut d = node_device(8);
+    d["encoders"] = json!({ "h265": null, "av1": null });
+    if !cpu.is_empty() {
+        d["cpuFallback"] = json!({ "h265": cpu, "av1": "libsvtav1" });
+    }
+    d
+}
+
+/// Only nodes convert (this server set to Off) and a node's GPU cannot: that node's CPU does it.
+/// With a device of this server on, the clip is encoded here, as before.
+#[test]
+fn a_node_whose_gpu_cannot_encodes_on_its_cpu_only_while_this_server_is_set_to_off() {
+    if !ffmpeg_on() {
+        return;
+    }
+    let only_node = json!([{ "device": NODE, "concurrency": 1 }]);
+    let and_here = json!([{ "device": NODE, "concurrency": 1 }, { "device": uhd()["id"], "concurrency": 1 }]);
+    // known before the clip is sent
+    let r = rig(2, vec![node_without_gpu("libx265"), uhd(), cpu()], true);
+    let id = r.h.service().start(&r.h.config(json!({ "lanes": only_node }))).unwrap();
+    let job = r.h.finish_job(&id);
+    assert_eq!(states(&job), vec!["completed:converted"; 2]);
+    assert!(job["items"].as_array().unwrap().iter().all(|i| i["encoder"] == "libx265"), "{job}");
+    assert_eq!(r.node.sent.lock().unwrap().iter().map(|s| (s.device.clone(), s.cpu_too)).collect::<Vec<_>>(), vec![(NODE.to_string(), true); 2]);
+    assert!(r.h.spawned().is_empty(), "nothing encoded here");
+    let r = rig(2, vec![node_without_gpu("libx265"), uhd(), cpu()], true);
+    let id = r.h.service().start(&r.h.config(json!({ "lanes": and_here }))).unwrap();
+    let job = r.h.finish_job(&id);
+    assert_eq!(states(&job), vec!["completed:converted"; 2]);
+    assert!(r.node.sent.lock().unwrap().is_empty(), "this server's GPU takes them");
+    // an older node cannot be asked for its CPU
+    let r = rig(1, vec![node_without_gpu(""), uhd(), cpu()], true);
+    let id = r.h.service().start(&r.h.config(json!({ "lanes": only_node }))).unwrap();
+    assert_eq!(states(&r.h.finish_job(&id)), vec!["failed:node-no-encoder"]);
+    // found out by the node, with the clip there: what encoded it is what the clip says
+    for (lanes, asked) in [(&only_node, true), (&and_here, false)] {
+        let r = rig(1, vec![node_device(8), uhd(), cpu()], true);
+        *r.node.behaviour.lock().unwrap() = "its cpu".into();
+        let id = r.h.service().start(&r.h.config(json!({ "lanes": lanes }))).unwrap();
+        let job = r.h.finish_job(&id);
+        assert_eq!(states(&job), vec!["completed:converted"]);
+        let sent: Vec<bool> = r.node.sent.lock().unwrap().iter().map(|s| s.cpu_too).collect();
+        assert!(sent.iter().all(|c| *c == asked), "{sent:?}");
+        if asked {
+            assert_eq!((sent.len(), &job["items"][0]["encoder"]), (1, &json!("libx265")));
+        }
+    }
+}
+
+/// A node that has just started has not tested its GPU yet: its clips wait for that instead of
+/// failing for good, but not for ever.
+#[test]
+fn this_server_set_to_off_the_clips_wait_while_a_node_tests_its_gpu() {
+    if !ffmpeg_on() {
+        return;
+    }
+    for ends in [true, false] {
+        let node = Arc::new(FakeNode::default());
+        node.trusted.store(true, Ordering::SeqCst);
+        let nodes: Arc<dyn NodeLanes> = Arc::new(node.clone());
+        let untested = Arc::new(AtomicBool::new(true));
+        let h = Harness::new(HarnessOptions { clips: 2, devices: vec![node_device(8), uhd(), cpu()], hold: false, verify_ok: true, nodes: Some(nodes), untested: Some(untested.clone()), ..Default::default() });
+        let id = h.service().start(&h.config(json!({ "lanes": [{ "device": NODE, "concurrency": 1 }] }))).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(node.sent.lock().unwrap().is_empty());
+        let now = h.service().get(&id).unwrap();
+        assert!(states(&now).iter().all(|s| !s.starts_with("failed")), "{:?}", states(&now));
+        if ends {
+            untested.store(false, Ordering::SeqCst);
+        }
+        let job = h.finish_job(&id);
+        let want = if ends { "completed:converted" } else { "failed:node-no-encoder" };
+        assert_eq!(states(&job), vec![want; 2]);
+        assert!(job["items"].as_array().unwrap().iter().all(|i| i["attempts"].as_i64().unwrap_or(0) <= 1), "the wait is not an attempt");
+        assert!(h.spawned().is_empty(), "nothing encoded here");
+    }
+}
+
+/// The main server expected the node's CPU, but the node's GPU works again: the clip says so.
+#[test]
+fn a_clip_says_the_nodes_gpu_encoded_it_when_that_works_again() {
+    if !ffmpeg_on() {
+        return;
+    }
+    let r = rig(1, vec![node_without_gpu("libx265"), uhd(), cpu()], true);
+    *r.node.behaviour.lock().unwrap() = "its gpu again".into();
+    let id = r.h.service().start(&r.h.config(json!({ "lanes": [{ "device": NODE, "concurrency": 1 }] }))).unwrap();
+    let job = r.h.finish_job(&id);
+    assert_eq!((states(&job), &job["items"][0]["encoder"]), (vec!["completed:converted".to_string()], &json!("hevc_nvenc")));
+}
+
+/// Clips already at the node when this server is set to Off were sent without leave for its CPU:
+/// one its GPU fails on goes there once more with it. The other way round, a clip that waits for
+/// the node's CPU comes back when a device here is turned on.
+#[test]
+fn a_row_changed_while_clips_are_at_a_node_changes_what_its_cpu_may_take() {
+    if !ffmpeg_on() {
+        return;
+    }
+    let only_node = json!([{ "device": NODE, "concurrency": 1 }]);
+    let and_here = json!([{ "device": NODE, "concurrency": 1 }, { "device": uhd()["id"], "concurrency": 1 }]);
+    let mut gpu_and_cpu = node_device(8);
+    gpu_and_cpu["cpuFallback"] = json!({ "h265": "libx265", "av1": "libsvtav1" });
+    let r = rig(1, vec![gpu_and_cpu, cpu()], true);
+    r.node.hold.store(true, Ordering::SeqCst);
+    *r.node.behaviour.lock().unwrap() = "fail unless asked".into();
+    let with_cpu = json!([{ "device": NODE, "concurrency": 1 }, { "device": "cpu", "concurrency": 1 }]);
+    let id = r.h.service().start(&r.h.config(json!({ "lanes": with_cpu }))).unwrap();
+    if until(|| r.node.running.load(Ordering::SeqCst) == 1) {
+        r.h.service().set_lanes(&id, &only_node).unwrap();
+        r.node.release.store(true, Ordering::SeqCst);
+        let job = r.h.finish_job(&id);
+        assert_eq!(states(&job), vec!["completed:converted"]);
+        let sent: Vec<bool> = r.node.sent.lock().unwrap().iter().map(|s| s.cpu_too).collect();
+        assert_eq!((sent, &job["items"][0]["encoder"]), (vec![false, true], &json!("libx265")));
+    }
+
+    let r = rig(1, vec![node_without_gpu("libx265"), uhd(), cpu()], true);
+    r.node.hold.store(true, Ordering::SeqCst);
+    let id = r.h.service().start(&r.h.config(json!({ "lanes": only_node }))).unwrap();
+    assert!(until(|| r.node.running.load(Ordering::SeqCst) == 1));
+    std::thread::sleep(Duration::from_millis(300));
+    r.h.service().set_lanes(&id, &and_here).unwrap();
+    let job = r.h.finish_job(&id);
+    assert_eq!((states(&job), r.node.killed.load(Ordering::SeqCst)), (vec!["completed:converted".to_string()], 1));
+    assert_eq!((r.h.spawned().len(), r.node.sent.lock().unwrap().len()), (1, 1), "encoded here");
+}
+
+/// Clips that waited at the node for very long are sent again, not failed for good.
+#[test]
+fn this_server_set_to_off_a_clip_that_only_waited_at_the_node_is_sent_again() {
+    if !ffmpeg_on() {
+        return;
+    }
+    let r = rig(1, vec![node_device(8), uhd(), cpu()], true);
+    *r.node.behaviour.lock().unwrap() = "waited".into();
+    let id = r.h.service().start(&r.h.config(json!({ "lanes": [{ "device": NODE, "concurrency": 1 }] }))).unwrap();
+    assert!(until(|| r.node.sent.lock().unwrap().len() >= 2));
+    r.node.behaviour.lock().unwrap().clear();
+    let job = r.h.finish_job(&id);
+    assert_eq!(states(&job), vec!["completed:converted"]);
+    assert!(job["items"][0]["attempts"].as_i64().unwrap_or(0) <= 1);
+    // but not for ever
+    let r = rig(1, vec![node_device(8), uhd(), cpu()], true);
+    *r.node.behaviour.lock().unwrap() = "waited".into();
+    let id = r.h.service().start(&r.h.config(json!({ "lanes": [{ "device": NODE, "concurrency": 1 }] }))).unwrap();
+    assert_eq!(states(&r.h.finish_job(&id)), vec!["failed:node-encode-failed"]);
+    assert_eq!(r.node.sent.lock().unwrap().len(), 4);
 }

@@ -198,7 +198,7 @@ impl NodeBenchmark {
         let target = self.0.work_dir.join(format!("{}.mp4", super::hex(&super::random_bytes(8))));
         let child = match self.0.nodes.encode(EncodeRequest {
             device: format!("node:{node}"), source: s.file.clone(), target: target.clone(), codec: codec.into(), bitrate: Some(s.bitrate), quality: None,
-            hold_frames: 0, duration_us: Some(js_round(s.seconds * 1e6)), benchmark: true,
+            hold_frames: 0, duration_us: Some(js_round(s.seconds * 1e6)), benchmark: true, cpu_too: false,
         }) {
             Ok(c) => c,
             Err(_) => return false,

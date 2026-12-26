@@ -87,8 +87,8 @@ pub trait NodesCtx: Send + Sync {
 }
 
 /// The converter runtime's encoder choices, as nodeWorker.js asks for them
-/// (runtime.selectEncoder, cpuEncoder, localDevices, selectEncoderFor,
-/// encodingNow). The converter implements it on its planner.
+/// (runtime.selectEncoder, cpuEncoder, localDevices, selectEncoderFor).
+/// The converter implements it on its planner.
 pub trait WorkerRuntime: Send + Sync {
     /// selectEncoder(family): the preferred encoder (GPU first).
     fn select_encoder(&self, family: &str) -> Result<Option<Selected>, String>;
@@ -103,9 +103,11 @@ pub trait WorkerRuntime: Send + Sync {
     fn select_encoder_for(&self, _family: &str, _device: &Device, _probe: bool) -> Option<Result<Option<Selected>, String>> {
         None
     }
-    /// encodingNow(): this server's own converter is encoding.
-    fn encoding_now(&self) -> bool {
-        false
+    /// Room for one more CPU encode here (this server's memory and CPUs), kept until it is
+    /// dropped; None: not within `wait`. `others`: the worker encodes on the CPU already, which
+    /// the converter does not count.
+    fn cpu_room(&self, _encoder: &str, _others: bool, _wait: std::time::Duration) -> Option<Box<dyn Send>> {
+        Some(Box::new(()))
     }
     /// The platform for decodeAccelArgs ('linux').
     fn platform(&self) -> String {

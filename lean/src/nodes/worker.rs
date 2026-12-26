@@ -21,8 +21,8 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 pub const SETTINGS_KEY: &str = "nodeWorker";
 const PAIR_TTL_MS: i64 = 10 * 60_000;
@@ -46,6 +46,20 @@ pub const QUEUE: i64 = 15;
 const MAX_HELD: usize = 64;
 const MAX_DEVICES: usize = 16;
 const DEVICES_TTL_MS: i64 = 30_000;
+/// a list with a device not tested yet is asked for again this soon
+const UNTESTED_TTL_MS: i64 = 2_000;
+/// How long an answer waits for the tests of this server's devices (a main server waits 8 s for
+/// it): tests that take longer go on, and a later answer has them
+const TEST_WAIT: Duration = Duration::from_secs(4);
+/// and this much longer for a main server from before "not tested yet" was told
+const OLD_MAIN_WAIT: Duration = Duration::from_secs(3);
+/// A device whose test ran out of time is left alone this long
+const SLOW_REST: Duration = Duration::from_secs(5 * 60);
+/// Clips a GPU here failed on, encoded on the CPU at once
+const CPU_FALLBACK_AT_ONCE: usize = 2;
+const CPU_ROOM_POLL: Duration = Duration::from_millis(500);
+/// A clip that waited this long for its place on the CPU tries the GPU again first
+const CPU_ROOM_WAIT: Duration = Duration::from_secs(60);
 const DEFAULT_POOL: &str = "*";
 const DISK_SPARE: u64 = 2 * 1024 * 1024 * 1024;
 const BAD_TOKEN_LIMIT: usize = 20;
@@ -165,6 +179,10 @@ struct JobData {
     device: Option<String>,
     settings_used: Option<JobSettings>,
     benchmark: bool,
+    /// a clip this server's GPU cannot encode is encoded on its CPU (the main server cannot take
+    /// it: every device of its own is set to Off)
+    cpu_too: bool,
+    cpu: CpuTurn,
     child: Option<Arc<Mutex<Child>>>,
     /// disk space promised to it and not yet written (State::reserved)
     reserved: u64,
@@ -182,6 +200,9 @@ impl Job {
     }
     fn state(&self) -> &'static str {
         self.d.lock().unwrap().state
+    }
+    fn cpu(&self) -> CpuTurn {
+        self.d.lock().unwrap().cpu
     }
 }
 
@@ -212,6 +233,25 @@ pub struct WorkerDevice {
     pub device: Device,
     pub h265: Option<String>,
     pub av1: Option<String>,
+    /// H.265 and AV1: not tested yet (None above then means "not known", not "cannot")
+    pub untested: [bool; 2],
+}
+
+impl WorkerDevice {
+    fn is_untested(&self) -> bool {
+        self.untested.contains(&true)
+    }
+
+    /// { h265, av1 }: null for one it cannot encode, left out while it is not tested yet
+    fn encoders(&self) -> Value {
+        let mut m = Map::new();
+        for (family, encoder, untested) in [("h265", &self.h265, self.untested[0]), ("av1", &self.av1, self.untested[1])] {
+            if !untested {
+                m.insert(family.into(), json!(encoder));
+            }
+        }
+        Value::Object(m)
+    }
 }
 
 #[derive(Default)]
@@ -241,6 +281,38 @@ impl Attempt {
     }
 }
 
+/// Where a clip a GPU here failed on is with this server's CPU: not there, waiting for room (it
+/// keeps its GPU's place), or encoded on it (it has its GPU's place no more).
+#[derive(Clone, Copy, PartialEq)]
+enum CpuTurn {
+    No,
+    Waits,
+    Runs,
+}
+
+/// How a wait for the CPU ended.
+enum Turn {
+    Go(CpuRoom),
+    Stopped,
+    /// it took long: the GPU is tried again
+    GpuAgain,
+}
+
+/// A CPU encode of a clip a GPU here failed on, counted while it is kept (CPU_FALLBACK_AT_ONCE).
+struct CpuSlot(NodeWorker);
+
+impl Drop for CpuSlot {
+    fn drop(&mut self) {
+        let mut n = self.0 .0.cpu_fallbacks.lock().unwrap_or_else(|p| p.into_inner());
+        *n = n.saturating_sub(1);
+    }
+}
+
+struct CpuRoom {
+    _room: Box<dyn Send>,
+    _slot: CpuSlot,
+}
+
 fn on_gpu_key(encoder: &str, device: Option<&Device>) -> String {
     format!("{}|{encoder}", device.map_or("", |d| d.id.as_str()))
 }
@@ -265,7 +337,14 @@ struct Inner {
     listing: Mutex<()>,
     /// held from reading the settings to saving them, so no save brings back an older copy
     saving: Mutex<()>,
+    /// what each device encodes with, per codec, as last tested ("*": this server's best)
     known: Mutex<HashMap<String, Option<String>>>,
+    /// the tests that ran out of time, and when
+    slow: Mutex<HashMap<String, Instant>>,
+    /// whether the devices are being tested right now
+    testing: (Mutex<bool>, Condvar),
+    /// CPU encodes of clips a GPU here failed on
+    cpu_fallbacks: Mutex<usize>,
     hardware: Mutex<Option<(i64, Option<String>, Value)>>,
     /// encodes that kept their frames on the GPU and failed, per device and encoder
     on_gpu_fails: TierFails,
@@ -483,6 +562,9 @@ impl NodeWorker {
             listing: Mutex::new(()),
             saving: Mutex::new(()),
             known: Mutex::new(HashMap::new()),
+            slow: Mutex::new(HashMap::new()),
+            testing: (Mutex::new(false), Condvar::new()),
+            cpu_fallbacks: Mutex::new(0),
             hardware: Mutex::new(None),
             on_gpu_fails: TierFails::default(),
             closed: AtomicBool::new(false),
@@ -759,7 +841,7 @@ impl NodeWorker {
                 }
                 let pool = next.pool();
                 let limit = if next.d.lock().unwrap().benchmark { MAX_SLOTS } else { self.slots_for(&pool, &s) };
-                if encoding(&st, Some(&pool)) as i64 >= limit {
+                if taken(&st, &pool) as i64 >= limit {
                     at += 1;
                     continue;
                 }
@@ -779,63 +861,121 @@ impl NodeWorker {
 
     // ---- this server's own devices (its GPUs and its CPU, never its nodes)
 
+    /// Tests what its CPU, each of these GPUs and this server as a whole encode with, into `known`:
+    /// one round at a time, on a thread of its own. Waits for it TEST_WAIT at most. A device
+    /// that converts right now is tested too: it could fail for being busy, but one that failed
+    /// is tested again (planner::RETEST_FIRST), and a server that is always converting would
+    /// never tell what it has.
+    fn test_devices(&self, rt: &Arc<dyn WorkerRuntime>, devices: Vec<Device>) {
+        /// (also when a test panics: the next round must not wait for this one)
+        struct Done(NodeWorker);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                let (m, cv) = &self.0 .0.testing;
+                *m.lock().unwrap_or_else(|p| p.into_inner()) = false;
+                cv.notify_all();
+            }
+        }
+        let first = !std::mem::replace(&mut *self.0.testing.0.lock().unwrap_or_else(|p| p.into_inner()), true);
+        if first {
+            let (done, rt) = (Done(self.clone()), rt.clone());
+            // (not started: `done` is dropped with it, and the next answer tries again)
+            let _ = std::thread::Builder::new().spawn(move || {
+                // (its CPU first: no GPU's slow test holds that answer up)
+                for family in ["h265", "av1"] {
+                    done.0.test_one(&format!("cpu:{family}"), true, || rt.cpu_encoder(family).map(Some));
+                }
+                for family in ["h265", "av1"] {
+                    for d in devices.iter().filter(|d| d.id != "cpu") {
+                        done.0.test_one(&format!("{}:{family}", d.id), false, || rt.select_encoder_for(family, d, true).unwrap_or(Ok(None)));
+                    }
+                    done.0.test_one(&format!("{DEFAULT_POOL}:{family}"), true, || rt.select_encoder(family));
+                }
+            });
+        }
+        self.wait_for_tests(TEST_WAIT);
+    }
+
+    /// Until the round of tests that runs now is over, at most this long.
+    fn wait_for_tests(&self, most: Duration) {
+        let (m, cv) = &self.0.testing;
+        let until = Instant::now() + most;
+        let mut running = m.lock().unwrap_or_else(|p| p.into_inner());
+        while *running {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            running = cv.wait_timeout(running, left).unwrap_or_else(|p| p.into_inner()).0;
+        }
+    }
+
+    /// Whether a device's test ran out of time a short while ago.
+    fn rests(&self, key: &str) -> bool {
+        self.0.slow.lock().unwrap().get(key).is_some_and(|at| at.elapsed() < SLOW_REST)
+    }
+
+    /// One test's answer into `known`. `cpu`: a CPU encoder counts too.
+    fn test_one(&self, key: &str, cpu: bool, test: impl FnOnce() -> Result<Option<Selected>, String>) {
+        if self.0.closed.load(Ordering::SeqCst) || self.rests(key) {
+            return;
+        }
+        let answer = test();
+        if matches!(&answer, Ok(Some(c)) if c.timed_out) {
+            // (what was known of it stays; nothing known: it cannot, for now)
+            self.0.slow.lock().unwrap().insert(key.into(), Instant::now());
+            self.0.known.lock().unwrap().entry(key.into()).or_insert(None);
+            return;
+        }
+        let encoder = answer.ok().flatten().filter(|c| cpu || c.hardware).map(|c| c.codec).filter(|c| !c.is_empty());
+        self.0.known.lock().unwrap().insert(key.into(), encoder);
+    }
+
     fn list_devices(&self) -> Option<Vec<WorkerDevice>> {
         let rt = self.ctx().runtime()?;
-        let found = rt.local_devices()?;
+        let Some(found) = rt.local_devices() else {
+            self.test_devices(&rt, Vec::new());
+            return None;
+        };
         let found = found.unwrap_or_default();
         let mut list: Vec<Device> = found.into_iter().filter(|d| is_local_device(&d.id)).take(MAX_DEVICES).collect();
         if !list.iter().any(|d| d.id == "cpu") {
             list.push(Device { id: "cpu".into(), kind: "cpu".into(), name: Some("CPU (software encoder)".into()), ..Default::default() });
         }
-        // a GPU is not test-encoded while it converts (it could fail for being busy)
-        let probe = encoding(&self.0.state.lock().unwrap(), None) == 0 && !rt.encoding_now();
+        self.test_devices(&rt, list.clone());
         let out = list.into_iter().map(|device| {
-            let mut enc: [Option<String>; 2] = [None, None];
-            for (i, family) in ["h265", "av1"].iter().enumerate() {
-                let key = format!("{}:{family}", device.id);
-                let chosen: Result<Option<Selected>, String> = if device.id == "cpu" {
-                    rt.cpu_encoder(family).map(Some)
-                } else {
-                    rt.select_encoder_for(family, &device, probe).unwrap_or(Ok(None))
-                };
-                match chosen {
-                    Ok(Some(c)) if !c.timed_out => {
-                        let v = (device.id == "cpu" || c.hardware).then(|| c.codec.clone()).filter(|c| !c.is_empty());
-                        self.0.known.lock().unwrap().insert(key.clone(), v);
-                    }
-                    Ok(_) => {}
-                    Err(_) => {
-                        self.0.known.lock().unwrap().insert(key.clone(), None);
-                    }
-                }
-                enc[i] = self.0.known.lock().unwrap().get(&key).cloned().flatten();
-            }
             let kind = if device.id == "cpu" {
                 "cpu".to_string()
             } else {
                 Some(peer_text(&json!(device.kind), 64)).filter(|k| !k.is_empty()).unwrap_or_else(|| "gpu".into())
             };
             let name = Some(peer_text(&json!(device.name), 64)).filter(|n| !n.is_empty()).unwrap_or_else(|| device.id.clone());
-            let [h265, av1] = enc;
-            WorkerDevice { id: device.id.clone(), kind, name, device, h265, av1 }
+            self.with_encoders(WorkerDevice { id: device.id.clone(), kind, name, device, h265: None, av1: None, untested: [true; 2] })
         }).collect();
         Some(out)
     }
 
+    /// The device with what its tests have said so far.
+    fn with_encoders(&self, d: WorkerDevice) -> WorkerDevice {
+        let known = self.0.known.lock().unwrap();
+        let [h265, av1] = ["h265", "av1"].map(|family| known.get(&format!("{}:{family}", d.id)).cloned());
+        WorkerDevice { untested: [h265.is_none(), av1.is_none()], h265: h265.flatten(), av1: av1.flatten(), ..d }
+    }
+
     /// devices(): the listing, reused for 30 s; one listing at a time.
     pub fn devices(&self) -> Option<Vec<WorkerDevice>> {
-        {
+        let kept = || {
             let c = self.0.devices.lock().unwrap();
-            if c.list.is_some() && self.now() - c.at < DEVICES_TTL_MS {
-                return c.list.clone();
-            }
+            let list = c.list.as_ref()?;
+            let ttl = if list.iter().any(WorkerDevice::is_untested) { UNTESTED_TTL_MS } else { DEVICES_TTL_MS };
+            (self.now() - c.at < ttl).then(|| list.clone())
+        };
+        if let Some(list) = kept() {
+            return Some(list);
         }
         let _one = self.0.listing.lock().unwrap();
-        {
-            let c = self.0.devices.lock().unwrap();
-            if c.list.is_some() && self.now() - c.at < DEVICES_TTL_MS {
-                return c.list.clone();
-            }
+        if let Some(list) = kept() {
+            return Some(list);
         }
         let list = self.list_devices();
         let mut c = self.0.devices.lock().unwrap();
@@ -869,20 +1009,29 @@ impl NodeWorker {
         Some(json!({ "cpu": cpu, "gpus": gpus, "devices": devices }))
     }
 
-    /// GET /node/v1/info
-    pub fn info(&self) -> Result<Value, WorkerError> {
-        let rt = self.ctx().runtime();
+    /// GET /node/v1/info. `says_untested`: the main server knows that a codec left out of a
+    /// device's encoders is not tested yet. An older one takes it for "cannot" and fails its clips,
+    /// so it is told to ask again, which it takes for a node that is away: its clips wait.
+    pub fn info(&self, says_untested: bool) -> Result<Value, WorkerError> {
         let s = self.settings()?;
-        let mut encoders = Map::new();
-        for family in ["h265", "av1"] {
-            let chosen = match &rt {
-                None => None,
-                Some(r) if s.use_ == "cpu" => r.cpu_encoder(family).ok(),
-                Some(r) => r.select_encoder(family).ok().flatten(),
-            };
-            encoders.insert(family.into(), chosen.map(|c| json!(c.codec)).unwrap_or(Value::Null));
+        // (tests what is not tested yet)
+        let mut list = self.devices();
+        let untested = |list: &Option<Vec<WorkerDevice>>| match list {
+            Some(l) => !says_untested && l.iter().any(WorkerDevice::is_untested),
+            None => self.ctx().runtime().is_some() && !self.0.known.lock().unwrap().contains_key(&format!("{DEFAULT_POOL}:av1")) && !self.rests(&format!("{DEFAULT_POOL}:av1")),
+        };
+        if untested(&list) {
+            self.wait_for_tests(OLD_MAIN_WAIT);
+            list = list.map(|l| l.into_iter().map(|d| self.with_encoders(d)).collect());
+            if untested(&list) {
+                return Err(status_err(503, "This node is still testing its devices."));
+            }
         }
-        let list = self.devices();
+        let whole = if s.use_ == "cpu" { "cpu" } else { DEFAULT_POOL };
+        let encoders: Map<String, Value> = {
+            let known = self.0.known.lock().unwrap();
+            ["h265", "av1"].map(|family| (family.to_string(), json!(known.get(&format!("{whole}:{family}")).cloned().flatten()))).into_iter().collect()
+        };
         let st = self.0.state.lock().unwrap();
         let mut out = Map::new();
         out.insert("name".into(), json!(self.0.name));
@@ -901,10 +1050,12 @@ impl NodeWorker {
         }
         if let Some(list) = &list {
             out.insert("defaultDevice".into(), json!(default_device_of(Some(list))));
+            // (it encodes a clip on its CPU when its GPU cannot, for a main server that asks for it)
+            out.insert("cpuFallback".into(), json!(true));
             let st = self.0.state.lock().unwrap();
             let devs: Vec<Value> = list.iter().map(|d| {
                 let slots = self.slots_for(&d.id, &s);
-                json!({ "id": d.id, "kind": d.kind, "name": d.name, "encoders": { "h265": d.h265, "av1": d.av1 }, "slots": slots,
+                json!({ "id": d.id, "kind": d.kind, "name": d.name, "encoders": d.encoders(), "slots": slots,
                     "busy": running(&st, Some(&d.id)), "encoding": encoding(&st, Some(&d.id)), "capacity": slots + QUEUE })
             }).collect();
             out.insert("devices".into(), Value::Array(devs));
@@ -935,6 +1086,54 @@ impl NodeWorker {
         Ok(with_hold(list))
     }
 
+    /// Waits for room for a CPU encode of a clip a GPU here could not encode: few at once, and
+    /// only what this server's memory and CPUs take. The clip counts as waiting meanwhile, so the
+    /// main server knows it is not stuck, but keeps its GPU's place: clips that fail there go to
+    /// the CPU a few at a time, not all at once while the GPU is only busy for a moment.
+    fn cpu_room(&self, job: &Arc<Job>, encoder: &str) -> Turn {
+        let turn = |state: &'static str, cpu: CpuTurn| {
+            let mut d = job.d.lock().unwrap();
+            (d.state, d.cpu) = (state, cpu);
+        };
+        let until = Instant::now() + CPU_ROOM_WAIT;
+        loop {
+            if job.stopped.load(Ordering::SeqCst) {
+                return Turn::Stopped;
+            }
+            // (the clips of its CPU's own row count too)
+            let on_row = self.0.state.lock().unwrap().jobs.values().filter(|j| j.pool() == "cpu" && j.state() == "encoding").count();
+            let slot = {
+                let mut n = self.0.cpu_fallbacks.lock().unwrap();
+                (*n + on_row < CPU_FALLBACK_AT_ONCE).then(|| {
+                    *n += 1;
+                    CpuSlot(self.clone())
+                })
+            };
+            let full = slot.is_none();
+            let room = slot.and_then(|slot| {
+                let room = match self.ctx().runtime() {
+                    Some(rt) => rt.cpu_room(encoder, on_row > 0, CPU_ROOM_POLL)?,
+                    None => Box::new(()),
+                };
+                Some(CpuRoom { _room: room, _slot: slot })
+            });
+            if let Some(room) = room {
+                turn("encoding", CpuTurn::Runs);
+                // (its GPU has a place free now)
+                self.pump();
+                return Turn::Go(room);
+            }
+            if Instant::now() >= until {
+                turn("encoding", CpuTurn::No);
+                return Turn::GpuAgain;
+            }
+            turn("queued", CpuTurn::Waits);
+            if full {
+                std::thread::sleep(CPU_ROOM_POLL);
+            }
+        }
+    }
+
     /// A GPU encoder's attempts: the frames kept on the GPU where it can (as the main server does),
     /// then GPU decode through memory, then CPU decode.
     fn gpu_attempts(&self, s: &Selected, platform: &str, hold_frames: i64) -> Result<Vec<(String, Option<Device>, Vec<String>)>, WorkerError> {
@@ -956,8 +1155,17 @@ impl NodeWorker {
         }
         let listed = self.devices().unwrap_or_default().into_iter().find(|d| d.id == device_id);
         let Some(listed) = listed else { return Err(status_err(400, "No such device here.")) };
+        let key = format!("{device_id}:{codec}");
+        // (not tested again for every clip: that takes 10 s and more each time)
+        let known = self.0.known.lock().unwrap().get(&key).cloned().flatten();
+        if known.is_none() && self.rests(&key) {
+            return Err(plain_err(format!("{} cannot encode {codec} (its test takes too long)", listed.name)));
+        }
         let Some(selected) = rt.select_encoder_for(codec, &listed.device, true) else { return Err(status_err(400, "No such device here.")) };
         let selected = selected.map_err(plain_err)?;
+        if selected.as_ref().is_some_and(|s| s.timed_out) {
+            self.0.slow.lock().unwrap().insert(key, Instant::now());
+        }
         let Some(s) = selected.filter(|s| s.hardware) else { return Err(plain_err(format!("{} cannot encode {codec}", listed.name))) };
         self.gpu_attempts(&s, platform, hold_frames)
     }
@@ -1131,24 +1339,40 @@ impl NodeWorker {
     }
 
     fn encode(&self, job: &Arc<Job>) {
-        let (settings, output, input, main_name) = {
+        let (settings, output, input, main_name, cpu_too) = {
             let mut d = job.d.lock().unwrap();
             d.state = "encoding";
-            (d.settings_used.clone().expect("a queued job has its settings"), d.output.clone(), d.input.clone(), d.main_name.clone())
+            (d.settings_used.clone().expect("a queued job has its settings"), d.output.clone(), d.input.clone(), d.main_name.clone(), d.cpu_too)
         };
-        let result: Result<(), String> = (|| {
-            let attempts = self.attempts(&settings.codec, settings.hold_frames, settings.device.as_deref()).map_err(|e| e.message)?;
+        let encoded = || -> Result<(), String> {
+            let size = std::fs::metadata(&output).map_err(|e| e.to_string())?.len();
+            let mut d = job.d.lock().unwrap();
+            d.output_bytes = Some(size);
+            d.state = "done";
+            d.ended_at = self.now();
+            drop(d);
+            let _ = std::fs::remove_file(&input);
+            Ok(())
+        };
+        let device = settings.device.as_deref();
+        let result: Result<(), String> = (|| loop {
+            let attempts = match self.attempts(&settings.codec, settings.hold_frames, device) {
+                Ok(a) => a,
+                // (its GPU cannot encode it at all: its CPU alone)
+                Err(e) if cpu_too && e.status.is_none() && device.is_some_and(|d| d != "cpu") => {
+                    job.d.lock().unwrap().why = Some(e.message);
+                    vec![]
+                }
+                Err(e) => return Err(e.message),
+            };
             // the device and encoder whose attempt with the frames kept on the GPU failed for this clip
             let mut failed_on_gpu: Option<String> = None;
-            for attempt in attempts {
+            for attempt in &attempts {
                 if job.stopped.load(Ordering::SeqCst) {
                     return Ok(());
                 }
                 let _ = std::fs::remove_file(&output);
-                if job.stopped.load(Ordering::SeqCst) {
-                    return Ok(());
-                }
-                if self.run_ffmpeg(job, &attempt, &settings)? {
+                if self.run_ffmpeg(job, attempt, &settings)? {
                     // (it only counts when the same GPU then encoded the clip another way: a clip
                     // nothing can encode is not the GPU's fault, and a stopped one counts for nothing)
                     if attempt.on_gpu() {
@@ -1156,20 +1380,50 @@ impl NodeWorker {
                     } else if let Some(key) = failed_on_gpu.take().filter(|k| *k == attempt.gpu_key()) {
                         self.0.on_gpu_fails.failed(key, self.now());
                     }
-                    let size = std::fs::metadata(&output).map_err(|e| e.to_string())?.len();
-                    let mut d = job.d.lock().unwrap();
-                    d.output_bytes = Some(size);
-                    d.state = "done";
-                    d.ended_at = self.now();
-                    drop(d);
-                    let _ = std::fs::remove_file(&input);
-                    return Ok(());
+                    return encoded();
                 }
                 if attempt.on_gpu() {
                     failed_on_gpu = Some(attempt.gpu_key());
                 }
             }
-            Err(EVERY_ENCODER_FAILED.into())
+            // its CPU, unless that has been tried (a node without a GPU)
+            let on_cpu = planner::cpu_candidates(&settings.codec);
+            if !cpu_too || attempts.iter().any(|a| on_cpu.contains(&a.encoder.as_str())) {
+                return Err(EVERY_ENCODER_FAILED.into());
+            }
+            if job.stopped.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let gpu_why = {
+                // (from the start again: nothing of the GPU's try counts)
+                let mut d = job.d.lock().unwrap();
+                (d.out_time_us, d.fps, d.speed) = (None, None, None);
+                d.why.take()
+            };
+            let failed = |cpu_why: Option<String>| -> Result<(), String> {
+                job.d.lock().unwrap().why = match (&gpu_why, cpu_why) {
+                    (Some(gpu), Some(cpu)) => Some(format!("{}; then {cpu}", in_short_to(gpu, 120))),
+                    (gpu, cpu) => cpu.or(gpu.clone()),
+                };
+                Err(EVERY_ENCODER_FAILED.into())
+            };
+            let cpu = match self.ctx().runtime().map(|rt| rt.cpu_encoder(&settings.codec)) {
+                Some(Ok(cpu)) => cpu.codec,
+                Some(Err(e)) => return failed(Some(e)),
+                None => return failed(None),
+            };
+            let _room = match self.cpu_room(job, &cpu) {
+                Turn::Go(room) => room,
+                Turn::Stopped => return Ok(()),
+                Turn::GpuAgain => continue,
+            };
+            let _ = std::fs::remove_file(&output);
+            if self.run_ffmpeg(job, &Attempt { encoder: cpu, device: None, decode: vec![], hold_frames: settings.hold_frames }, &settings)? {
+                self.ctx().log(Level::Warn, &format!("Node: the CPU encoded a clip from {main_name}, as the GPU could not"));
+                return encoded();
+            }
+            let cpu_why = job.d.lock().unwrap().why.take();
+            return failed(cpu_why);
         })();
         // (written or given up: what is on disk now is in the free space itself)
         self.reserve(job, 0);
@@ -1226,7 +1480,7 @@ impl NodeWorker {
                 input: self.0.work_dir.join(format!("{id}-in.mp4")), output: self.0.work_dir.join(format!("{id}-out.mp4")),
                 out_time_us: None, fps: None, speed: None, encoder: None, error: None, why: None, output_bytes: None,
                 seen_at: self.now(), ended_at: 0, input_bytes: length, device: settings_used.device.clone(),
-                settings_used: None, benchmark, child: None, reserved: 0,
+                settings_used: None, benchmark, cpu_too: !benchmark && r.header("x-node-cpu-fallback") == Some("1"), cpu: CpuTurn::No, child: None, reserved: 0,
             }),
         });
         {
@@ -1479,7 +1733,7 @@ impl NodeWorker {
         }
         let (m, p) = (r.method, r.path);
         if p == "/node/v1/info" && m == "GET" {
-            return Ok(WorkerReply::json(200, &self.info()?));
+            return Ok(WorkerReply::json(200, &self.info(r.header("x-node-untested") == Some("1"))?));
         }
         if p == "/node/v1/jobs" && m == "POST" {
             return Ok(self.receive(r, &main_id, &main_name));
@@ -1648,10 +1902,15 @@ fn without_addresses(s: &str) -> String {
 
 /// At most about 240 characters of it, in whole words: the start, with the cause, and the end.
 fn in_short(s: &str) -> String {
-    if s.encode_utf16().count() <= 240 {
+    in_short_to(s, 240)
+}
+
+/// The same, at most about `most` characters.
+fn in_short_to(s: &str, most: usize) -> String {
+    if s.encode_utf16().count() <= most {
         return s.to_string();
     }
-    let (head, tail) = (super::js_slice(s, 150), tail_units(s, 85));
+    let (head, tail) = (super::js_slice(s, most * 5 / 8), tail_units(s, most * 17 / 48));
     let head = head.rsplit_once(' ').map_or(head.as_str(), |(h, _)| h);
     let tail = tail.split_once(' ').map_or(tail.as_str(), |(_, t)| t);
     format!("{} … {}", super::js_trim(head), super::js_trim(tail))
@@ -1676,7 +1935,12 @@ fn running(st: &State, pool: Option<&str>) -> usize {
 }
 
 fn encoding(st: &State, pool: Option<&str>) -> usize {
-    st.jobs.values().filter(|j| j.state() == "encoding" && pool.is_none_or(|p| j.pool() == p)).count()
+    st.jobs.values().filter(|j| j.state() == "encoding" && pool.is_none_or(|p| if j.cpu() == CpuTurn::Runs { p == "cpu" } else { j.pool() == p })).count()
+}
+
+/// A device's places that are taken: its encodes, and its clips that wait for the CPU.
+fn taken(st: &State, pool: &str) -> usize {
+    encoding(st, Some(pool)) + st.jobs.values().filter(|j| j.cpu() == CpuTurn::Waits && j.pool() == pool).count()
 }
 
 #[cfg(test)]

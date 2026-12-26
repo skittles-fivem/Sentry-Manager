@@ -300,9 +300,25 @@ say) can encode clips for this one. It becomes one more row under
    node runs).
 
 **Rename** gives a node a name of your own here (shown on the Nodes page and
-under Parallel conversions); the node keeps its own name. On the node,
-**Encode with** chooses how it encodes: its **GPU** (the default; the CPU only
-on a computer without one), **GPU, then CPU if it fails**, or **CPU only**. A clip the node can't encode comes back here.
+under Parallel conversions); the node keeps its own name. Each GPU of a node,
+and its CPU, has a row of its own there, so you choose what it encodes with.
+A clip its GPU can't encode comes back here. With every one of this server's
+own rows set to **Off** nothing here can take it, so the node encodes it on
+its **CPU** instead: at most two such clips at once, and only while the node
+has the memory for it (the others wait their turn). The clip then shows the
+CPU encoder (libx265 or libsvtav1), and the logs of both servers say so. This
+needs the same build on the node. It is for automatic conversion and for a GPU
+that fails during a conversion: one you start yourself is still refused while
+the node's GPU is known not to encode the chosen codec (set a number on the
+node's CPU row for that).
+
+A node tests each GPU with a short encode before it uses it, also while it
+converts. A GPU that fails that test is tested again after a minute, then after
+two, four and so on up to every 30 minutes, so one that was busy or still
+starting is used once it works, without a restart. This server does the same
+with its own GPUs. A test that isn't finished after 10 seconds is tried again
+about five minutes later. The log says when a GPU of a node, or one of several
+here, fails its test, and why.
 
 **Change address** is for a node that got a new address from the router: enter
 the new one (it asks for your password). It is saved only when the same node

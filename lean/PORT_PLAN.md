@@ -552,7 +552,7 @@ Done (`src/nodes/`, mounted in `src/wire/nodes.rs`; `src/nodes/README.md`):
 - the worker (nodeWorker.js): one-time codes (10 minutes, 20 wrong tries, 3
   per address), the token kept as SHA-256, the bad-token throttle (20 in
   10 minutes), the settings in Node's key order, devices per GPU/CPU with
-  their encoders (30 s cache, no probe while encoding), slots per device and
+  their encoders (30 s cache, tested in the background), slots per device and
   the queue of 15 (64 held in all), the disk check, the MP4 check, ffmpeg
   built from fixed choices only (`-protocol_whitelist file -f mov`, `-fs`,
   `-t`), GPU decode then without, the stall watch, the sweeper (done 10

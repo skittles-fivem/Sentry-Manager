@@ -8,6 +8,7 @@ use super::process::{RunOptions, Runner};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 pub const SAFE_FLOOR_H265: i64 = 250_000;
 pub const SAFE_FLOOR_AV1: i64 = 200_000;
@@ -595,6 +596,12 @@ pub fn device_candidates(family: &str, d: &Device, platform: &str) -> Vec<String
     }
 }
 
+/// The first line of what a failed test printed, short enough for one line of the log.
+fn first_words(details: &str) -> Option<String> {
+    let line = details.lines().map(str::trim).find(|l| !l.is_empty())?;
+    Some(line.chars().filter(|c| !c.is_control()).take(160).collect())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Selected {
     pub family: String,
@@ -624,6 +631,21 @@ impl Selected {
     }
 }
 
+/// An encoder whose test failed is tested again this much later (its GPU may still have been
+/// starting, or had all its encode sessions in use), then after twice as long each time
+pub const RETEST_FIRST: Duration = Duration::from_secs(60);
+/// and at most this much later (many GPUs cannot encode AV1 at all)
+pub const RETEST_MAX: Duration = Duration::from_secs(30 * 60);
+
+/// An encoder's last test, and when it failed.
+#[derive(Clone)]
+struct Tested {
+    proof: Proof,
+    /// how often in a row it failed (0: it works), and when it is tested again
+    fails: u32,
+    again: Option<Instant>,
+}
+
 /// createEncoderPlanner
 pub struct Planner<R: Runner> {
     pub runner: R,
@@ -631,15 +653,18 @@ pub struct Planner<R: Runner> {
     pub ffmpeg: String,
     pub timeout_ms: u64,
     pub vaapi_device: String,
+    /// RETEST_FIRST and RETEST_MAX (tests: shorter)
+    pub retest: (Duration, Duration),
     advertised: Mutex<Option<String>>,
-    proofs: Mutex<HashMap<String, Proof>>,
-    selections: Mutex<HashMap<String, Selected>>,
+    proofs: Mutex<HashMap<String, Tested>>,
+    /// each choice, and when to choose again (None: it is the best there is)
+    selections: Mutex<HashMap<String, (Selected, Option<Instant>)>>,
     cpu_warned: Mutex<HashSet<String>>,
 }
 
 impl<R: Runner> Planner<R> {
     pub fn new(runner: R, platform: &str, ffmpeg: &str) -> Planner<R> {
-        Planner { runner, platform: platform.into(), ffmpeg: ffmpeg.into(), timeout_ms: DEFAULT_PROBE_TIMEOUT_MS, vaapi_device: "/dev/dri/renderD128".into(), advertised: Mutex::new(None), proofs: Mutex::new(HashMap::new()), selections: Mutex::new(HashMap::new()), cpu_warned: Mutex::new(HashSet::new()) }
+        Planner { runner, platform: platform.into(), ffmpeg: ffmpeg.into(), timeout_ms: DEFAULT_PROBE_TIMEOUT_MS, vaapi_device: "/dev/dri/renderD128".into(), retest: (RETEST_FIRST, RETEST_MAX), advertised: Mutex::new(None), proofs: Mutex::new(HashMap::new()), selections: Mutex::new(HashMap::new()), cpu_warned: Mutex::new(HashSet::new()) }
     }
 
     fn advertised_encoders(&self) -> Result<String, String> {
@@ -655,38 +680,77 @@ impl<R: Runner> Planner<R> {
         Ok(out)
     }
 
-    fn prove(&self, family: &str, codec: &str, hardware: bool, device: Option<&Device>) -> Result<Proof, String> {
+    /// Tests an encoder, once; one that failed again later (RETEST_FIRST). With when it is due.
+    fn prove(&self, family: &str, codec: &str, hardware: bool, device: Option<&Device>) -> Result<(Proof, Option<Instant>), String> {
         let key = match device {
             Some(d) => format!("{family}:{codec}:{}", d.id),
             None => format!("{family}:{codec}"),
         };
-        if let Some(p) = self.proofs.lock().unwrap().get(&key) {
-            return Ok(p.clone());
+        let mut fails = 0;
+        if let Some(t) = self.proofs.lock().unwrap().get_mut(&key) {
+            let now = Instant::now();
+            if t.again.is_none_or(|at| now < at) {
+                return Ok((t.proof.clone(), t.again));
+            }
+            // (tested by one caller, not by every lane at once: the others go on with the last answer)
+            t.again = Some(now + self.retest_after(t.fails));
+            fails = t.fails;
         }
         let t = if hardware { self.timeout_ms } else { self.timeout_ms.max(CPU_PROBE_TIMEOUT_MS) };
         let p = probe_candidate(&self.runner, &self.ffmpeg, &self.platform, family, codec, hardware, t, Some(&self.vaapi_device), device)?;
         // a probe that only ran out of time is tried again next time
-        if p.reason.as_deref() != Some("timeout") {
-            self.proofs.lock().unwrap().insert(key, p.clone());
+        if p.reason.as_deref() == Some("timeout") {
+            // (whoever chose the CPU for it looks again a few minutes later: such a test takes 10 s)
+            return Ok((p, Some(Instant::now() + self.retest.0.saturating_mul(5).min(self.retest.1))));
         }
-        Ok(p)
+        let fails = if p.usable { 0 } else { fails.saturating_add(1) };
+        let again = (!p.usable).then(|| Instant::now() + self.retest_after(fails));
+        self.proofs.lock().unwrap().insert(key, Tested { proof: p.clone(), fails, again });
+        Ok((p, again))
+    }
+
+    fn retest_after(&self, fails: u32) -> Duration {
+        self.retest.0.saturating_mul(1 << fails.saturating_sub(1).min(16)).min(self.retest.1)
+    }
+
+    /// Keeps a choice until `until`. One made meanwhile that needs no other look (a GPU that works
+    /// now) stays: this one was made from its older test.
+    fn keep(&self, key: String, s: Selected, until: Option<Instant>) -> Selected {
+        let mut all = self.selections.lock().unwrap();
+        if let Some((best, None)) = all.get(&key).filter(|(b, _)| until.is_some() && b.hardware) {
+            return best.clone();
+        }
+        all.insert(key, (s.clone(), until));
+        s
+    }
+
+    /// The choice kept under `key`, unless an encoder it passed over is due for another test.
+    fn kept(&self, key: &str) -> Option<Selected> {
+        self.selections.lock().unwrap().get(key).filter(|(_, until)| until.is_none_or(|at| Instant::now() < at)).map(|(s, _)| s.clone())
+    }
+
+    /// The choice kept under `key`, however old (nothing is tested for it now).
+    fn last(&self, key: &str) -> Option<Selected> {
+        self.selections.lock().unwrap().get(key).map(|(s, _)| s.clone())
     }
 
     fn select_from(&self, family: &str, candidates: &[(&str, bool)], key: &str) -> Result<Selected, String> {
         require_family(family)?;
-        if let Some(s) = self.selections.lock().unwrap().get(key) {
-            return Ok(s.clone());
+        if let Some(s) = self.kept(key) {
+            return Ok(s);
         }
         let out = self.advertised_encoders()?;
+        let mut until: Option<Instant> = None;
         for &(codec, hw) in candidates {
             if !encoder_is_advertised(&out, codec) {
                 continue;
             }
-            if self.prove(family, codec, hw, None)?.usable {
+            let (p, again) = self.prove(family, codec, hw, None)?;
+            if p.usable {
                 let s = Selected { family: family.into(), codec: codec.into(), hardware: hw, remote: false, timed_out: false, device: None };
-                self.selections.lock().unwrap().insert(key.into(), s.clone());
-                return Ok(s);
+                return Ok(self.keep(key.into(), s, until));
             }
+            until = [until, again].into_iter().flatten().min();
         }
         Err(format!("No proven {family} encoder is available"))
     }
@@ -701,7 +765,7 @@ impl<R: Runner> Planner<R> {
         require_family(family)?;
         let key = format!("{family}:preferred");
         if !probe {
-            return Ok(self.selections.lock().unwrap().get(&key).cloned());
+            return Ok(self.last(&key));
         }
         let mut c: Vec<(&str, bool)> = hardware_candidates(family, &self.platform).iter().map(|c| (*c, true)).collect();
         c.extend(cpu_candidates(family).iter().map(|c| (*c, false)));
@@ -729,39 +793,53 @@ impl<R: Runner> Planner<R> {
             return Ok(Some(Selected { family: family.into(), codec: cpu.codec, hardware: false, remote: false, timed_out: false, device: Some(short("cpu", "cpu")) }));
         }
         let key = format!("{family}:device:{}", d.id);
-        if let Some(s) = self.selections.lock().unwrap().get(&key) {
-            return Ok(Some(s.clone()));
-        }
         if !probe {
-            return Ok(None);
+            return Ok(self.last(&key));
+        }
+        if let Some(s) = self.kept(&key) {
+            return Ok(Some(s));
         }
         let chosen = Device { id: d.id.clone(), kind: d.kind.clone(), node: d.node.clone(), index: d.index, ..Default::default() };
         let out = self.advertised_encoders()?;
         let mut timed_out = false;
+        let mut until: Option<Instant> = None;
+        let mut why: Option<String> = None;
+        let shown = || d.name.clone().unwrap_or(d.id.clone());
+        let label = if family == "h265" { "H.265" } else { "AV1" };
         for codec in device_candidates(family, d, &self.platform) {
             if !encoder_is_advertised(&out, &codec) {
                 continue;
             }
-            let p = self.prove(family, &codec, true, Some(&chosen))?;
+            let (p, again) = self.prove(family, &codec, true, Some(&chosen))?;
             if p.usable {
+                let warned = {
+                    let mut w = self.cpu_warned.lock().unwrap();
+                    w.remove(&key) | w.remove(&format!("{key}:slow"))
+                };
+                if warned {
+                    super::say::warn(format!("[CONVERTER] {} encodes {label} now ({codec}).", shown()));
+                }
                 let s = Selected { family: family.into(), codec, hardware: true, remote: false, timed_out: false, device: Some(chosen) };
-                self.selections.lock().unwrap().insert(key, s.clone());
-                return Ok(Some(s));
+                return Ok(Some(self.keep(key, s, until)));
             }
+            until = [until, again].into_iter().flatten().min();
+            why = why.or_else(|| p.details.as_deref().and_then(first_words).map(|w| format!(" ({codec}: {w})")));
             if p.reason.as_deref() == Some("timeout") {
                 timed_out = true;
             }
         }
         let cpu = self.select_cpu_fallback(family)?;
         if timed_out {
+            if self.cpu_warned.lock().unwrap().insert(format!("{key}:slow")) {
+                super::say::warn(format!("[CONVERTER] {} did not finish its {label} test in {} s. It is tested again later.", shown(), self.timeout_ms / 1000));
+            }
             return Ok(Some(Selected { family: family.into(), codec: cpu.codec, hardware: false, remote: false, timed_out: true, device: Some(chosen) }));
         }
         if self.cpu_warned.lock().unwrap().insert(key.clone()) {
-            super::say::warn(format!("[CONVERTER] {} cannot encode {}; its conversions use the CPU encoder.", d.name.clone().unwrap_or(d.id.clone()), if family == "h265" { "H.265" } else { "AV1" }));
+            super::say::warn(format!("[CONVERTER] {} cannot encode {label}; its conversions use the CPU encoder.{}{}", shown(), why.unwrap_or_default(), if until.is_some() { " It is tested again later." } else { "" }));
         }
         let s = Selected { family: family.into(), codec: cpu.codec, hardware: false, remote: false, timed_out: false, device: Some(chosen) };
-        self.selections.lock().unwrap().insert(key, s.clone());
-        Ok(Some(s))
+        Ok(Some(self.keep(key, s, until)))
     }
 }
 
@@ -815,6 +893,7 @@ mod tests {
     //! and parity with the Node planner over every encoder and option.
     use super::*;
     use crate::converter::process::ProcResult;
+    use std::sync::Arc;
 
     #[test]
     fn usable_cpus_cases() {
@@ -950,6 +1029,92 @@ mod tests {
         let s = p2.select_for("h265", &node, true).unwrap().unwrap();
         assert!(s.remote && s.codec == "hevc_nvenc");
         assert!(Planner::new(Fake(vec![]), "linux", "ffmpeg").select("av1", true).is_err());
+    }
+
+    /// A GPU that fails its tests until `works`; each takes `takes`.
+    #[derive(Default)]
+    struct Gpu {
+        works: Arc<std::sync::atomic::AtomicBool>,
+        tests: Arc<Mutex<Vec<String>>>,
+        takes: Duration,
+    }
+    impl Runner for Gpu {
+        fn run(&self, _c: &str, args: &[String], _o: &RunOptions) -> Result<ProcResult, String> {
+            if args.iter().any(|a| a == "-encoders") {
+                return Ok(ProcResult { status: Some(0), stdout: " V....D libx265 x265\n V....D hevc_nvenc NVENC\n".into(), ..Default::default() });
+            }
+            let enc = args[args.iter().position(|a| a == "-c:v").unwrap() + 1].clone();
+            let ok = enc == "libx265" || self.works.load(std::sync::atomic::Ordering::SeqCst);
+            self.tests.lock().unwrap().push(enc);
+            std::thread::sleep(self.takes);
+            Ok(ProcResult { status: Some(if ok { 0 } else { 1 }), stderr: if ok { String::new() } else { "OpenEncodeSessionEx failed: out of memory (10)".into() }, ..Default::default() })
+        }
+    }
+
+    /// The time of every failed test's next one has come.
+    fn all_due(p: &Planner<Gpu>) {
+        for t in p.proofs.lock().unwrap().values_mut().filter(|t| t.again.is_some()) {
+            t.again = Some(Instant::now());
+        }
+        for (_, until) in p.selections.lock().unwrap().values_mut().filter(|(_, u)| u.is_some()) {
+            *until = Some(Instant::now());
+        }
+    }
+
+    #[test]
+    fn a_gpu_that_failed_its_test_is_tested_again_and_used_once_it_works() {
+        let (works, tests) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::new(Mutex::new(vec![])));
+        let p = Planner::new(Gpu { works: works.clone(), tests: tests.clone(), ..Default::default() }, "linux", "ffmpeg");
+        assert_eq!(p.retest, (Duration::from_secs(60), Duration::from_secs(1800)));
+        assert_eq!([1, 2, 3, 5, 6, 90].map(|n| p.retest_after(n).as_secs()), [60, 120, 240, 960, 1800, 1800]);
+        let gpu = Device { id: "nvidia:GPU-1".into(), kind: "nvidia".into(), index: Some(0), name: Some("RTX".into()), ..Default::default() };
+        let on = |probe: bool| p.select_for("h265", &gpu, probe).unwrap().map(|s| (s.codec, s.hardware));
+        let gpu_tests = || tests.lock().unwrap().iter().filter(|e| *e == "hevc_nvenc").count();
+        assert_eq!(on(false), None, "not tested yet, and not now");
+        assert_eq!((on(true), on(true)), (Some(("libx265".into(), false)), Some(("libx265".into(), false))));
+        assert_eq!((p.select("h265", true).unwrap().unwrap().codec.as_str(), gpu_tests()), ("libx265", 2), "one test each: on that card, and on any");
+        works.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!((on(true), gpu_tests()), (Some(("libx265".into(), false)), 2), "not at once");
+        all_due(&p);
+        assert_eq!((on(false), gpu_tests()), (Some(("libx265".into(), false)), 2), "nothing is tested when it was not asked for");
+        assert_eq!(on(true), Some(("hevc_nvenc".into(), true)), "it works now");
+        assert_eq!(p.select("h265", true).unwrap().unwrap().codec, "hevc_nvenc");
+        assert_eq!(gpu_tests(), 4);
+        // one that works is not tested again
+        works.store(false, std::sync::atomic::Ordering::SeqCst);
+        all_due(&p);
+        assert_eq!((on(true), p.select("h265", true).unwrap().unwrap().codec.as_str(), gpu_tests()), (Some(("hevc_nvenc".into(), true)), "hevc_nvenc", 4));
+    }
+
+    #[test]
+    fn a_gpu_due_for_another_test_is_tested_by_one_lane_not_by_all() {
+        let tests = Arc::new(Mutex::new(vec![]));
+        let p = Planner::new(Gpu { tests: tests.clone(), takes: Duration::from_millis(100), ..Default::default() }, "linux", "ffmpeg");
+        let gpu = Device { id: "nvidia:GPU-1".into(), kind: "nvidia".into(), index: Some(0), ..Default::default() };
+        assert_eq!(p.select_for("h265", &gpu, true).unwrap().unwrap().codec, "libx265");
+        all_due(&p);
+        let together = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    together.wait();
+                    assert_eq!(p.select_for("h265", &gpu, true).unwrap().unwrap().codec, "libx265");
+                });
+            }
+        });
+        assert_eq!(tests.lock().unwrap().iter().filter(|e| *e == "hevc_nvenc").count(), 2);
+    }
+
+    /// Two lanes choose at once, and the one that saw the GPU's older test ends last.
+    #[test]
+    fn a_gpu_just_found_to_work_is_not_replaced_by_an_older_answer() {
+        let p = Planner::new(Gpu::default(), "linux", "ffmpeg");
+        let choice = |codec: &str, hardware: bool| Selected { codec: codec.into(), hardware, ..p.select("h265", true).unwrap().unwrap() };
+        let later = Some(Instant::now() + Duration::from_secs(60));
+        assert_eq!(p.keep("k".into(), choice("libx265", false), later).codec, "libx265");
+        assert_eq!(p.keep("k".into(), choice("hevc_nvenc", true), None).codec, "hevc_nvenc");
+        assert_eq!(p.keep("k".into(), choice("libx265", false), later).codec, "hevc_nvenc");
+        assert_eq!(p.kept("k").map(|s| s.codec), Some("hevc_nvenc".into()));
     }
 
     #[test]

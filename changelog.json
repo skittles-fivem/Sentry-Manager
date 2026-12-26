@@ -5,7 +5,10 @@
       "build": "next",
       "title": "Why a node did not convert a clip",
       "changes": [
-        { "type": "fixed", "text": "Encoder: a clip that a node (helper server) did not convert says why, such as too little free disk space on the node, instead of only \"the encode failed\". When the node's own encoder fails, for example because its graphics card has too many encodes at once, that shows too, once the node has this build as well." }
+        { "type": "fixed", "text": "Encoder: a clip that a node (helper server) did not convert says why, such as too little free disk space on the node, instead of only \"the encode failed\". When the node's own encoder fails, for example because its graphics card has too many encodes at once, that shows too, once the node has this build as well." },
+        { "type": "fixed", "text": "A graphics card that failed its first test, for example because it was busy or still starting, is tested again after a minute and then less and less often, on a node and on this server. Before, it was not used until a restart." },
+        { "type": "fixed", "text": "Nodes: a node that is converting now tests a graphics card it has not used yet, and one with a slow test still answers in time. Before, this server took it for a node without a graphics card." },
+        { "type": "improved", "text": "Nodes: with every device of this server set to Off, a clip the node's graphics card cannot encode is encoded on the node's CPU instead of failing. The node needs this build as well." }
       ]
     },
     {

@@ -1365,3 +1365,47 @@ fn after_a_restart_every_interrupted_job_carries_on_at_once() {
     c.shutdown();
     fs::remove_dir_all(&base).unwrap();
 }
+
+/// A clip this server's GPU cannot encode for another server waits for the CPU as this server's
+/// own clips do: few at once, and with the memory for it.
+#[test]
+fn a_clip_of_another_server_gets_a_place_on_the_cpu_only_with_room() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+    let base = std::env::temp_dir().join(format!("cpu-room-{}", std::process::id()));
+    for d in ["data", "temp"] {
+        fs::create_dir_all(base.join(d)).unwrap();
+    }
+    let free = Arc::new(AtomicU64::new(8 << 30));
+    let f2 = free.clone();
+    let c = Converter::open(RuntimeOptions {
+        tune: Some(Box::new(move |o| {
+            // (two CPUs: one encode at once)
+            o.read_host = Arc::new(move || super::cpu_gate::Host { limit: None, total: 8 << 30, available: f2.load(Ordering::SeqCst), app_rss: 0, online_cpus: 2, usable_cpus: 2 });
+        })),
+        ..RuntimeOptions::new(fs::canonicalize(base.join("data")).unwrap(), fs::canonicalize(base.join("temp")).unwrap(), "ffmpeg", "ffprobe")
+    })
+    .unwrap();
+    let now = |others: bool| c.service.cpu_room("libx265", others, Duration::ZERO);
+    let first = now(false);
+    assert!(first.is_some() && now(false).is_none(), "one at once");
+    assert!(c.service.cpu_room("hevc_nvenc", false, Duration::ZERO).is_some(), "a GPU's encode is not counted");
+    // a place that gets free is taken at once by one that waits
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(first);
+        });
+        let started = Instant::now();
+        assert!(c.service.cpu_room("libx265", false, Duration::from_secs(20)).is_some());
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    });
+    // little memory: the first is let in, unless other CPU encodes run beside it
+    free.store(200 << 20, Ordering::SeqCst);
+    assert!(now(true).is_none());
+    assert!(now(false).is_some());
+    free.store(8 << 30, Ordering::SeqCst);
+    assert!(now(true).is_some());
+    c.shutdown();
+    let _ = fs::remove_dir_all(base);
+}

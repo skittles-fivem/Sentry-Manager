@@ -380,9 +380,17 @@ impl Service {
                 self.note_default_lane(rt, !plan.fallback);
             }
             if running() {
-                rt.lock().lane_plan = Some(plan);
+                let turned_on = {
+                    let mut s = rt.lock();
+                    let off = s.own_lanes_off();
+                    s.lane_plan = Some(plan);
+                    off && !s.own_lanes_off()
+                };
                 self.start_missing_workers(rt);
                 self.withdraw_from_nodes(rt);
+                if turned_on {
+                    self.withdraw_cpu_waits(rt);
+                }
             }
         }
         Ok(Snap::of(&rt.manifest()))

@@ -37,6 +37,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tools::Tools;
 
 // (ACTIVE_STATES, TERMINAL_STATES, IDLE_JOB_STATES: JobState::is_active, is_terminal, is_idle)
@@ -497,6 +498,8 @@ pub struct Options {
     pub backoff_initial_ms: u64,
     pub backoff_max_ms: u64,
     pub encode_stall_ms: u64,
+    /// how long a clip only nodes can convert waits for a node to test its GPU
+    pub node_test_wait_ms: u64,
     pub snapshot_interval_ms: u64,
     pub job_clip_limit: usize,
     pub discovery_batch_size: usize,
@@ -546,6 +549,7 @@ impl Options {
             backoff_initial_ms: 1_000,
             backoff_max_ms: 30_000,
             encode_stall_ms: 10 * 60_000,
+            node_test_wait_ms: 2 * 60_000,
             snapshot_interval_ms: 250,
             job_clip_limit: 40_000,
             // (runtime.js: 200 at a time, every 250 ms while workers wait)
@@ -701,6 +705,19 @@ pub struct ChildEntry {
     pub remote: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     /// taken back from a node's queue (its row set lower)
     pub withdrawn: bool,
+    /// the node has begun with it: it waits there now for the node's CPU
+    pub begun: bool,
+}
+
+impl ChildEntry {
+    /// Takes the clip back from its node: queued here again.
+    fn withdraw(&mut self) {
+        self.withdrawn = true;
+        self.termination_requested = true;
+        if let Some(kill) = &self.remote {
+            kill("SIGTERM");
+        }
+    }
 }
 
 /// The runtime of one job (runtimeFor).
@@ -947,6 +964,29 @@ impl Service {
     /// devices' cpuLimits (cpu_gate::CpuGate::limits_json)
     pub fn cpu_limits(&self) -> Value {
         self.0.cpu_gate.limits_json(&(self.0.o.read_host)())
+    }
+
+    /// A place at the CPU gate for an encode this server does for another one (None: no room
+    /// within `wait`). Planned as a front camera's: the clip's camera is not known here. It waits
+    /// at the gate as this server's own clips do, so a place that gets free is no less likely its.
+    /// `others`: CPU encodes run here that are not at the gate, so even its first needs the memory.
+    pub fn cpu_room(&self, encoder: &str, others: bool, wait: Duration) -> Option<Box<dyn Send>> {
+        let Some(class) = cpu_gate::CpuClass::of(encoder) else { return Some(Box::new(())) };
+        let gate = &self.0.cpu_gate;
+        let until = Instant::now() + wait;
+        loop {
+            let host = (self.0.o.read_host)();
+            if !others || host.available >= gate.per_encode(class, true, &host) {
+                if let Ok(t) = gate.try_take(class, true, &host) {
+                    return Some(Box::new(t));
+                }
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            gate.wait(left.min(Duration::from_millis(250)));
+        }
     }
 
     // ---- events

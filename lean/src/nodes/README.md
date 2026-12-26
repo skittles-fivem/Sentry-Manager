@@ -56,7 +56,8 @@ and `nodeWorker`, same JSON as Node), `audit`, `log` (scope `nodes`),
 ## The converter's side
 
 - `WorkerRuntime` (`ctx.rs`): selectEncoder, cpuEncoder, localDevices,
-  selectEncoderFor(family, device, probe), encodingNow, over
+  selectEncoderFor(family, device, probe), cpuRoom(encoder, others, wait)
+  (room for one more CPU encode, kept until it is dropped), over
   `converter::planner`. The converter implements it; core returns it from
   `NodesCtx::runtime` (None while the converter starts: the worker answers
   "The converter is starting." for clips then).
