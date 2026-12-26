@@ -24,7 +24,6 @@ const path = require('path');
 const https = require('https');
 const net = require('net');
 const { spawn, spawnSync } = require('child_process');
-const { chromium } = require('playwright-core');
 
 const REPO = path.join(__dirname, '..', '..');
 const PASSWORD = 'browser check password';
@@ -47,7 +46,7 @@ const day = `#/viewer?day=${DAY}`;
 const INTERFACES = {
   original: { pages: ['overview', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'notifications', 'drives', 'account', 'sentryusb', 'health', 'settings'], day,
     footage: '#/footage', toggle: `.day[data-day="${DAY}"] [data-toggle]`, card: '.recs .rec' },
-  sentry: { pages: ['overview', 'footage', 'encoder', 'activity', 'bin', 'notifications', 'drives', 'account', 'server', 'health', 'settings', 'settings/cleanup'], day,
+  sentry: { pages: ['overview', 'footage', 'encoder', 'activity', 'bin', 'notifications', 'drives', 'account', 'sentryusb', 'health', 'health/server', 'health/logs', 'settings', 'settings/cleanup'], day,
     footage: `#/footage?from=${DAY}&to=${DAY}`, card: '.day-recs .recording' },
   horizon: { pages: ['dashboard', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'alerts', 'drives', 'account', 'sentryusb', 'health', 'settings'], day,
     footage: `#/footage?day=${DAY}`, card: '#ft-tracks .track', days: '#ft-days' },
@@ -458,6 +457,13 @@ async function checkHours({ name, base, newPage, seen, step }) {
     if (jumps.size) throw new Error(`a camera jumped back: ${[...jumps].join('; ')}`);
   });
 
+  await step('Viewer, the saved 24-hour clock', async () => {
+    const button = `[data-dh-hour="${Number(HOUR)}"]`;
+    const f = await until('the hour button', 10000, () => frameWith(page, button));
+    const label = (await f.locator(button).first().textContent()).trim();
+    if (label !== `${HOUR}:00`) throw new Error(`the button says "${label}", expected "${HOUR}:00"`);
+  });
+
   // a place in the hour's last clip, under the mouse (Daylight's timeline is of that clip alone)
   let spot = null;
   await step('Viewer, the preview over the timeline', async () => {
@@ -597,6 +603,7 @@ async function check(browser, root, name) {
         // (a busy machine may still be loading the page's parts; the original Encoder is a frame, whose text is its own)
         await until('its text', 10000, async () => (await Promise.all(page.frames().map((f) => f.evaluate(() => document.body?.innerText.trim().length || 0).catch(() => 0)))).reduce((a, b) => a + b, 0) >= 40)
           .catch(() => problems.push(`${where}: the page is empty`));
+        if (await page.getByText('Page not found', { exact: true }).first().isVisible()) problems.push(`${where}: page not found`);
       }
       await page.close();
     }
@@ -634,6 +641,7 @@ async function check(browser, root, name) {
         where = what;
         try { await fn(); return true; } catch (e) { problems.push(`${what}: ${String(e.message || e).split('\n')[0]}`); return false; }
       };
+      await ask('PUT', '/api/settings/appearance', { clock24: true });
       await checkHours({ name, base: server.base, newPage, seen, step });
       await checkDays({ name, base: server.base, newPage, step });
       await checkCameras({ name, base: server.base, newPage, seen, step });
@@ -651,7 +659,20 @@ async function check(browser, root, name) {
   return problems.length;
 }
 
+async function countProblems(names, checkOne) {
+  let failed = 0;
+  await Promise.all([0, 1].map(async () => {
+    while (names.length) {
+      // Another browser can finish while this one is running.
+      const count = await checkOne(names.shift());
+      failed += count;
+    }
+  }));
+  return failed;
+}
+
 async function main() {
+  const { chromium } = require('playwright-core');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sm-browser-'));
   let failed = 0;
   let browser;
@@ -660,7 +681,7 @@ async function main() {
     browser = await chromium.launch({ channel: 'chrome', args: ['--autoplay-policy=no-user-gesture-required'] });
     // two at a time: more would make the playing itself stutter on a small machine
     const names = (arg('only') ? arg('only').split(',') : Object.keys(INTERFACES)).slice();
-    await Promise.all([0, 1].map(async () => { while (names.length) failed += await check(browser, root, names.shift()); }));
+    failed = await countProblems(names, (name) => check(browser, root, name));
   } finally {
     await browser?.close().catch(() => {});
     if (!process.argv.includes('--keep')) fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
@@ -669,4 +690,5 @@ async function main() {
   return failed ? 1 : 0;
 }
 
-main().then((code) => process.exit(code), (e) => { console.error(e.stack || e.message); process.exit(2); });
+module.exports = { countProblems };
+if (require.main === module) main().then((code) => process.exit(code), (e) => { console.error(e.stack || e.message); process.exit(2); });
