@@ -140,6 +140,9 @@ impl Settings {
     }
 }
 
+/// Each encoder was tried and none made the clip: JobData::why has the last one's reason.
+const EVERY_ENCODER_FAILED: &str = "every encoder failed";
+
 /// One clip held for a main.
 struct JobData {
     id: String,
@@ -153,6 +156,8 @@ struct JobData {
     speed: Option<f64>,
     encoder: Option<String>,
     error: Option<String>,
+    /// why the last encoder tried failed, in ffmpeg's own words (told to the main server)
+    why: Option<String>,
     output_bytes: Option<u64>,
     seen_at: i64,
     ended_at: i64,
@@ -992,7 +997,10 @@ impl NodeWorker {
         let ffmpeg = self.ctx().ffmpeg_path();
         let mut child = match (self.0.spawn)(&ffmpeg, &args) {
             Ok(c) => c,
-            Err(_) => return Ok(false),
+            Err(e) => {
+                job.d.lock().unwrap().why = Some(format!("ffmpeg could not be started ({})", super::client::errno_name(&e)));
+                return Ok(false);
+            }
         };
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -1008,7 +1016,7 @@ impl NodeWorker {
         }
         // the stall watch: killed after STALL_MS without a progress line
         let last = Arc::new(Mutex::new(std::time::Instant::now()));
-        let errors = Arc::new(Mutex::new(String::new()));
+        let errors = Arc::new(Mutex::new(Said::default()));
         let err_thread = stderr.map(|mut e| {
             let errors = errors.clone();
             std::thread::spawn(move || {
@@ -1017,10 +1025,7 @@ impl NodeWorker {
                     if n == 0 {
                         break;
                     }
-                    let mut g = errors.lock().unwrap();
-                    g.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    let keep: String = tail_units(&g, 400);
-                    *g = keep;
+                    errors.lock().unwrap().add(&String::from_utf8_lossy(&buf[..n]));
                 }
             })
         });
@@ -1097,7 +1102,7 @@ impl NodeWorker {
         job.d.lock().unwrap().child = None;
         let ok = status.is_some_and(|s| s.success());
         if !ok && !job.stopped.load(Ordering::SeqCst) {
-            let text = errors.lock().unwrap().clone();
+            let text = errors.lock().unwrap().text();
             let mut cleaned = String::new();
             let mut in_ctl = false;
             for c in text.chars() {
@@ -1112,16 +1117,15 @@ impl NodeWorker {
                     in_ctl = false;
                 }
             }
-            let trimmed = super::js_trim(&cleaned);
-            let why = tail_units(trimmed, 200);
-            let why = if !why.is_empty() {
-                why
-            } else if status.is_none() {
-                "it did not end when it was stopped".into()
-            } else {
-                format!("exit {}", status.and_then(|s| s.code()).map(|c| c.to_string()).unwrap_or_else(|| "null".into()))
+            let said = in_short(&without_addresses(super::js_trim(&cleaned)));
+            let why = match (how_it_ended(status, killed.is_some()), said.is_empty()) {
+                (Some(how), true) => how,
+                (Some(how), false) => format!("{how}: {said}"),
+                (None, false) => said,
+                (None, true) => format!("exit {}", status.and_then(|s| s.code()).unwrap_or(-1)),
             };
             self.ctx().log(Level::Warn, &format!("Node: {}{} could not encode a clip from {main_name}: {why}", attempt.encoder, if attempt.decode.is_empty() { "" } else { " (GPU decode)" }));
+            job.d.lock().unwrap().why = Some(format!("{}: {why}", attempt.encoder));
         }
         Ok(ok)
     }
@@ -1165,7 +1169,7 @@ impl NodeWorker {
                     failed_on_gpu = Some(attempt.gpu_key());
                 }
             }
-            Err("every encoder failed".into())
+            Err(EVERY_ENCODER_FAILED.into())
         })();
         // (written or given up: what is on disk now is in the free space itself)
         self.reserve(job, 0);
@@ -1177,6 +1181,9 @@ impl NodeWorker {
                 let mut d = job.d.lock().unwrap();
                 d.state = "failed";
                 d.error = Some("encode-failed".into());
+                if message != EVERY_ENCODER_FAILED {
+                    d.why = Some(message.clone());
+                }
                 d.ended_at = self.now();
             }
             self.ctx().log(Level::Warn, &format!("Node: a clip from {main_name} could not be encoded ({message})"));
@@ -1217,7 +1224,7 @@ impl NodeWorker {
             d: Mutex::new(JobData {
                 id: id.clone(), main_id: main_id.into(), main_name: main_name.into(), state: "receiving",
                 input: self.0.work_dir.join(format!("{id}-in.mp4")), output: self.0.work_dir.join(format!("{id}-out.mp4")),
-                out_time_us: None, fps: None, speed: None, encoder: None, error: None, output_bytes: None,
+                out_time_us: None, fps: None, speed: None, encoder: None, error: None, why: None, output_bytes: None,
                 seen_at: self.now(), ended_at: 0, input_bytes: length, device: settings_used.device.clone(),
                 settings_used: None, benchmark, child: None, reserved: 0,
             }),
@@ -1247,8 +1254,13 @@ impl NodeWorker {
         let mut received: u64 = 0;
         let started = self.now();
         let mut too_slow = false;
+        // (this server's own disk, not the way here)
+        let mut not_saved: Option<std::io::Error> = None;
         let whole = match file {
-            Err(_) => false,
+            Err(e) => {
+                not_saved = Some(e);
+                false
+            }
             Ok(mut f) => {
                 let mut buf = vec![0u8; 256 * 1024];
                 let mut ok = true;
@@ -1266,7 +1278,8 @@ impl NodeWorker {
                     match r.body.read(&mut buf[..want]) {
                         Ok(0) => break,
                         Ok(n) => {
-                            if f.write_all(&buf[..n]).is_err() {
+                            if let Err(e) = f.write_all(&buf[..n]) {
+                                not_saved = Some(e);
                                 ok = false;
                                 break;
                             }
@@ -1288,6 +1301,16 @@ impl NodeWorker {
         if too_slow {
             self.stop_job(&job);
             return WorkerReply::error(408, "The clip took too long to arrive.");
+        }
+        if let Some(e) = not_saved {
+            self.stop_job(&job);
+            let why = super::client::errno_name(&e);
+            self.ctx().log(Level::Warn, &format!("Node: a clip from {main_name} could not be saved ({why})"));
+            return if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+                WorkerReply::error(507, "This node is short of disk space.")
+            } else {
+                WorkerReply::error(500, &format!("This node could not save the clip ({why})."))
+            };
         }
         if !whole {
             self.stop_job(&job);
@@ -1510,8 +1533,11 @@ impl NodeWorker {
         job.d.lock().unwrap().seen_at = now;
         if !output && m == "GET" {
             let d = job.d.lock().unwrap();
-            let v = json!({ "id": d.id, "state": d.state, "outTimeUs": d.out_time_us, "fps": d.fps.map(super::jnum), "speed": d.speed.map(super::jnum),
+            let mut v = json!({ "id": d.id, "state": d.state, "outTimeUs": d.out_time_us, "fps": d.fps.map(super::jnum), "speed": d.speed.map(super::jnum),
                 "encoder": d.encoder, "error": d.error, "outputBytes": d.output_bytes.filter(|b| *b > 0) });
+            if let Some(why) = d.why.as_ref().filter(|_| d.state == "failed") {
+                v["why"] = json!(why);
+            }
             return Ok(WorkerReply::json(200, &v));
         }
         if !output && m == "DELETE" {
@@ -1541,6 +1567,96 @@ impl NodeWorker {
     }
 }
 
+/// How an ffmpeg that did not end by itself ended (None: it did, with a code), as far as this
+/// server knows. `stalled`: it was killed here, for want of progress.
+fn how_it_ended(status: Option<std::process::ExitStatus>, stalled: bool) -> Option<String> {
+    use std::os::unix::process::ExitStatusExt;
+    let signal = match status {
+        Some(s) => s.signal()?,
+        None => return Some(format!("it made no progress for {} minutes and did not end when it was stopped", STALL_MS / 60_000)),
+    };
+    Some(match signal {
+        _ if stalled => format!("it made no progress for {} minutes and was stopped", STALL_MS / 60_000),
+        libc::SIGKILL => "it was killed (signal 9), most likely for lack of memory".into(),
+        libc::SIGTERM | libc::SIGINT => format!("it was stopped from outside (signal {signal})"),
+        _ => format!("it crashed (signal {signal})"),
+    })
+}
+
+/// What ffmpeg said, however much it was: its first words (the cause: what it says after that
+/// mostly follows from it) and its last. What its encoders say while all is well is left out.
+#[derive(Default)]
+struct Said {
+    /// a line still coming in
+    line: String,
+    first: String,
+    last: String,
+    /// something between the two was let go
+    more: bool,
+}
+
+impl Said {
+    fn add(&mut self, s: &str) {
+        for part in s.split_inclusive('\n') {
+            self.line.push_str(part);
+            if part.ends_with('\n') || self.line.len() > 4096 {
+                self.end_line();
+            }
+        }
+    }
+    fn end_line(&mut self) {
+        let line = std::mem::take(&mut self.line);
+        if !is_chatter(&line) {
+            self.keep(&line);
+        }
+    }
+    fn keep(&mut self, s: &str) {
+        // (once something went to `last`, the rest follows it there)
+        let room = if self.last.is_empty() { 1200usize.saturating_sub(self.first.encode_utf16().count()) } else { 0 };
+        let head = super::js_slice(s, room);
+        self.first.push_str(&head);
+        if head.len() < s.len() {
+            let all = format!("{}{}", self.last, &s[head.len()..]);
+            self.last = tail_units(&all, 400);
+            self.more |= self.last.len() < all.len();
+        }
+    }
+    fn text(&mut self) -> String {
+        self.end_line();
+        format!("{}{}{}", self.first, if self.more { " … " } else { "" }, self.last)
+    }
+}
+
+/// A line of an encoder that is no reason: x265 and SVT-AV1 write past ffmpeg's -loglevel, and
+/// x265 calls it an error, once per thread, when a container does not let it pin its threads.
+fn is_chatter(line: &str) -> bool {
+    let l = line.trim_start();
+    ["x265 [info]", "x265 [warning]", "Svt[info]", "Svt[warn]", "libva info:", "Last message repeated"].iter().any(|p| l.starts_with(p))
+        || (l.starts_with("x265 [") && l.contains("unable to set thread affinity"))
+}
+
+/// "[hevc_nvenc @ 0x5e2eba7ae0c0] …" as "[hevc_nvenc] …": an address in memory says nothing here.
+fn without_addresses(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find(" @ 0x") {
+        out.push_str(&rest[..i]);
+        rest = rest[i + 5..].trim_start_matches(|c: char| c.is_ascii_hexdigit());
+    }
+    out + rest
+}
+
+/// At most about 240 characters of it, in whole words: the start, with the cause, and the end.
+fn in_short(s: &str) -> String {
+    if s.encode_utf16().count() <= 240 {
+        return s.to_string();
+    }
+    let (head, tail) = (super::js_slice(s, 150), tail_units(s, 85));
+    let head = head.rsplit_once(' ').map_or(head.as_str(), |(h, _)| h);
+    let tail = tail.split_once(' ').map_or(tail.as_str(), |(_, t)| t);
+    format!("{} … {}", super::js_trim(head), super::js_trim(tail))
+}
+
 /// the last n UTF-16 units of s (slice(-n))
 fn tail_units(s: &str, n: usize) -> String {
     let mut units = 0;
@@ -1561,4 +1677,67 @@ fn running(st: &State, pool: Option<&str>) -> usize {
 
 fn encoding(st: &State, pool: Option<&str>) -> usize {
     st.jobs.values().filter(|j| j.state() == "encoding" && pool.is_none_or(|p| j.pool() == p)).count()
+}
+
+#[cfg(test)]
+mod said_tests {
+    use super::*;
+
+    #[test]
+    fn the_cause_of_a_failed_encode_is_kept_not_only_ffmpegs_last_words() {
+        // a graphics card with too many encodes at once, as ffmpeg 7 says it (RTX 4070 Ti)
+        let line = |s: &str| format!("[vost#0:0/hevc_nvenc @ 0x5e2eba7ada80] {s} ");
+        let mut text = "[hevc_nvenc @ 0x5e2eba7ae0c0] OpenEncodeSessionEx failed: incompatible client key (21): (no details) [hevc_nvenc @ 0x5e2eba7ae0c0] No capable devices found ".to_string();
+        for _ in 0..40 {
+            text += &line("Task finished with error code: -22 (Invalid argument)");
+        }
+        text += "[out#0/mp4 @ 0x5e2eba7ad580] Nothing was written into output file, because at least one of its streams received no packets.";
+        // however it arrives
+        for size in [1, 7, 500, 4096] {
+            let mut said = Said::default();
+            let bytes: Vec<char> = text.chars().collect();
+            for part in bytes.chunks(size) {
+                said.add(&part.iter().collect::<String>());
+            }
+            assert!(said.first.len() + said.last.len() <= 1600);
+            let why = in_short(&without_addresses(&said.text()));
+            assert!(why.starts_with("[hevc_nvenc] OpenEncodeSessionEx failed: incompatible client key (21)"), "{why}");
+            assert!(why.ends_with("because at least one of its streams received no packets."), "{why}");
+            assert!(why.encode_utf16().count() <= 240, "{why}");
+        }
+        // a full disk, as ffmpeg 8 says it for the CPU encoders: their own talk is no reason
+        let full = "[vost#0:0/libx265 @ 0x5bb73cacfa40] Error submitting a packet to the muxer: No space left on device\n    Last message repeated 1 times\n[out#0/mp4 @ 0x5bb73cacf540] Error muxing a packet\n";
+        let x265 = "x265 [error]: unable to set thread affinity for NUMA node mask\n".repeat(32);
+        let svt = "Svt[info]: SVT [version]:\tSVT-AV1 Encoder Lib v4.3.0\nSvt[warn]: Failed to set thread priority: Invalid argument\n".repeat(12);
+        for talk in [x265.as_str(), svt.as_str(), "x265 [info]: HEVC encoder version 3.5\n"] {
+            for size in [1, 50, 4096] {
+                let mut said = Said::default();
+                for part in format!("{talk}{full}{talk}").as_bytes().chunks(size) {
+                    said.add(std::str::from_utf8(part).unwrap());
+                }
+                assert_eq!(without_addresses(&said.text()), "[vost#0:0/libx265] Error submitting a packet to the muxer: No space left on device\n[out#0/mp4] Error muxing a packet\n");
+            }
+            let mut said = Said::default();
+            said.add(talk);
+            assert_eq!(said.text(), "", "nothing but talk: the exit code is shown instead");
+        }
+        let mut said = Said::default();
+        said.add("x265 [error]: bitdepth not supported");
+        assert_eq!(said.text(), "x265 [error]: bitdepth not supported", "an error of its own is kept");
+        assert_eq!(in_short(&"word ".repeat(100)).matches("word").count() * 4, in_short(&"word ".repeat(100)).chars().filter(|c| c.is_alphabetic()).count(), "whole words");
+        // one that did not end by itself: how it ended goes before what it said
+        use std::os::unix::process::ExitStatusExt;
+        let ended = |raw: i32, stalled| how_it_ended(Some(std::process::ExitStatus::from_raw(raw)), stalled);
+        assert_eq!(ended(1 << 8, false), None, "exit 1");
+        assert_eq!(ended(9, false).as_deref(), Some("it was killed (signal 9), most likely for lack of memory"));
+        assert_eq!(ended(9, true).as_deref(), Some("it made no progress for 10 minutes and was stopped"));
+        assert_eq!(ended(11, false).as_deref(), Some("it crashed (signal 11)"));
+        assert!(how_it_ended(None, true).unwrap().starts_with("it made no progress for 10 minutes"));
+        // a short one is whole
+        let mut said = Said::default();
+        said.add("moov atom not found\n");
+        said.add("Error opening input é");
+        assert_eq!(in_short(&said.text()), "moov atom not found\nError opening input é");
+        assert_eq!(without_addresses("[mov @ 0x55] a @ 0xzz b"), "[mov] azz b");
+    }
 }

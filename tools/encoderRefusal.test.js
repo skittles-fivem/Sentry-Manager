@@ -73,11 +73,61 @@ test('a source-changed detail reads in plain words, and the original was kept', 
   assert.match(refusalWhy({ code: 'unsafe-owned-path', detail: 'x: nlink 2 != 1' }).plain, /so it was not touched/);
 });
 
+// node-encode-failed: what the node said, or the connection to it (lean/src/nodes)
+const NODE = [
+  ['This node is short of disk space.', /not have enough free disk space.*\/data folder/, 'worker.rs'],
+  ['The node could not encode the clip: hevc_nvenc: [hevc_nvenc] OpenEncodeSessionEx failed: incompatible client key (21): (no details)', /graphics card did not start another encode/],
+  ['The node could not encode the clip: libx265: [in#0] Error opening input: Invalid data found when processing input', /its own encoder failed/],
+  ['The node could not encode the clip: libx265: av_interleaved_write_frame(): No space left on device', /not have enough free disk space/],
+  ['The node could not encode the clip.', /its own encoder failed/, 'main_side.rs'],
+  ['That device is set to Off on this node.', /set to Off for the node.*Parallel conversions/, 'worker.rs'],
+  ['No such device on this node.', /no longer has the graphics card/, 'worker.rs'],
+  ['The node no longer has that device.', /no longer has the graphics card/, 'main_side.rs'],
+  ["All of the node's slots stayed busy.", /stayed busy with other clips/, 'main_side.rs'],
+  ['The node stopped converting the clips waiting on it.', /stayed busy with other clips/, 'main_side.rs'],
+  ['The node did not list its devices: it may still be starting.', /not ready to take clips.*Retry failed/, 'main_side.rs'],
+  ['No such node.', /removed under Nodes/, 'main_side.rs'],
+  ['This server could not read the clip (ENOENT).', /^This server could not read the clip/],
+  ['This server could not save the clip the node sent back (ENOSPC).', /this server's free disk space/i],
+  ["All of this node's slots are busy.", /stayed busy with other clips/, 'worker.rs'],
+  ['Not paired.', /pair it again/, 'worker.rs'],
+  ['Too many refused requests.', /pair it again/, 'worker.rs'],
+  ['Not found', /no longer works as a node/, 'worker.rs'],
+  ['This node could not save the clip (EACCES).', /could not save this clip on its own disk/],
+  ["The node's encoder made no progress on the clip for 600 seconds.", /encoder stood still/],
+  ['The node could not encode the clip: hevc_nvenc: it made no progress for 10 minutes and was stopped', /encoder stood still/],
+  ['The node could not encode the clip: libx265: it was killed (signal 9), most likely for lack of memory', /ran out of memory/],
+  ['The node could not encode the clip: hevc_vaapi: it crashed (signal 11)', /its own encoder failed/],
+  ['The node presented a different certificate than when it was paired. If you reset it, remove and pair it again.', /pair it again/, 'client.rs'],
+  ['The node connection failed (ECONNRESET).', /lost while it had this clip/],
+  ['The node did not answer.', /lost while it had this clip/, 'client.rs'],
+  ['No such job.', /lost while it had this clip/, 'worker.rs'],
+  ['The encoded file did not arrive whole.', /did not come back converted/, 'main_side.rs'],
+  ['something new', /did not come back converted/],
+];
+
+test('a clip a node did not convert says why, with the node\'s own words kept', async () => {
+  const fs = require('node:fs');
+  const { refusalWhy } = await load();
+  for (const [detail, words, file] of NODE) {
+    const why = refusalWhy({ code: 'node-encode-failed', retryable: false, detail });
+    assert.match(why.plain, words, detail);
+    assert.equal(why.detail, detail);
+    // (the server still says it in these words)
+    if (file) assert.ok(fs.readFileSync(path.join(__dirname, '../lean/src/nodes', file), 'utf8').includes(`"${detail}"`), `${file}: ${detail}`);
+  }
+  const lost = refusalWhy({ code: 'node-encode-failed', detail: 'not known: this clip failed before the server last restarted; run it again' });
+  assert.match(lost.plain, /not known/);
+  assert.equal(lost.detail, '');
+  // the same words in another failure mean something else
+  assert.match(refusalWhy({ code: 'unsafe-owned-path', detail: 'something new' }).plain, /safety check/);
+});
+
 test('every interface says the same as the Studio page', async () => {
   const { refusalWhy } = await load();
   const { clipFailureWhy } = await loadShared();
   const unsafe = ['remove-exact-owned: nlink 2 != 1 (state owned)', 'a: realpath differs from path (linked folder)', 'copy-asset: destination is outside the destination root', 'a: dev 41 != 40', 'read-exact: size 10 != 12', 'something new', 'not known: x'];
-  for (const [code, details] of [['source-changed', CHANGED.map(([d]) => d).concat('not known: x')], ['unsafe-owned-path', unsafe]]) {
+  for (const [code, details] of [['source-changed', CHANGED.map(([d]) => d).concat('not known: x')], ['unsafe-owned-path', unsafe], ['node-encode-failed', NODE.map(([d]) => d).concat('not known: x')]]) {
     for (const detail of details) assert.deepEqual(clipFailureWhy({ code, detail }), refusalWhy({ code, detail }), `${code} ${detail}`);
   }
   for (const code of ['out-of-memory', 'encoder-killed', 'source-read-only']) {

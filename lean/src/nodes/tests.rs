@@ -1816,6 +1816,107 @@ fn a_status_poll_that_fails_for_a_moment_is_tried_again_and_an_output_the_node_d
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// What a failed encode says, as the converter reads it: (exit code, its reason).
+fn encode_why(nodes: &Nodes, r: EncodeRequest) -> (Option<i32>, String) {
+    let mut text = String::new();
+    let (code, _) = nodes.encode(r).unwrap().wait_with(|t| text.push_str(t));
+    let whys: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix(super::main_side::WHY_LINE)).collect();
+    assert!(whys.len() <= 1, "{text}");
+    (code, whys.first().unwrap_or(&"").to_string())
+}
+
+#[test]
+fn a_node_that_does_not_encode_a_clip_says_why() {
+    if !has_tools() {
+        eprintln!("skipped: needs openssl and ffmpeg");
+        return;
+    }
+    let dir = tmp("why");
+    // a node that refuses the clip, one that failed on it, and an older one that gives no reason
+    let m = certs(&dir, "fake-node");
+    let now = Arc::new(Mutex::new((507, json!({ "error": "This node is short of disk space." }), Value::Null)));
+    let info = Arc::new(Mutex::new(json!({ "slots": 1, "busy": 0 })));
+    let (nodes, ctx) = main_nodes(&dir);
+    let handler: Handler = {
+        let (now, info, ctx) = (now.clone(), info.clone(), ctx.clone());
+        Arc::new(move |r| {
+            let _ = r.body.read_to_end(&mut Vec::new());
+            let (status, sent, state) = now.lock().unwrap().clone();
+            let reply = super::worker::WorkerReply::json;
+            let info = info.lock().unwrap().clone();
+            if (info["busy"] == 1 && r.path == "/node/v1/info") || (status == 503 && r.method == "POST") {
+                // (not now: the main asks again until its wait is over, which is at once here)
+                *ctx.clock.lock().unwrap() = Some(super::now_ms() + 3_600_000);
+            }
+            match (r.method, r.path) {
+                ("GET", "/node/v1/info") => reply(200, &info),
+                ("POST", "/node/v1/jobs") => reply(status, &sent),
+                ("GET", _) => reply(200, &state),
+                _ => reply(200, &json!({})),
+            }
+        })
+    };
+    let server = serve(&m.cert, &m.key, 0, handler).unwrap();
+    let fp = cert_fingerprint(&super::pin::der_of(&m.cert).unwrap()).unwrap();
+    ctx.set("nodes", json!([{ "id": "fakefake1234", "name": "fake", "host": "127.0.0.1", "port": server.port, "token": "t".repeat(43), "pin": { "fingerprint": fp, "authority": null }, "pairedAt": 1 }]));
+    let source = dir.join("source.mp4");
+    std::fs::write(&source, vec![0u8; 4096]).unwrap();
+    let target = dir.join("target.mp4");
+    let ask = || encode_why(&nodes, enc("node:fakefake1234", &source, &target));
+    assert_eq!(ask(), (Some(1), "This node is short of disk space.".into()));
+    let job = json!({ "id": "0123456789abcdef0123456789abcdef" });
+    *now.lock().unwrap() = (200, job.clone(), json!({ "state": "failed", "error": "encode-failed", "why": "hevc_nvenc: No capable\ndevices found\nlost=1" }));
+    assert_eq!(ask(), (Some(1), "The node could not encode the clip: hevc_nvenc: No capable devices found lost=1".into()), "one line, whatever the node sends");
+    *now.lock().unwrap() = (200, job, json!({ "state": "failed", "error": "encode-failed" }));
+    assert_eq!(ask(), (Some(1), "The node could not encode the clip.".into()), "a node from before it told its reason");
+    // set to Off there, which it answers as it does "busy"; then busy
+    *now.lock().unwrap() = (503, json!({ "error": "That device is set to Off on this node." }), Value::Null);
+    assert_eq!(ask(), (Some(1), "That device is set to Off on this node.".into()));
+    *ctx.clock.lock().unwrap() = None;
+    *info.lock().unwrap() = json!({ "slots": 1, "busy": 1 });
+    assert_eq!(ask(), (Some(1), "All of the node's slots stayed busy.".into()));
+    *ctx.clock.lock().unwrap() = None;
+    // it has just started and has no list of its devices yet; it has one, without this device
+    *info.lock().unwrap() = json!({ "slots": 1, "busy": 0 });
+    let on_cpu = || encode_why(&nodes, enc("node:fakefake1234@cpu", &source, &target)).1;
+    assert_eq!(on_cpu(), "The node did not list its devices: it may still be starting.");
+    *info.lock().unwrap() = json!({ "slots": 1, "busy": 0, "devices": [] });
+    assert_eq!(on_cpu(), "The node no longer has that device.");
+    // this server's own files, and a node that was removed
+    assert_eq!(encode_why(&nodes, enc("node:fakefake1234", &dir.join("none.mp4"), &target)).1, "This server could not read the clip (ENOENT).");
+    *now.lock().unwrap() = (200, json!({ "id": "0123456789abcdef0123456789abcdef" }), json!({ "state": "done" }));
+    assert_eq!(encode_why(&nodes, enc("node:fakefake1234", &source, &dir.join("none").join("target.mp4"))).1, "This server could not save the clip the node sent back (ENOENT).");
+    {
+        use crate::converter::service::lanes::{FromNodes, NodeLanes as _};
+        assert_eq!(FromNodes(Arc::new(nodes.clone())).encode(enc("node:gone", &source, &target)).err().as_deref(), Some("No such node."));
+    }
+    server.close();
+
+    // a real node: ffmpeg's own words for a clip it cannot read
+    let m = certs(&dir, "node");
+    let w = start_worker(&dir, &m);
+    let code = w.worker.start_pairing().unwrap()["pairing"]["code"].as_str().unwrap().to_string();
+    let (nodes, _ctx) = main_nodes(&dir);
+    let nid = nodes.add(&json!(format!("127.0.0.1:{}", w.port)), &json!(code)).unwrap()["id"].as_str().unwrap().to_string();
+    let mut broken = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec();
+    broken.extend([0x55u8; 4096]);
+    std::fs::write(&source, broken).unwrap();
+    let (code, why) = encode_why(&nodes, enc(&format!("node:{nid}"), &source, &target));
+    assert_eq!(code, Some(1));
+    assert!(why.starts_with("The node could not encode the clip: libx265: ") && why.len() > 50, "{why}");
+    // its own disk, not the way there
+    let work = dir.join("work");
+    assert!(work.is_dir());
+    std::fs::rename(&work, dir.join("away")).unwrap();
+    assert_eq!(encode_why(&nodes, enc(&format!("node:{nid}"), &source, &target)).1, "This node could not save the clip (ENOENT).");
+    std::fs::rename(dir.join("away"), &work).unwrap();
+    // one that works says nothing
+    let good = clip(&dir, "good.mp4", 1);
+    assert_eq!(encode_why(&nodes, enc(&format!("node:{nid}"), &good, &target)), (Some(0), String::new()));
+    w.close();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn picture_check_windows_come_from_fresh_secure_randomness_not_the_clock() {
     // the old seed (clock and pid) gave nearly the same first draw for hours; these must spread

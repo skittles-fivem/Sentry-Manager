@@ -344,8 +344,12 @@ as failed or as a try), and the node only finishes the clips it has started.
 A node set to Off for a vehicle stays off for it, even with that vehicle on
 its Vehicles first list. This
 takes up to 15 clips' worth of disk on the node, about 1 GB, and on this
-server while they wait. If a node stops converting for 30 minutes, the clips
-waiting on it are encoded here instead. If a node is offline or fails
+server while they wait. The node takes a clip only while the disk its `/data`
+is on has three times the clip's size and 2 GB more free, besides what the
+clips it already has need. A clip it does not take is encoded here instead;
+with every one of this server's own rows Off it fails, and the Encoder says
+why. If a node stops converting for 30 minutes, the clips waiting on it are
+encoded here instead. If a node is offline or fails
 a clip, that clip is encoded here instead (two at a time, so a node's whole
 queue failing over never swamps this server), on this server's GPU when it has
 one (the CPU otherwise). With every one of this server's own rows set to

@@ -1512,7 +1512,8 @@ impl Service {
                 Some(c) => Some(self.take_cpu_slot(rt, c, front)?),
                 None => None,
             };
-            let encoded = self.run_child(rt, &id, &EncodeRequest { source, target: &reserved.path, codec: &codec, encoder: &selected, bitrate, quality: quality.as_deref(), duration_us, hold_frames, drop_frames: &drop_frames, smallest, keep_order, decode: used_tier.as_ref().map(|t| t.1.as_slice()), lane_id: lane.map(|l| l.id.as_str()), ticket: ticket.as_ref() });
+            let node_why = std::cell::RefCell::new(None);
+            let encoded = self.run_child(rt, &id, &EncodeRequest { source, target: &reserved.path, codec: &codec, encoder: &selected, bitrate, quality: quality.as_deref(), duration_us, hold_frames, drop_frames: &drop_frames, smallest, keep_order, decode: used_tier.as_ref().map(|t| t.1.as_slice()), lane_id: lane.map(|l| l.id.as_str()), ticket: ticket.as_ref(), node_why: &node_why });
             let running_at_end = ticket.as_ref().map_or(0.0, |t| t.running_now());
             drop(ticket);
             drop(fallback);
@@ -1577,7 +1578,8 @@ impl Service {
                 // a node that failed: this server's own encoder takes the clip, then the CPU
                 if selected.remote {
                     if rt.lock().own_lanes_off() {
-                        return Err(service_error("NODE_ENCODE_FAILED"));
+                        let why = node_why.take().filter(|w| !w.is_empty()).unwrap_or_else(|| super::NODE_GAVE_NO_REASON.to_string());
+                        return Err(Fail { detail: Some(why), ..service_error("NODE_ENCODE_FAILED") });
                     }
                     from_node = true;
                     selected = self.local_encoder(&codec, cpu_only)?;
@@ -1964,7 +1966,7 @@ impl Service {
     pub fn fail_item(&self, rt: &Arc<Runtime>, item_id: &str, e: &Fail) -> SResult<()> {
         let retryable = e.retryable || Self::is_retryable_network(e);
         let code = stable_failure(e, "operation-failed");
-        // why an unsafe-owned-path or source-changed refusal fired: logged
+        // why an unsafe-owned-path or source-changed refusal fired, or a node did not encode it: logged
         // with the clip's name, shown as failure.detail in the snapshot (never stored)
         if super::detailed_failure(&code).is_some() {
             let m = rt.manifest();

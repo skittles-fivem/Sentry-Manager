@@ -1,8 +1,9 @@
 // Why a converted clip failed, in plain words, for every interface's
 // Encoder page. The server sends failure.detail (the check that refused and
 // what did not match, "observed != recorded") with an unsafe-owned-path or
-// source-changed failure; it is kept in memory only, so after a restart the
-// detail says "not known". The checks guard the original footage: a file that
+// source-changed failure, and what the node said with a node-encode-failed
+// one; it is kept in memory only, so after a restart the detail says "not
+// known". The checks guard the original footage: a file that
 // is not provably the version that was converted is never replaced.
 //
 // The Studio Encoder page (src/renderer/scripts/features/footageConverter.js)
@@ -41,7 +42,29 @@ const SOURCE_CHANGED = [
     [/./, `The file changed after it was checked. ${KEPT}`],
 ];
 
-const TABLES = { 'unsafe-owned-path': UNSAFE_OWNED_PATH, 'source-changed': SOURCE_CHANGED };
+// node-encode-failed: what the node (or the connection to it) said. lean/src/nodes has these words:
+// worker.rs the node's answers, main_side.rs and client.rs this server's
+const NODE_ENCODE_FAILED = [
+    NOT_KNOWN,
+    [/^This server could not (read|save) the clip/i, 'This server could not read the clip, or could not save what the node sent back. Check this server\'s free disk space and its access to the footage folder, then use Retry failed.'],
+    [/^No such node\b/i, 'The node was removed under Nodes, so this job could not send it the clip. Start a new Encoder job with another device, or pair the node again first.'],
+    [/did not list its devices/i, 'The node was not ready to take clips, most likely because it had just started. Wait a minute, then use Retry failed.'],
+    [/^Not found$/i, 'The other server no longer works as a node. Turn on "Let another server use this one" under Nodes there, then use Retry failed.'],
+    [/^This node could not save the clip/i, 'The node could not save this clip on its own disk. Check that it can write to its /data folder, then use Retry failed.'],
+    [/short of disk space|could not encode the clip:.*No space left on device/i, 'The node did not have enough free disk space for this clip. Besides room for the clips it already has, it needs three times this clip\'s size and 2 GB more, free where its /data folder is. Free some space there, then use Retry failed.'],
+    [/made no progress/i, 'The node took this clip, but its encoder stood still and was stopped. Restart the node, then use Retry failed. If it happens again, check its graphics card and driver.'],
+    [/could not encode the clip:.*killed \(signal 9\)/i, 'Something on the node killed this encode, most likely because the node ran out of memory. Lower the node\'s clips at once or give it more memory, then use Retry failed.'],
+    [/could not encode the clip:.*(OpenEncodeSessionEx failed|No capable devices found)/i, 'The node took this clip, but its graphics card did not start another encode. Mostly that is too many at once on that card: the node\'s own conversions, this server on the same card, or another program. Lower the node\'s clips at once, then use Retry failed. If it happens with one clip at a time too, check the card\'s driver.'],
+    [/^The node could not encode the clip/i, 'The node took this clip, but its own encoder failed on it. Its log has more. If every clip fails there, check the node\'s graphics card and driver.'],
+    [/set to Off/i, 'The graphics card or CPU this clip was sent to is set to Off for the node. Set its clips at once again under Parallel conversions in the Encoder (if another server uses this node too, it may have turned it off), then use Retry failed.'],
+    [/No such device|no longer has that device/i, 'The node no longer has the graphics card or CPU this clip was sent to. Choose another one for a new Encoder job.'],
+    [/stayed busy|slots are busy|stopped converting the clips waiting/i, 'The node stayed busy with other clips and did not get to this one. Use Retry failed when it has less to do.'],
+    [/certificate|^Not paired|Too many refused requests/i, 'The node is no longer paired with this server, or is not the server that was paired. If you reset it, remove it under Nodes and pair it again.'],
+    [/connection|Could not reach|did not answer|took too long|lost the clip|No such job/i, 'The node was lost while it had this clip. Check that it is on and that the network between the two servers is steady, then use Retry failed.'],
+    [/./, 'This clip did not come back converted from the node. The reason is below.'],
+];
+
+const TABLES = { 'unsafe-owned-path': UNSAFE_OWNED_PATH, 'source-changed': SOURCE_CHANGED, 'node-encode-failed': NODE_ENCODE_FAILED };
 
 // failures without a detail that still need plain words: an encode stopped
 // from outside (out of memory, or killed), tried again 3 times by the server
@@ -55,7 +78,8 @@ const NO_DETAIL = {
 // words: [the Studio page's key, words, codes]. footageConverter.js has the same table, with its
 // translations; tools/encoderRefusal.test.js keeps the two the same.
 const CODE_WORDS = [
-    ['whyEncode', 'the encode failed', 'encoder-failed node-encode-failed'],
+    ['whyEncode', 'the encode failed', 'encoder-failed'],
+    ['whyNode', 'the node did not convert it', 'node-encode-failed'],
     ['whyNoEncoder', 'no working encoder was found for it', 'encoder-unavailable node-no-encoder unsupported device-unsupported'],
     ['whyCheck', 'the new file did not pass its check', 'verification-failed decode-failed probe-failed container-invalid codec-mismatch dimension-mismatch duration-mismatch frame-count-mismatch empty-output candidate-unreadable candidate-changed snapshot-failed snapshot-cleanup-failed snapshot-transfer-failed node-picture-mismatch invalid-publication-artifact publication-artifact-changed final-validation-failed destination-validation-failed'],
     ['whyTelemetry', 'the driving data could not be carried over', 'telemetry-invalid telemetry-mismatch source-timeline-mismatch'],

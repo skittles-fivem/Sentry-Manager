@@ -87,7 +87,8 @@ impl NodeLanes for FromNodes {
         self.0.list_checked().map_err(|e| e.message)
     }
     fn encode(&self, request: crate::nodes::main_side::EncodeRequest) -> Result<RemoteEncode, String> {
-        let child = self.0.encode(request).map_err(|e| e.code.to_string())?;
+        // (in words: a clip that fails for it shows them)
+        let child = self.0.encode(request).map_err(|e| e.message)?;
         let killer = child.killer.clone();
         Ok(RemoteEncode { events: child.events, kill: Arc::new(move |signal: &str| {
             killer.kill(signal);

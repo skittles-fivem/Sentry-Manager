@@ -60,10 +60,16 @@ impl NodeLanes for Arc<FakeNode> {
                 return;
             }
             let b = me.behaviour.lock().unwrap().clone();
+            if let Some(why) = b.strip_prefix("refused: ") {
+                // (as nodes' encode ends when the node does not take the clip)
+                let _ = tx.send(ChildEvent::Stdout(format!("{}{why}\n", crate::nodes::main_side::WHY_LINE)));
+                let _ = tx.send(ChildEvent::Close { code: Some(1), signal: None });
+                return;
+            }
             if b == "unreachable" || b == "lost" {
                 // (as nodes' encode ends when the node does not answer)
                 let line = if b == "lost" { crate::nodes::main_side::LOST_LINE } else { crate::nodes::main_side::UNREACHABLE_LINE };
-                let _ = tx.send(ChildEvent::Stdout(format!("{line}\n")));
+                let _ = tx.send(ChildEvent::Stdout(format!("{line}\n{}The node connection failed (ECONNRESET).\n", crate::nodes::main_side::WHY_LINE)));
                 let _ = tx.send(ChildEvent::Close { code: Some(1), signal: None });
                 return;
             }
@@ -240,6 +246,36 @@ fn this_server_set_to_off_a_nodes_failed_or_mismatched_clip_fails_and_nothing_is
         assert_eq!(states(&job), vec![format!("failed:{code}")], "{behaviour}");
         assert!(r.h.spawned().is_empty(), "{behaviour}: nothing encoded here");
     }
+}
+
+/// The clip's failure carries what the node said, so the page can say it ("the encode failed" was
+/// all it had); a retry that works leaves nothing of it.
+#[test]
+fn a_clip_a_node_did_not_convert_says_why() {
+    if !ffmpeg_on() {
+        return;
+    }
+    let disk = "This node is short of disk space.";
+    for (behaviour, why) in [(format!("refused: {disk}"), disk), ("lost".into(), "The node connection failed (ECONNRESET)."), ("fail".into(), super::NODE_GAVE_NO_REASON), ("refused: ".into(), super::NODE_GAVE_NO_REASON)] {
+        let r = rig(1, vec![node_device(8), uhd(), cpu()], true);
+        *r.node.behaviour.lock().unwrap() = behaviour.clone();
+        let id = r.h.service().start(&r.h.config(json!({ "lanes": [{ "device": NODE, "concurrency": 1 }] }))).unwrap();
+        let job = r.h.finish_job(&id);
+        assert_eq!(job["items"][0]["failure"], json!({ "code": "node-encode-failed", "retryable": false, "detail": why }), "{behaviour}");
+        r.node.behaviour.lock().unwrap().clear();
+        r.h.service().retry_failed(&id).unwrap();
+        let job = r.h.finish_job(&id);
+        assert_eq!(states(&job), vec!["completed:converted"], "{behaviour}");
+        assert!(job["items"][0].get("failure").is_none_or(Value::is_null), "{behaviour}: {}", job["items"][0]);
+    }
+    // this server's own GPU on: it takes the clip, and no reason is left on it
+    let r = rig(2, vec![node_device(8), uhd(), cpu()], true);
+    *r.node.behaviour.lock().unwrap() = format!("refused: {disk}");
+    let id = r.h.service().start(&r.h.config(json!({ "lanes": [{ "device": NODE, "concurrency": 1 }, { "device": uhd()["id"], "concurrency": 1 }] }))).unwrap();
+    let job = r.h.finish_job(&id);
+    assert_eq!(states(&job), vec!["completed:converted"; 2]);
+    assert!(!r.node.sent.lock().unwrap().is_empty(), "the node was asked");
+    assert!(job["items"].as_array().unwrap().iter().all(|i| i.get("failure").is_none_or(Value::is_null)), "{job}");
 }
 
 #[test]

@@ -47,6 +47,9 @@ pub const UNREACHABLE_LINE: &str = "unreachable=1";
 pub const LOST_LINE: &str = "lost=1";
 /// or it stayed busy with other clips.
 pub const BUSY_LINE: &str = "busy=1";
+/// The reason itself follows this on a line of its own, for the person reading the job: every
+/// failed encode says one.
+pub const WHY_LINE: &str = "why=";
 
 // ---- upload slots: clips uploaded to one node at once (for every Nodes of this process, as Node's module map)
 
@@ -1171,6 +1174,9 @@ impl Nodes {
                     if let Some(line) = why {
                         s.emit(format!("{line}\n"));
                     }
+                    if e.code != "CANCELLED" {
+                        s.emit(format!("{WHY_LINE}{}\n", peer_str(&e.message, 360)));
+                    }
                     s.close(Some(1), None);
                 }
             }
@@ -1182,7 +1188,8 @@ impl Nodes {
     fn run_encode(&self, s: &Arc<EncodeShared>, node: &Value, req: &EncodeRequest, on_device: Option<String>) -> Result<bool, NodeError> {
         let controller = &s.controller;
         let node_id = &s.node_id;
-        let size = std::fs::metadata(&req.source).map_err(|e| NodeError::new(format!("{}: {}", client::errno_name(&e), e), 500, "NODE_ERROR"))?.len();
+        let size = std::fs::metadata(&req.source).map_err(|e| NodeError::new(format!("This server could not read the clip ({}).", client::errno_name(&e)), 500, "NODE_ERROR"))?.len();
+        let not_saved = |e: &std::io::Error| NodeError::new(format!("This server could not save the clip the node sent back ({}).", client::errno_name(e)), 500, "NODE_ERROR");
         let mut settings = Map::new();
         settings.insert("codec".into(), json!(req.codec));
         settings.insert("holdFrames".into(), json!(req.hold_frames));
@@ -1206,6 +1213,8 @@ impl Nodes {
         let target = &s.target;
         let wait_until = self.now() + if req.benchmark { BENCHMARK_BUSY_WAIT_MS } else { BUSY_WAIT_MS };
         let mut beat = Beat::new(s);
+        // why the node did not take the clip when it last said "not now"
+        let mut not_now = String::new();
         let sent: Answer;
         loop {
             let free = match request(target, Options { cancel: Some(controller), ..Options::get("/node/v1/info", 10_000) }) {
@@ -1229,7 +1238,10 @@ impl Nodes {
             }
             let mut state = if crate::ops::js::truthy(&free.json) { free.json.clone() } else { json!({}) };
             if let Some(dev) = &on_device {
-                let listed = state["devices"].as_array().and_then(|a| a.iter().find(|d| d["id"].as_str() == Some(dev)).cloned());
+                let Some(list) = state["devices"].as_array() else {
+                    return Err(NodeError::new("The node did not list its devices: it may still be starting.", 502, "NODE_DEVICE_GONE"));
+                };
+                let listed = list.iter().find(|d| d["id"].as_str() == Some(dev)).cloned();
                 match listed {
                     Some(l) => state = l,
                     None => return Err(NodeError::new("The node no longer has that device.", 502, "NODE_DEVICE_GONE")),
@@ -1251,7 +1263,7 @@ impl Nodes {
                     headers.push(("X-Node-Benchmark".into(), "1".into()));
                 }
                 let result = match file {
-                    Err(e) => Err(NodeError::new(format!("The node connection failed ({}).", client::errno_name(&e)), 502, "NODE_UNREACHABLE")),
+                    Err(e) => Err(NodeError::new(format!("This server could not read the clip ({}).", client::errno_name(&e)), 502, "NODE_UNREACHABLE")),
                     Ok(f) => {
                         let d = done.clone();
                         let f = BeatReader { inner: f, beat: Beat::new(s) };
@@ -1286,11 +1298,14 @@ impl Nodes {
                         break;
                     }
                     Err(e) if self.now() >= wait_until => return Err(e),
-                    _ => {}
+                    Ok(a) => not_now = peer_text(&a.json["error"], 160),
+                    Err(_) => {}
                 }
+            } else {
+                not_now.clear();
             }
             if self.now() >= wait_until {
-                return Err(NodeError::new("All of the node's slots stayed busy.", 503, "NODE_BUSY"));
+                return Err(NodeError::new(if not_now.is_empty() { "All of the node's slots stayed busy.".into() } else { not_now }, 503, "NODE_BUSY"));
             }
             sleep_or_abort(BUSY_POLL_MS, controller);
             if controller.aborted() {
@@ -1381,7 +1396,9 @@ impl Nodes {
                 continue;
             }
             if state == "failed" {
-                return Err(NodeError::new("The node could not encode the clip.", 502, "NODE_ERROR"));
+                // (a node from before it told its reason sends none)
+                let why = peer_text(&j["why"], 300);
+                return Err(NodeError::new(if why.is_empty() { "The node could not encode the clip.".into() } else { format!("The node could not encode the clip: {why}") }, 502, "NODE_ERROR"));
             }
             if state == "done" {
                 break;
@@ -1407,7 +1424,7 @@ impl Nodes {
                     return Err(NodeError::cancelled());
                 }
                 let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&out_path)
-                    .map_err(|e| NodeError::new(format!("{}: {e}", client::errno_name(&e)), 500, "NODE_ERROR"))?;
+                    .map_err(|e| not_saved(&e))?;
                 // (this thread made the file, so it removes what it could not finish: a kill's
                 // cleanup may already have run, and would never see it)
                 let result = (|| {
@@ -1422,10 +1439,10 @@ impl Nodes {
                         if written > limit {
                             return Err(large());
                         }
-                        out.write_all(&buf[..n]).map_err(|e| NodeError::new(format!("{}: {e}", client::errno_name(&e)), 500, "NODE_ERROR"))?;
+                        out.write_all(&buf[..n]).map_err(|e| not_saved(&e))?;
                         beat.tick();
                     }
-                    out.flush().map_err(|e| NodeError::new(e.to_string(), 500, "NODE_ERROR"))?;
+                    out.flush().map_err(|e| not_saved(&e))?;
                     if expected.is_some_and(|e| e != written) {
                         return Err(NodeError::new("The encoded file did not arrive whole.", 502, "NODE_ERROR"));
                     }

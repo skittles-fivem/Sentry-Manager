@@ -6,6 +6,14 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): Why a node did not convert a clip
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### Fixed
+
+- Encoder: a clip that a node (helper server) did not convert says why, such as too little free disk space on the node, instead of only "the encode failed". When the node's own encoder fails, for example because its graphics card has too many encodes at once, that shows too, once the node has this build as well.
+
 ## Build 195: Quicker, and fewer small annoyances
 
 _December 22, 2026_

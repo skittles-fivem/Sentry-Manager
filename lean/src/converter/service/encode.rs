@@ -167,6 +167,8 @@ pub struct EncodeRequest<'a> {
     pub lane_id: Option<&'a str>,
     /// a CPU encode's place at the CPU gate: its memory is sampled into it while it runs
     pub ticket: Option<&'a super::cpu_gate::Ticket>,
+    /// why a node did not encode the clip, in the node's words (set by run_remote)
+    pub node_why: &'a std::cell::RefCell<Option<String>>,
 }
 
 
@@ -516,7 +518,10 @@ impl Service {
                 duration_us: r.duration_us.map(|d| d as f64),
                 benchmark: false,
             })
-            .map_err(|_| "encoder-start-failed")?;
+            .map_err(|why| {
+                *r.node_why.borrow_mut() = Some(why);
+                "encoder-start-failed"
+            })?;
         let kill = child.kill.clone();
         let name = r.encoder.device.as_ref().and_then(|d| d.name.clone()).unwrap_or(device);
         {
@@ -552,6 +557,10 @@ impl Service {
                     let mut lines: Vec<String> = buffered.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect();
                     buffered = lines.pop().unwrap_or_default();
                     for line in lines {
+                        if let Some(why) = line.strip_prefix(crate::nodes::main_side::WHY_LINE) {
+                            *r.node_why.borrow_mut() = Some(why.to_string());
+                            continue;
+                        }
                         match line.as_str() {
                             crate::nodes::main_side::UNREACHABLE_LINE => gone = Some("node-unreachable"),
                             crate::nodes::main_side::LOST_LINE => gone = Some("node-lost"),
@@ -585,6 +594,7 @@ impl Service {
                             c.termination_requested = true;
                         }
                         kill("SIGKILL");
+                        *r.node_why.borrow_mut() = Some(format!("The node's encoder made no progress on the clip for {} seconds.", stall.as_secs()));
                         break Err("encoder-stalled");
                     }
                 }
