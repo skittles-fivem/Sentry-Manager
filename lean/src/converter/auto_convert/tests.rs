@@ -1680,3 +1680,29 @@ fn a_job_paused_for_its_devices_says_so_before_the_record_of_it_is_kept() {
     let said: Vec<String> = crate::converter::service::LOGGED.lock().unwrap_or_else(|p| p.into_inner()).iter().filter(|l| l.contains(&root)).cloned().collect();
     assert_eq!(said, [format!("[CONVERTER] The automatic conversion of {root} (job 1) paused: none of its devices is available")]);
 }
+
+#[test]
+fn clips_converted_by_another_run_start_no_job_in_place() {
+    let d = tempdir().unwrap();
+    let mut c = give_up_config(d.path());
+    c.as_object_mut().unwrap().shift_remove("autoConvert");
+    let root = c["sourceRoot"].as_str().unwrap().to_string();
+    let found: Vec<Value> = ["RecentClips/a.mp4", "RecentClips/b.mp4"]
+        .iter()
+        .map(|n| {
+            let mut v = clip(n, 1);
+            v["kind"] = json!("video");
+            v
+        })
+        .collect();
+    let done = Arc::new(Mutex::new(vec!["RecentClips/a.mp4", "RecentClips/b.mp4"]));
+    let d2 = done.clone();
+    let (auto, s) = in_place(d.path(), found.clone(), Default::default(), |o| o.in_converted_index = Some(Arc::new(move |d: &Value| d2.lock().unwrap().iter().any(|n| d["relativePath"] == *n))));
+    auto.configure(&json!({ "enabled": true, "intervalMinutes": 60, "window": null, "config": c })).unwrap();
+    assert_eq!(auto.get_state()["status"]["sources"][&root]["lastNewFiles"], 0);
+    assert!(s.started().is_empty(), "nothing to convert, so no job");
+    // they are the vehicle's own known clips now, also without the index
+    done.lock().unwrap().clear();
+    assert_eq!(auto.check_now()["status"]["sources"][&root]["lastNewFiles"], 0);
+    assert!(s.started().is_empty());
+}

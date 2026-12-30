@@ -225,7 +225,7 @@ export default {
       $('#enc-kpis').innerHTML = [
         k('Clips', c ? `${doneV}<span class="faint">/${c.total}</span>` : '—', c ? `${c.completed} converted · ${c.skipped} skipped` : problem ? 'not shown' : 'no job'),
         k('Failed', c ? String(c.failed) : '—', c?.failed ? 'originals kept' : 'none', c?.failed ? 'bad' : ''),
-        k('Progress', c?.total ? pct((doneV / c.total) * 100) : '—', s?.discoveryComplete === false ? 'still discovering' : `${remaining} to go`),
+        k('Progress', c?.total ? pct((doneV / c.total) * 100) : '—', s?.discoveryComplete === false ? `still discovering${live?.clipsChecked ? ` · ${live.clipsChecked.toLocaleString()} checked` : ''}` : `${remaining} to go`),
         k(s?.config?.outputMode === 'separate' ? 'Copies smaller by' : 'Saved', esc(bytes(s?.counters?.savedBytes)), srcB ? `${pct((1 - outB / srcB) * 100, 1)} smaller` : '—', 'hot'),
         k('Throughput', esc(thr ? rate(thr) : '—'), fpsNow ? `${num(fpsNow, 1)} fps now` : 'source bytes / s'),
         k('Time left', eta ? `${s.discoveryComplete === false ? '<span class="small faint">at least</span> ' : ''}${esc(dur(eta))}` : '—', elapsed ? `running ${dur(elapsed)}` : ''),
@@ -242,7 +242,7 @@ export default {
       const s = snap;
       const ws = enc?.workers || [];
       const devs = enc?.devices || [];
-      const lanesCfg = s?.config?.lanes;
+      const lanesCfg = window.SentryVehicleEncoding.deviceLanes(s?.config, devAnswer);
       for (const d of devs) {
         const key = d.id || d.node || 'cpu';
         const fps = ws.filter((w) => (w.deviceId || w.device || null) === (d.id || null) || (!d.id && !w.deviceId)).reduce((n, w) => n + (fin(w.fps) ? w.fps : 0), 0);
@@ -264,7 +264,7 @@ export default {
       // live controls
       let ctl = '';
       if (s && ACTIVE.has(s.state)) {
-        if (Array.isArray(lanesCfg) && lanesCfg.length) {
+        if (lanesCfg) {
           const all = devices.length ? devices : lanesCfg.map((l) => ({ id: l.device, name: l.device }));
           const running = jobLanes(all, lanesCfg);
           ctl = `<div class="live-ctl"><span class="small muted">Conversions at once per device</span><div class="lanes-in live-lanes">${laneFields(all, 'live', (d) => running.get(d.id) ?? 0)}</div><button class="btn sm primary" type="button" id="lanes-apply">Apply</button>${liveCpu(s)}</div>`;
@@ -289,6 +289,9 @@ export default {
       $('#lanes-apply')?.addEventListener('click', (e) => busy(e.currentTarget, async () => {
         const lanes = [...el.querySelectorAll('[data-lane]')].map((i) => ({ device: i.dataset.lane, concurrency: Math.max(0, Math.min(64, Number(i.value) || 0)) }));
         applySnap(unwrap(await invoke('setLanes', { jobId: snap.id, lanes })), true);
+        // (the box is not drawn again under the user's finger: the button just pressed lets go of it)
+        if (ctlBox.contains(document.activeElement)) document.activeElement.blur();
+        drawAll();
         toast('Lanes changed for the running job.');
       }));
     }
@@ -299,7 +302,7 @@ export default {
     };
     let ccPending = null;
     function changeConcurrency(d) {
-      if (!snap || !ACTIVE.has(snap.state) || snap.config?.lanes?.length) return;
+      if (!snap || !ACTIVE.has(snap.state) || window.SentryVehicleEncoding.deviceLanes(snap.config, devAnswer)) return;
       const out = $('#cc-out');
       const next = Math.max(1, Math.min(64, Number(out?.textContent || snap.config?.concurrency || 1) + d));
       if (out) out.textContent = String(next);

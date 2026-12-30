@@ -535,9 +535,19 @@ impl Service {
         let tidy_ref: Option<super::super::scanner::Tidy> = if replace { Some(&tidy) } else { None };
         // the clips the footage list already read as H.264: their headers are not read again
         let originals = if replace { self.0.o.known_originals.as_ref().and_then(|f| f(&config)) } else { None };
+        let mut told = Instant::now();
         let scan = super::super::scanner::scan_tidy(&config, Some(&signal), Some(&retry), tidy_ref, &mut |d| {
             if stopped(rt) {
                 return false;
+            }
+            // (a folder of clips that need nothing adds none to the list for minutes: the pages are
+            // told each second how far it has looked, so the job does not seem stuck)
+            if d.value["kind"] == "video" {
+                rt.lock().clips_checked += 1;
+            }
+            if told.elapsed() >= Duration::from_secs(1) {
+                told = Instant::now();
+                self.note_waiting(rt);
             }
             // a clip passed over: the clips found before it still go to the workers on time
             // (the same batches' rule as after a clip found, by the time since the last one)
@@ -568,7 +578,6 @@ impl Service {
                 full = true;
                 return false;
             }
-            known.insert(key);
             // (a separate folder gets its converted clips too, copied as they are: those are
             // queued, and one that is there already from an earlier run is skipped)
             let done = if !replace {
@@ -578,6 +587,12 @@ impl Service {
                 found["ino"] = json!(d.ino);
                 self.converted_codec_of(rt, &found, originals.as_deref()).map(|_| "already-converted")
             };
+            // (an automatic job is about new clips: one converted already is not listed in it. The
+            // index has it now, so the next check does not count it as new either)
+            if replace && done.is_some() && config.get("autoConvert") == Some(&json!(true)) && self.0.o.converted_index.is_some() {
+                return passed(&mut pending, &mut pending_work, &mut last_flush);
+            }
+            known.insert(key);
             if let Some(code) = done {
                 pending.push(Self::create_queue_item(rt, &d.value, vec![("state", ItemState::Skipped.into()), ("eligibleVideo", json!(false)), ("resultCode", json!(code))]));
             } else {

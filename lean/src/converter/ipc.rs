@@ -459,6 +459,14 @@ pub fn sanitize_live_progress(p: &Value) -> R<Value> {
             }
         }
     }
+    if let Some(v) = m.get("clipsChecked") {
+        match super::jobstore::normalize::safe_int_of(v) {
+            Some(n) if n >= 0 => {
+                out.insert("clipsChecked".into(), json!(n));
+            }
+            _ => return fail("INVALID_PROGRESS"),
+        }
+    }
     Ok(Value::Object(out))
 }
 

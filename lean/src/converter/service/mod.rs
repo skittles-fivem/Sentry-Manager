@@ -753,6 +753,8 @@ pub struct RtState {
     pub item_sequence: usize,
     pub network_pause_owner: Option<u64>,
     pub last_progress: Option<Value>,
+    /// clips looked at while the job finds its clips (live progress clipsChecked)
+    pub clips_checked: usize,
     pub suppress_launch: bool,
     pub snapshot_pending: bool,
     pub workers: Vec<std::thread::JoinHandle<SResult<()>>>,
@@ -824,7 +826,7 @@ impl Runtime {
                 stop_while_paused: false,
                 item_sequence: n,
                 network_pause_owner: None,
-                last_progress: None,
+                last_progress: None, clips_checked: 0,
                 suppress_launch: false,
                 snapshot_pending: false,
                 workers: vec![],

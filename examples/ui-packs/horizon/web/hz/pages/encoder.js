@@ -232,11 +232,16 @@ export default {
         $('#e-tach').innerHTML = dial({ max: tachMax, majors: 6, label: 'Throughput', unit: 'fps', red: 0.85, fmt: (x) => (tachMax >= 1000 ? `${(x / 1000).toFixed(1)}k` : String(Math.round(x))), cls: 'tach' });
       }
       setDial($('#e-tach'), fps, fps ? fixed(fps, 0) : '0', RUNNING.has(s?.state) ? 'frames / s' : !s && problem ? 'not shown' : 'engine off');
-      const done = c ? c.done : 0;
-      setRing(el, c?.total ? done / c.total : 0, c ? `${done}/${c.total}` : '0/0', c?.total ? `${pc((done / c.total) * 100)}${s?.discoveryComplete === false ? ' · still finding clips' : ''}` : problem ? 'not shown' : 'no job');
+      // (a skipped clip needed no work: the laps are the clips this job converts)
+      const done = c ? c.completed + c.failed : 0;
+      const laps = c ? c.total - c.skipped : 0;
+      const finding = RUNNING.has(s?.state) && s.discoveryComplete === false;
+      setRing(el, laps ? done / laps : 0, `${done}/${laps}`, [
+        finding ? `finding clips${live?.clipsChecked ? `: ${live.clipsChecked.toLocaleString()} checked` : ''}` : laps ? pc((done / laps) * 100) : c ? 'nothing to convert' : problem ? 'not shown' : 'no job',
+        c?.skipped ? `${c.skipped.toLocaleString()} skipped` : ''].filter(Boolean).join(' · '));
       // (working time only: a night-only job is paused most of the day)
       const elapsed = s ? Math.max(0, (RUNNING.has(s.state) ? Date.now() : s.updatedAt) - s.createdAt - (s.pausedMs || 0)) : null;
-      const left = c ? c.total - done : 0;
+      const left = laps - done;
       // (skipped clips took no time, so they say nothing about the ones to come)
       const made = c ? c.completed + c.failed : 0;
       const per = made > 0 && elapsed ? elapsed / made : null;
@@ -259,7 +264,7 @@ export default {
           [`this ${ok(power.totalW) ? Math.round(power.totalW) : '—'}`, ...power.nodes.map((n) => `${n.name} ${n.online && ok(n.totalW) ? Math.round(n.totalW) : n.online ? '?' : 'off'}`)].join(' · '))] : [])
       ].join('');
       el.querySelector('.dyno').classList.toggle('revving', RUNNING.has(s?.state));
-      status(s ? `${(s.state || '').replace('_', ' ')} · lap ${done}/${c?.total ?? 0}` : problem ? 'not shown' : 'engine off');
+      status(s ? `${(s.state || '').replace('_', ' ')} · lap ${done}/${laps}` : problem ? 'not shown' : 'engine off');
     }
 
     // ---------- cylinders (lanes) ----------
@@ -267,13 +272,23 @@ export default {
       const s = snap;
       const ws = enc?.workers || [];
       const devs = enc?.devices || [];
-      const lanes = s?.config?.lanes;
+      const flat = !s?.config?.lanes?.length;
+      const lanes = window.SentryVehicleEncoding.deviceLanes(s?.config, devAnswer);
       let ctl = '';
       if (s && ACTIVE.has(s.state)) {
-        if (Array.isArray(lanes) && lanes.length) {
+        if (lanes && !flat) {
           const all = devices.length ? devices : lanes.map((l) => ({ id: l.device, name: l.device }));
           const running = jobLanes(all, lanes);
           ctl = `<div class="live-ctl"><span class="small dim">Conversions at once per device, for the running job</span>${laneFields(all, 'live', (d) => running.get(d.id) ?? 0)}<div class="row"><button class="btn go sm" type="button" id="e-lanes">Apply</button></div>${liveCpu(s)}</div>`;
+        } else if (lanes) {
+          // a number for the whole job runs on this server's default device alone: said, and set per device here
+          const [{ device, concurrency: n }] = lanes;
+          const def = devices.find((d) => d.id === device);
+          const nodes = devices.some((d) => d.kind === 'node');
+          const sheet = devices.reduce((t, d) => t + laneNext(d), 0);
+          ctl = `<div class="live-ctl"><span class="small dim">Conversions at once per device, for the running job</span>
+            <p class="small lanes-off" role="note">This job runs only on ${h(def?.name || 'this server')}, ${n} at once.${nodes ? ' Your nodes are not used.' : ''}</p>${laneFields(devices, 'live', (d) => (d.id === device ? n : 0))}
+            <div class="row">${sheet ? '<button class="btn go sm" type="button" id="e-lanesheet">Use the tune-up sheet’s numbers</button>' : ''}<button class="btn sm" type="button" id="e-lanes">Apply</button></div>${liveCpu(s)}</div>`;
         } else {
           const cc = s.config?.concurrency || enc?.concurrency || 1;
           ctl = `<div class="live-ctl"><span class="small dim">Cylinders firing (conversions at once), for the running job</span><div class="row"><button class="btn icon" type="button" data-cc="-1" aria-label="Fewer at once (−)">${ico('minus')}</button><output class="cc num" id="e-cc" aria-live="polite">${cc}</output><button class="btn icon" type="button" data-cc="1" aria-label="More at once (+)">${ico('plus')}</button></div>${liveCpu(s)}</div>`;
@@ -301,15 +316,20 @@ export default {
       wireGroups(ctlBox, groupMem);
       ctlBox.oninput = () => groupTotals(ctlBox);
       el.querySelectorAll('[data-cc]').forEach((b) => { b.onclick = () => bump(Number(b.dataset.cc)); });
-      $('#e-lanes')?.addEventListener('click', (e) => act(e.currentTarget, async () => {
-        const l = [...el.querySelectorAll('[data-lane]')].map((i) => ({ device: i.dataset.lane, concurrency: Math.max(0, Math.min(64, Number(i.value) || 0)) }));
+      const setLanes = (btn, read) => act(btn, async () => {
+        const l = read().map(([device, n]) => ({ device, concurrency: Math.max(0, Math.min(64, Number(n) || 0)) }));
         take(must(await call('setLanes', { jobId: snap.id, lanes: l })), true);
+        // (the box is not drawn again under the user's finger: the button just pressed lets go of it)
+        if (ctlBox.contains(document.activeElement)) document.activeElement.blur();
+        drawAll();
         toast('Lanes changed for the running job.');
-      }));
+      });
+      $('#e-lanes')?.addEventListener('click', (e) => setLanes(e.currentTarget, () => [...el.querySelectorAll('[data-lane]')].map((i) => [i.dataset.lane, i.value])));
+      $('#e-lanesheet')?.addEventListener('click', (e) => setLanes(e.currentTarget, () => devices.map((d) => [d.id, laneNext(d)])));
     }
     let ccTimer = 0;
     function bump(d) {
-      if (!snap || !ACTIVE.has(snap.state) || snap.config?.lanes?.length) return;
+      if (!snap || !ACTIVE.has(snap.state) || window.SentryVehicleEncoding.deviceLanes(snap.config, devAnswer)) return;
       const out = $('#e-cc');
       const next = Math.max(1, Math.min(64, Number(out?.textContent || snap.config?.concurrency || 1) + d));
       if (out) out.textContent = String(next);

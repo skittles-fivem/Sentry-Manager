@@ -197,3 +197,64 @@ test('a device list that could not be read is asked again a few times, and never
   assert.ok(asked <= 1);
   assert.ok(sent.every((n) => ['getAuto', 'getCapabilities', 'devices'].includes(n)), 'the saved settings are not touched');
 });
+
+// ---------- a number for each device ----------
+const FLEET = {
+  devices: [
+    { id: 'pci:1', kind: 'dri', name: 'AMD graphics' }, { id: 'cpu', kind: 'cpu', name: 'CPU (software encoder)' },
+    { id: 'node:m1@pci:2', kind: 'node', nodeName: 'Mini', deviceName: 'AMD graphics', name: 'Mini · AMD graphics', isDefault: true, atOnce: { count: 4, at: 1 } },
+    { id: 'node:m1@cpu', kind: 'node', nodeName: 'Mini', deviceName: 'CPU', name: 'Mini · CPU', isDefault: false }
+  ],
+  defaultDevice: 'pci:1', defaultDevices: { h265: 'pci:1', av1: 'cpu' }
+};
+const numbers = (groups) => groups.map((g) => [g.name, ...g.rows.map((r) => r.count)]);
+
+test('settings show a number for each device of this server and of each node', () => {
+  const { deviceRows, deviceLanes } = require('../web/vehicleEncoding.js');
+  const c = { codec: 'h265', profileId: 'quality' };
+  assert.deepEqual(numbers(deviceRows({ ...c, concurrency: 5 }, FLEET)), [['This server', 5, 0], ['Mini', 0, 0]], 'one number is the default device’s');
+  assert.deepEqual(numbers(deviceRows({ ...c, codec: 'av1', concurrency: 5 }, FLEET)), [['This server', 0, 5], ['Mini', 0, 0]]);
+  assert.deepEqual(numbers(deviceRows({ ...c, lanes: [{ device: 'pci:1', concurrency: 1 }, { device: 'node:m1', concurrency: 3 }] }, FLEET)), [['This server', 1, 0], ['Mini', 3, 0]]);
+  assert.deepEqual(numbers(deviceRows(null, FLEET)), [['This server', 1, 0], ['Mini', 4, 0]], 'a first set-up uses the nodes too');
+  assert.deepEqual(numbers(deviceRows({ ...c, lanes: [{ device: 'node:gone', concurrency: 2 }] }, FLEET)), [['This server', 0, 0], ['Mini', 0, 0], ['A node', 2]], 'one not listed now keeps its number');
+  assert.deepEqual(deviceLanes({ ...c, concurrency: 5 }, FLEET), [{ device: 'pci:1', concurrency: 5 }]);
+  assert.equal(deviceLanes({ ...c, concurrency: 5 }, { devices: [FLEET.devices[1]] }), null, 'one device: nothing to divide');
+  assert.equal(deviceLanes({ codec: 'h265', profileId: 'smallest', concurrency: 2 }, FLEET), null);
+});
+
+test('the vehicle’s settings are saved with the numbers typed per device', async (t) => {
+  const was = { fetch: globalThis.fetch, FormData: globalThis.FormData };
+  t.after(() => Object.assign(globalThis, was));
+  const config = { sourceRoot: '/footage/tesla/TeslaCam', destinationRoot: '/output/a', codec: 'h265', profileId: 'balanced', outputMode: 'separate', includedGroups: ['SavedClips'], verifyMode: 'quick', concurrency: 6 };
+  const state = { settings: { enabled: true, intervalMinutes: 60, window: null, configs: [config] }, saved: [] };
+  const fields = { codec: 'h265', profileId: 'balanced', outputMode: 'separate', destinationRoot: '/output/a', verifyMode: 'quick', group: ['SavedClips'], concurrency: '6', automatic: 'on', intervalMinutes: '60', window: 'any', startHour: '1', endHour: '6' };
+  async function save(typed) {
+    const heard = {};
+    let rows = [];
+    const error = {};
+    const form = { dataset: { veForm: 'a' }, addEventListener: (type, fn) => { form[type] = fn; }, querySelector: (s) => (s === '[data-ve-error]' ? error : {}), querySelectorAll: (s) => (s === '[data-ve-lane]' ? rows : []), scrollIntoView() {} };
+    const el = {
+      ownerDocument: { getElementById: () => ({}) }, contains: () => true, addEventListener: (type, fn) => { heard[type] = fn; }, html: '',
+      get innerHTML() { return this.html; },
+      set innerHTML(x) { this.html = x; rows = [...x.matchAll(/data-ve-lane="([^"]+)"[^>]*value="(\d+)"/g)].map((m) => ({ dataset: { veLane: m[1] }, value: m[2] })); },
+      querySelector(sel) { return sel === '[data-ve-form]' && this.html.includes('data-ve-form=') ? form : null; }
+    };
+    globalThis.fetch = async () => ({ ok: true, json: async () => ({ vehicles: [{ ...CARS[0], name: 'Car' }] }) });
+    globalThis.FormData = class { get(k) { return fields[k] ?? null; } getAll(k) { return fields[k] || []; } has(k) { return k in fields; } };
+    let sent = null;
+    const view = require('../web/vehicleEncoding.js').mount(el, { scope: { invoke: async (name, payload) => { if (payload) sent = payload; return name === 'devices' ? FLEET : name === 'getCapabilities' ? {} : state; }, check() {} } });
+    await view.ready;
+    await heard.click({ target: { closest: () => ({ dataset: { veEdit: 'a' }, closest: () => null }) } });
+    assert.deepEqual(rows.map((r) => r.value), ['6', '0', '0', '0']);
+    rows.forEach((r) => { if (r.dataset.veLane in typed) r.value = typed[r.dataset.veLane]; });
+    form.submit({ preventDefault() {} });
+    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    return { sent, error: error.textContent };
+  }
+  const { sent } = await save({ 'pci:1': '1', 'node:m1@pci:2': '4' });
+  assert.deepEqual(sent.config.lanes, [{ device: 'pci:1', concurrency: 1 }, { device: 'node:m1@pci:2', concurrency: 4 }]);
+  assert.equal('concurrency' in sent.config, false);
+  const none = await save({ 'pci:1': '0' });
+  assert.equal(none.sent, null);
+  assert.match(none.error, /Turn on at least one device/);
+});

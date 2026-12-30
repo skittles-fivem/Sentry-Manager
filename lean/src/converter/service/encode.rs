@@ -244,6 +244,9 @@ impl Service {
             p.insert("waitingOnNode".into(), json!(w));
             p.insert("encodingNow".into(), json!(e));
             Self::memory_waits_into(&s, &mut p);
+            if s.clips_checked > 0 && !s.producer_done {
+                p.insert("clipsChecked".into(), json!(s.clips_checked));
+            }
             Value::Object(p)
         };
         self.emit(rt, "progress", vec![("progress", progress)]);

@@ -252,6 +252,8 @@ impl Converter {
         if let Some(n) = o.nodes.clone() {
             ao.node_priorities = Some(Arc::new(move || n.priorities()));
         }
+        let index = converted_index.clone();
+        ao.in_converted_index = Some(Arc::new(move |d: &Value| index.has(d).is_some()));
         ao.is_cheap_now = o.is_cheap_now.clone();
         ao.read_only = o.read_only.clone();
         ao.moved_folders = o.moved_folders.clone();

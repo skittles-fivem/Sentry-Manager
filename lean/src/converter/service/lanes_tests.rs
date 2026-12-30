@@ -789,6 +789,24 @@ fn an_in_place_job_does_not_read_the_headers_of_clips_known_as_h264() {
 }
 
 #[test]
+fn an_automatic_job_does_not_list_the_clips_converted_already() {
+    if !ok_ffmpeg() {
+        return;
+    }
+    let h = Harness::new(HarnessOptions { clips: 3, hold: false, ..Default::default() });
+    let clip = |i: usize| h.dir.path().join("footage/RecentClips").join(clip_name(i));
+    for i in 1..3 {
+        fs::write(clip(i), [&b"hvc1"[..], &[0u8; 3996]].concat()).unwrap();
+    }
+    let config = h.config(json!({ "sourceRoot": fs::canonicalize(h.dir.path().join("footage")).unwrap(), "outputMode": "replace", "destinationRoot": null, "replacementConfirmed": true, "autoConvert": true }));
+    let id = h.service().start(&config).unwrap();
+    let job = h.finish_job(&id);
+    let items = job["items"].as_array().unwrap();
+    assert!(items.len() == 1 && items[0]["relativePath"].as_str().unwrap().ends_with(&clip_name(0)), "{job}");
+    assert_eq!(job["discoveryComplete"], true);
+}
+
+#[test]
 fn a_gpu_that_cannot_encode_the_codec_uses_the_cpu_encoder_for_its_lane() {
     if !ok_ffmpeg() {
         return;

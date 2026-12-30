@@ -3,12 +3,16 @@
   "builds": [
     {
       "build": "next",
-      "title": "Why a node did not convert a clip",
+      "title": "Encoding settings per device and node",
       "changes": [
         { "type": "fixed", "text": "Encoder: a clip that a node (helper server) did not convert says why, such as too little free disk space on the node, instead of only \"the encode failed\". When the node's own encoder fails, for example because its graphics card has too many encodes at once, that shows too, once the node has this build as well." },
         { "type": "fixed", "text": "A graphics card that failed its first test, for example because it was busy or still starting, is tested again after a minute and then less and less often, on a node and on this server. Before, it was not used until a restart." },
         { "type": "fixed", "text": "Nodes: a node that is converting now tests a graphics card it has not used yet, and one with a slow test still answers in time. Before, this server took it for a node without a graphics card." },
-        { "type": "improved", "text": "Nodes: with every device of this server set to Off, a clip the node's graphics card cannot encode is encoded on the node's CPU instead of failing. The node needs this build as well." }
+        { "type": "improved", "text": "Nodes: with every device of this server set to Off, a clip the node's graphics card cannot encode is encoded on the node's CPU instead of failing. The node needs this build as well." },
+        { "type": "fixed", "text": "Automatic conversion: clips that are already converted no longer count as new. Before, a vehicle with new or changed settings could start a job of thousands of clips that were all skipped." },
+        { "type": "improved", "text": "Encoding per vehicle: a number for this server's GPU and CPU and for each node, in place of one \"Clips at once\" that did not say what it used and left the nodes idle. A vehicle set up for the first time uses its nodes too." },
+        { "type": "improved", "text": "Encoder in Horizon, Flux and Aurora: a running job always shows its number per GPU, CPU and node. In Horizon, a job that runs only on this server says that the nodes are not used, and one button gives it the numbers of the tune-up sheet." },
+        { "type": "fixed", "text": "Encoder in Horizon: skipped clips no longer count as laps done, a long count stays inside its ring, and while the job looks for clips it shows how many it has checked, so it no longer looks stuck. Flux shows that count as well." }
       ]
     },
     {
