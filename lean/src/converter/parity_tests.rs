@@ -399,6 +399,12 @@ fn automatic_conversion_decides_as_node_decides() {
             *text = json!(text.as_str().unwrap().replacen("\"refusals\":2,", "", 1).replacen(",\"copies\":1", "", 1));
         }
     }
+    // (Node's converter stopped at revision 5: a clip given up is kept with this server's own)
+    for (name, text) in theirs["files"].as_object_mut().unwrap() {
+        if name.starts_with("index-") {
+            *text = json!(text.as_str().unwrap().replace(",5,\"no-savings\"]", &format!(",{},\"no-savings\"]", super::auto_convert::CONVERTER_REVISION)));
+        }
+    }
     assert_eq!(mine["files"], theirs["files"], "the files written");
     assert!(theirs["steps"].as_array().unwrap().iter().any(|s| s["calls"].as_array().unwrap().iter().any(|c| c[0] == "setLanes")), "the scenario reaches the lanes");
 }
