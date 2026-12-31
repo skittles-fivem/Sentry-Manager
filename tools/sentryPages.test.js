@@ -110,6 +110,40 @@ test('overview: drawn without waiting for a slow Health, which is added once it 
   }
 });
 
+test('updates: opened with an old answer it asks again, once', async () => {
+  const src = read('pages/settings.js');
+  const head = between(src, 'const STALE_UPDATE_MS', 'const groups = [');
+  const code = between(src, '      if (admin && upd.enabled', "    } else if (key === 'security') {");
+  const run = new Function('api', 'ctx', 'Date', `${head}\nreturn (admin, upd) => { ${code} };`);
+  const HOUR = 3600 * 1000;
+  const clock = { now: () => at };
+  let at = 100 * HOUR;
+  const asked = [];
+  const draws = [];
+  let on = true;
+  let fails = false;
+  const look = run(async (...a) => { asked.push(a); if (fails) throw new Error('away'); return {}; }, { alive: () => on, render: (...a) => draws.push(a) }, clock);
+  look(true, { enabled: true, checkedAt: at - HOUR + 1000 });
+  look(false, { enabled: true, checkedAt: 0 });
+  look(true, { enabled: false, checkedAt: 0 });
+  assert.equal(asked.length, 0, 'fresh, no admin, or a source build');
+  look(true, { enabled: true, checkedAt: at - HOUR - 1000 });
+  await tick();
+  assert.deepEqual([asked, draws], [[['/api/updates/check', { body: {} }]], [[false, { quiet: true }]]]);
+  look(true, { enabled: true, checkedAt: null }); // drawn again at once: not a second time
+  assert.equal(asked.length, 1);
+  at += 61000;
+  fails = true;
+  look(true, { enabled: true, checkedAt: null });
+  await tick();
+  at += 61000;
+  fails = false;
+  on = false; // left meanwhile
+  look(true, { enabled: true, checkedAt: null });
+  await tick();
+  assert.deepEqual([asked.length, draws.length], [3, 1]);
+});
+
 test('footage: why no day is shown', async () => {
   const status = await load(path.join(S6, 'status.js'));
   const why = (v, f = {}, d = {}) => new Function('v', 'f', 'driveGone', 'firstScan', 'FIRST_SCAN', 'FIRST_SCAN_MORE', `${between(read('pages/footage.js'), '  function noDays(d) {', '  // The days as last read')}; return noDays;`)(
