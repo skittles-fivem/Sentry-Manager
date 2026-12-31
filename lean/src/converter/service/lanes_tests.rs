@@ -1670,7 +1670,17 @@ fn a_saved_clip_recorded_again_leaves_the_next_clips_replace_alone() {
         let fails = hook.fails.clone();
         h.service().store().on_flush(&id, move || !fails.swap(false, Ordering::SeqCst));
         let job = h.finish_job(&id);
-        assert!(job["items"].as_array().unwrap().iter().all(|i| i["resultCode"] == "converted"), "{job}");
+        // (on a busy machine the flush that fails can hold the second clip's next step as well: that
+        // clip then ends before its original is touched, and the moment wanted here did not come)
+        let items = job["items"].as_array().unwrap();
+        if let Some(i) = items.iter().find(|i| i["resultCode"] == "transaction-state-persist-failed") {
+            assert_eq!(i["replacementPhase"], "candidate-written", "before its original was set aside: {i}");
+            let source = std::path::Path::new(i["sourcePath"].as_str().unwrap());
+            assert_eq!(Some(std::fs::metadata(source).unwrap().len()), i["sourceBytes"].as_u64(), "its original is as it was");
+            assert_eq!(std::fs::read_dir(source.parent().unwrap()).unwrap().count(), 2, "and nothing lies beside it");
+            continue;
+        }
+        assert!(items.iter().all(|i| i["resultCode"] == "converted"), "{job}");
         assert_eq!(job["counters"]["files"], 2, "each counted once: {}", job["counters"]);
         if !hook.between.load(Ordering::SeqCst) || !hook.again.load(Ordering::SeqCst) {
             continue;

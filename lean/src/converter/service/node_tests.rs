@@ -41,6 +41,8 @@ struct FakeNode {
     keep: Mutex<Option<String>>,
     /// lanes whose node is gone: their encodes end as lost
     gone: Mutex<Vec<String>>,
+    /// it was restarted once: the first so many clips it was sent are forgotten, later ones are not
+    forgets: AtomicUsize,
 }
 
 impl FakeNode {
@@ -58,7 +60,11 @@ impl NodeLanes for Arc<FakeNode> {
         let (tx, rx) = mpsc::channel();
         let me = self.clone();
         let (target, cpu_too, device) = (r.target.clone(), r.cpu_too, r.device.clone());
-        self.sent.lock().unwrap().push(r);
+        let nth = {
+            let mut sent = self.sent.lock().unwrap();
+            sent.push(r);
+            sent.len()
+        };
         let gone = Arc::new(AtomicBool::new(false));
         let g2 = gone.clone();
         self.running.fetch_add(1, Ordering::SeqCst);
@@ -90,7 +96,7 @@ impl NodeLanes for Arc<FakeNode> {
                 let _ = tx.send(ChildEvent::Close { code: Some(1), signal: None });
                 return;
             }
-            if b == "forgot" {
+            if b == "forgot" || nth <= me.forgets.load(Ordering::SeqCst) {
                 // (it was restarted: it has none of the clips it took before)
                 let _ = tx.send(ChildEvent::Stdout(format!("{}\n{}No such job.\n", crate::nodes::main_side::FORGOT_LINE, crate::nodes::main_side::WHY_LINE)));
                 let _ = tx.send(ChildEvent::Close { code: Some(1), signal: None });
@@ -666,13 +672,14 @@ fn the_clips_a_restarted_node_forgot_are_converted_by_the_nodes_again() {
         let h = Harness::new(HarnessOptions { clips, devices: vec![node_device(8), super::lanes_tests::arc(), cpu()], hold: true, verify_ok: true, nodes: Some(nodes), ..Default::default() });
         let id = h.service().start(&h.config(json!({ "lanes": lanes }))).unwrap();
         assert!(until(|| node.running.load(Ordering::SeqCst) == there && h.held().len() == usize::from(own)));
-        *node.behaviour.lock().unwrap() = "forgot".into();
+        // (just those it had: one that stayed forgetful until this thread looked again could lose a
+        // clip more often than NODE_LOST_RETRIES on a slow machine)
+        node.forgets.store(there, Ordering::SeqCst);
         node.release.store(true, Ordering::SeqCst);
-        assert!(until(|| node.sent.lock().unwrap().len() >= there + 1));
-        node.behaviour.lock().unwrap().clear();
         let done = || states(&h.service().get(&id).unwrap()).iter().filter(|s| *s == "completed:converted").count();
         assert!(until(|| done() == clips - usize::from(own)), "{:?}", states(&h.service().get(&id).unwrap()));
         assert_eq!(h.spawned().len(), usize::from(own), "none of them was encoded here");
+        assert_eq!(node.sent.lock().unwrap().len(), clips - usize::from(own) + there, "each clip it forgot was sent once more");
         let job = h.finish_job(&id);
         assert!(states(&job).iter().all(|s| s == "completed:converted"), "{:?}", states(&job));
         assert!(job["items"].as_array().unwrap().iter().all(|i| i["attempts"].as_i64().unwrap_or(0) <= 1), "not an attempt");
