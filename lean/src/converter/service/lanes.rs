@@ -16,6 +16,8 @@ pub const NODE_MAX_AT_ONCE: i64 = 8;
 /// A decode tier that failed for this many clips in a row, while a slower one worked for each, is
 /// left out: one damaged clip or a short lack of GPU memory must not slow every later clip
 pub const TIER_FAILS: u32 = 3;
+/// the decode of a tuned Intel QSV setting whose frames stay on the GPU (tune::Setting::on_gpu)
+pub const QSV_ON_GPU_TIER: &str = "tuned:qsv-on-gpu";
 /// How long it is left out before one clip tries it again
 pub const TIER_RETRY_MS: i64 = 60 * 60_000;
 
@@ -389,7 +391,7 @@ impl Service {
 
     // ---- decode tiers
 
-    fn lane_device(e: &Selected) -> Option<&Device> {
+    pub fn lane_device(e: &Selected) -> Option<&Device> {
         e.device.as_ref().filter(|d| d.kind != "cpu")
     }
 
@@ -404,6 +406,28 @@ impl Service {
     fn accel_args(&self, e: &Selected, zero_copy: bool) -> Option<Vec<String>> {
         let f = self.0.o.decode_accel.as_ref()?;
         f(&e.codec, zero_copy, Self::lane_device(e)).filter(|a| !a.is_empty())
+    }
+
+    /// The speed tuner's setting for an encode here at a quality level, with its key in the store
+    pub fn tuned_setting(&self, e: &Selected, quality: Option<&str>, picture: (u32, u32)) -> Option<(String, super::super::tune::Setting)> {
+        let (store, level) = (self.0.o.tuned.as_ref()?, quality?);
+        if e.remote {
+            return None;
+        }
+        // (a job without lanes names no device: the one it encodes on)
+        let id = match Self::lane_device(e) {
+            Some(d) => Some(d.id.clone()),
+            None if e.hardware => self.0.o.default_device.as_ref().and_then(|f| f(&e.family)),
+            None => None,
+        };
+        store.get(&super::super::tune::key(id.as_deref(), &e.codec, level), picture)
+    }
+
+    /// The tuned setting failed on this clip: today's settings from here on
+    pub fn drop_tuned(&self, tuned: &mut Option<(String, super::super::tune::Setting)>) {
+        if let (Some((key, _)), Some(t)) = (tuned.take(), &self.0.o.tuned) {
+            t.note(&key, false);
+        }
     }
 
     /// decodeAccelFor(encoder, 'verify')

@@ -169,6 +169,15 @@ impl Converter {
         converted_index.load();
         let mut so = Options::new(store.clone(), staging.clone(), tools);
         so.converted_index = Some(converted_index.clone());
+        // the quicker settings a benchmark found (CONVERTER_TUNED=off: never used)
+        let (ffmpeg_of_tune, devices_of_tune) = (o.ffmpeg.clone(), devices.clone());
+        let tuned = Arc::new(super::tune::Store::open(
+            o.data_path.join("converter-index").join("speed-tune.json"),
+            Box::new(move |()| super::tune::ffmpeg_version(&super::process::BoundedRunner::host(), &ffmpeg_of_tune)),
+            // (the kernel does not list every GPU: under WSL only nvidia-smi names it)
+            Box::new(move |id: &str| super::tune::gpu_model(id).or_else(|| devices_of_tune.local_devices().iter().find(|d| d["id"] == id).and_then(|d| d["name"].as_str().map(str::to_string)))),
+        ));
+        so.tuned = (!std::env::var("CONVERTER_TUNED").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))).then(|| tuned.clone());
         so.known_originals = o.known_originals.clone();
         so.originals_bin = o.originals_bin.clone();
         let d2 = devices.clone();
@@ -304,6 +313,7 @@ impl Converter {
         }
         let summaries = self.store.summaries()?;
         self.sweep_unreferenced_snapshot_folders(&summaries);
+        self.sweep_benchmark_folders();
         let mut recovered = Vec::new();
         // (one job that cannot be recovered now, say its share is still reconnecting, does not hold
         // up the others or the converter: it is tried again in the background until it can be)
@@ -404,6 +414,18 @@ impl Converter {
         }
         if removed > 0 {
             super::say::info(format!("[CONVERTER] Removed {removed} leftover verification folder(s) from before the restart"));
+        }
+    }
+
+    /// A benchmark's own folders left by a crash or a stop in the middle of one: none runs yet
+    /// at startup
+    fn sweep_benchmark_folders(&self) {
+        for e in std::fs::read_dir(self.staging.temp_root()).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            // (file_type: a link to a folder is not one)
+            if (name.starts_with("tune-") || name.starts_with("benchmark-")) && e.file_type().is_ok_and(|t| t.is_dir()) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
         }
     }
 
@@ -768,6 +790,55 @@ impl Converter {
         r
     }
 
+    /// The speed tuner before a codec's levels, so they are measured with what it finds (Constant
+    /// quality only: the other profiles are set by size). Null when it had nothing to try. Only
+    /// a cancel is an error: without a quicker setting the benchmark goes on as before.
+    #[allow(clippy::too_many_arguments)]
+    fn tune(&self, codec: &str, req: &BenchRequest, encoder: &super::planner::Selected, device: Option<&Value>, clips: &[(PathBuf, String)], cancel: &Arc<AtomicBool>, progress: &dyn Fn(usize, usize)) -> Result<Value, String> {
+        let level = req.quality_level.as_ref().and_then(Value::as_str);
+        let (Some(store), Some(level)) = (self.template.tuned.as_ref(), level.filter(|_| req.profile_id == "quality")) else { return Ok(Value::Null) };
+        if super::tune::recipes(&encoder.codec).is_empty() {
+            return Ok(Value::Null);
+        }
+        let sized: Vec<(PathBuf, (u32, u32))> = clips.iter().filter_map(|(p, _)| self.template.tools.inspect_video(&p.to_string_lossy(), cancel).ok().map(|i| (p.clone(), i.picture))).filter(|(_, p)| p.0 > 0 && p.1 > 0).collect();
+        let folder = self.staging.temp_root().join(format!("tune-{}", super::jobstore::random_uuid().map_err(|_| "OPERATION_FAILED")?));
+        std::fs::create_dir_all(&folder).map_err(|e| super::owned::code_of(&e).to_string())?;
+        let accel = |zero_copy: bool| self.template.decode_accel.as_ref().filter(|_| encoder.hardware).and_then(|f| f(&encoder.codec, zero_copy, Service::lane_device(encoder)));
+        let runner = super::process::BoundedRunner::host();
+        let found = super::tune::tune(
+            super::tune::FfmpegLab {
+                runner: &runner,
+                ffmpeg: self.template.tools.ffmpeg_path(),
+                codec,
+                encoder,
+                level,
+                clips: super::tune::pick_clips(&sized),
+                decodes: [accel(true), accel(false)].into_iter().flatten().collect(),
+                folder: &folder,
+                cancel: cancel.clone(),
+            },
+            progress,
+        );
+        let _ = std::fs::remove_dir_all(&folder);
+        if cancel.load(Ordering::SeqCst) {
+            return Err("CANCELLED".into());
+        }
+        if let Ok(Some(f)) = &found {
+            let id = device.and_then(|d| d["id"].as_str().map(str::to_string)).or_else(|| if encoder.hardware { self.devices.default_device(codec) } else { None });
+            let key = super::tune::key(id.as_deref(), &encoder.codec, level);
+            if let Err(e) = store.keep(&key, f) {
+                super::say::warn(format!("[CONVERTER] The speed tuner's result could not be saved, so the usual settings stay: {}", super::owned::code_of(&e)));
+                return Ok(json!({ "faster": false, "error": "NOT_SAVED" }));
+            }
+            let on = id.as_deref().unwrap_or(if encoder.hardware { "the GPU" } else { "the CPU" });
+            super::say::info(match &f.setting {
+                Some(s) => format!("[CONVERTER] Speed tuner: {} {level} on {}: {} {} is {:.2}x as fast at the same picture quality, {:+.1}% size", encoder.codec, on, if s.recipe.is_empty() { "today's preset" } else { &s.recipe }, s.q, f.speedup, (f.size - 1.0) * 100.0),
+                None => format!("[CONVERTER] Speed tuner: {} {level} on {}: nothing quicker keeps the picture quality and the size", encoder.codec, on),
+            });
+        }
+        Ok(super::tune::report(&found))
+    }
+
     fn run_benchmark_inner(&self, req: &BenchRequest, on_progress: &(dyn Fn(Value) + Sync), cancel: &Arc<AtomicBool>) -> Result<Value, String> {
         on_progress(json!({ "step": "scan" }));
         let clips = self.find_benchmark_clips(req.source_root.as_deref(), cancel);
@@ -783,6 +854,11 @@ impl Converter {
                     runs.push(json!({ "codec": current, "error": "UNSUPPORTED", "encoder": null, "results": [], "best": null, "clips": 0 }));
                     continue;
                 };
+                let tuned = self.tune(current, req, &encoder, device, &clips, cancel, &|i, n| {
+                    let mut m = json!({ "step": "tune", "index": i, "total": n, "codec": current, "codecIndex": index + 1, "codecTotal": total }).as_object().cloned().unwrap_or_default();
+                    m.extend(progress.as_object().cloned().unwrap_or_default());
+                    on_progress(Value::Object(m));
+                })?;
                 let shown = json!({ "family": encoder.family, "codec": encoder.codec, "hardware": encoder.hardware });
                 let level = |l: &super::benchmark::LevelRequest, c: &Arc<AtomicBool>| self.run_level(current, req, device, l, c);
                 let progress = |step: Value| {
@@ -809,18 +885,20 @@ impl Converter {
                     power_meter: self.power_meter.clone(),
                     compare_verify_modes: vec!["quick".into(), "full".into()],
                 });
-                match out {
-                    Ok(r) => {
-                        let mut m = serde_json::Map::new();
-                        m.insert("codec".into(), json!(current));
-                        for (k, v) in r.as_object().unwrap() {
-                            m.insert(k.clone(), v.clone());
-                        }
-                        runs.push(Value::Object(m));
-                    }
+                let r = match out {
                     Err(e) if e == "CANCELLED" || cancel.load(Ordering::SeqCst) => return Err(e),
-                    Err(e) => runs.push(json!({ "codec": current, "error": e, "encoder": shown, "results": [], "best": null, "clips": 0 })),
+                    Err(e) => json!({ "error": e, "encoder": shown, "results": [], "best": null, "clips": 0 }),
+                    Ok(r) => r,
+                };
+                let mut m = serde_json::Map::new();
+                m.insert("codec".into(), json!(current));
+                if !tuned.is_null() {
+                    m.insert("tuned".into(), tuned);
                 }
+                for (k, v) in r.as_object().unwrap() {
+                    m.insert(k.clone(), v.clone());
+                }
+                runs.push(Value::Object(m));
             }
             Ok(runs)
         };

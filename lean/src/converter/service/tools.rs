@@ -23,6 +23,8 @@ use std::sync::Arc;
 pub struct Inspected {
     pub codec: String,
     pub duration_seconds: f64,
+    /// width and height (0 when ffprobe did not say)
+    pub picture: (u32, u32),
 }
 
 pub struct VerifyRequest<'a> {
@@ -122,11 +124,12 @@ pub fn parse_video_probe(r: &ProcResult) -> CResult<Inspected> {
     if !duration.is_finite() || duration <= 0.0 {
         return Err(fail());
     }
-    Ok(Inspected { codec: codec.into(), duration_seconds: duration })
+    let side = |k: &str| stream.and_then(|s| s.get(k)).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
+    Ok(Inspected { codec: codec.into(), duration_seconds: duration, picture: (side("width"), side("height")) })
 }
 
 pub fn probe_args(source: &str) -> Vec<String> {
-    ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,duration:format=duration", "-of", "json", source].iter().map(|s| s.to_string()).collect()
+    ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,width,height,duration:format=duration", "-of", "json", source].iter().map(|s| s.to_string()).collect()
 }
 
 /// createRecoveryInspector(manifest): the facts of the job's active clip.

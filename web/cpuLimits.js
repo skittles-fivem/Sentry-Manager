@@ -22,7 +22,7 @@ const gb = (bytes) => {
  * @param run { codec, profileId, concurrency, lanes } as the page will start it
  */
 export function cpuLimitLine(answer, run = {}) {
-    const key = run.profileId === 'smallest' || run.codec !== 'av1' ? 'h265' : 'av1';
+    const key = run.codec === 'av1' ? 'av1' : 'h265';
     const limit = answer?.cpuLimits?.[key];
     if (!limit || !Number.isSafeInteger(limit.atOnce) || limit.atOnce < 1 || limit.reason === 'none') return '';
     let setting;
@@ -38,9 +38,9 @@ export function cpuLimitLine(answer, run = {}) {
     }
     if (!(setting > limit.atOnce)) return '';
     const n = limit.atOnce;
-    // (the server counts front-camera clips: another camera's clip counts less)
-    const head = `${NAMES[key]} on the CPU: at most ${n} front-camera ${n === 1 ? 'clip' : 'clips'} at once on this server`;
-    if (limit.reason === 'memory') return `${head} (each uses about ${gb(limit.perEncodeBytes)} of its ${gb(limit.memoryBytes)} memory with ${limit.cpus} CPUs; other cameras' clips use less, so more of them run).`;
+    // (the server counts HW4 front-camera clips: a smaller picture's clip counts less)
+    const head = `${NAMES[key]} on the CPU: at most ${n} large (HW4) front-camera ${n === 1 ? 'clip' : 'clips'} at once on this server`;
+    if (limit.reason === 'memory') return `${head} (each uses about ${gb(limit.perEncodeBytes)} of its ${gb(limit.memoryBytes)} memory with ${limit.cpus} CPUs; smaller clips, from other cameras and HW3 cars, use less, so more of them run).`;
     if (limit.reason === 'after-out-of-memory') return `${head}: an encode ran out of memory, so fewer run until the server restarts.`;
     if (limit.reason === 'cpus') return `${head}, so each gets at least 2 of its ${limit.usableCpus || limit.cpus} CPUs.`;
     return `${head}.`;

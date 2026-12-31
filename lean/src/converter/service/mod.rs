@@ -496,6 +496,8 @@ pub struct Options {
     pub compare_picture: Option<Arc<dyn Fn(&str, &str, &Arc<AtomicBool>, Option<f64>) -> Value + Send + Sync>>,
     /// decodeAccel(encoder, zeroCopy, device): GPU decode arguments (None: CPU decode)
     pub decode_accel: Option<Arc<dyn Fn(&str, bool, Option<&super::planner::Device>) -> Option<Vec<String>> + Send + Sync>>,
+    /// the quicker settings the speed tuner found for this server's devices (tune.rs)
+    pub tuned: Option<Arc<super::tune::Store>>,
     /// the Recycle Bin for an original left beside its converted copy (leftovers.rs)
     pub originals_bin: Option<Arc<dyn super::leftovers::OriginalsBin>>,
     /// the kernel's OOM-kill counters (cpu_gate::oom_kills; tests: a fake)
@@ -531,6 +533,7 @@ impl Options {
             default_device: None,
             set_node_slots: None,
             decode_accel: None,
+            tuned: None,
             remote_nodes: None,
             compare_picture: None,
             originals_bin: None,

@@ -44,6 +44,7 @@ pub mod staging;
 pub mod stats;
 pub mod tesla_sei;
 pub mod timeline;
+pub mod tune;
 pub mod verifier;
 
 #[cfg(test)]

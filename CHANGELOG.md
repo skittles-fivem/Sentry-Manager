@@ -6,6 +6,20 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): Faster conversions
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### New
+
+- Speed tuner: with Constant quality picked, the Encoder's Benchmark now looks for the quickest settings on each of your graphics cards, using your own clips. It keeps a setting only if it is faster, looks as good when measured against the original, and makes files at most 5% bigger. Later conversions use it by themselves.
+- Smallest (CPU only) can now make AV1. On night clips it took 60 to 70% less time than H.265, for about the same size and picture quality.
+
+### Improved
+
+- Cars with the older cameras (HW3): a server without a graphics card converts more of their front camera clips at once. They were planned as if they needed as much memory as the big HW4 ones.
+- A clip that fails with a tuned setting is converted again with the usual ones. The checks before an original is replaced are the same as before.
+
 ## Build 195: Quicker, and fewer small annoyances
 
 _December 22, 2026_

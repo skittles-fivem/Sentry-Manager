@@ -1472,12 +1472,25 @@ impl Service {
         if selected.hardware && !no_target {
             bitrate = bitrate.map(|b| (tools::bitrate_floor(&codec) as f64).max((b * 0.93).floor()));
         }
+        // the quicker setting found for this device and picture size (tune.rs); one that fails on
+        // this clip is dropped for it, and its encode starts over with today's settings
+        let mut tuned = self.tuned_setting(&selected, quality.as_deref(), inspected.picture);
+        if tuned.as_ref().is_some_and(|(_, s)| s.on_gpu) {
+            match planner::qsv_on_gpu_decode(Self::lane_device(&selected)).ok().filter(|_| zero_copy) {
+                Some(d) => tiers = vec![(lanes::QSV_ON_GPU_TIER.into(), d)],
+                None => tuned = None,
+            }
+        }
         let mut size_retry = 0i64;
         let mut under_source = 0usize;
         let mut attempts = rt.lock().item(&id).and_then(|i| i["attempts"].as_i64()).unwrap_or(0);
         let mut latest: Option<Own> = staged_own.cloned();
         // (a front camera's encode takes the most memory; the others' are planned smaller)
-        let front = item.s("camera") == "front";
+        // (an HW3 car's front clips are no larger than an HW4 car's side ones)
+        let front = match inspected.picture {
+            (0, _) | (_, 0) => item.s("camera") == "front",
+            (w, h) => u64::from(w) * u64::from(h) > cpu_gate::SIDE_PIXELS,
+        };
         // encodes again after an out-of-memory kill (or another SIGKILL): kept here, not an attempt
         let mut killed_retries = 0u32;
         while !rt.lock().stopped() {
@@ -1512,7 +1525,7 @@ impl Service {
                 Some(c) => Some(self.take_cpu_slot(rt, c, front)?),
                 None => None,
             };
-            let encoded = self.run_child(rt, &id, &EncodeRequest { source, target: &reserved.path, codec: &codec, encoder: &selected, bitrate, quality: quality.as_deref(), duration_us, hold_frames, drop_frames: &drop_frames, smallest, keep_order, decode: used_tier.as_ref().map(|t| t.1.as_slice()), lane_id: lane.map(|l| l.id.as_str()), ticket: ticket.as_ref() });
+            let encoded = self.run_child(rt, &id, &EncodeRequest { source, target: &reserved.path, codec: &codec, encoder: &selected, bitrate, quality: quality.as_deref(), duration_us, hold_frames, drop_frames: &drop_frames, smallest, keep_order, tuned: tuned.as_ref().map(|(_, s)| s), decode: used_tier.as_ref().map(|t| t.1.as_slice()), lane_id: lane.map(|l| l.id.as_str()), ticket: ticket.as_ref() });
             let running_at_end = ticket.as_ref().map_or(0.0, |t| t.running_now());
             drop(ticket);
             drop(fallback);
@@ -1554,6 +1567,16 @@ impl Service {
                 // the share dropped under the encode: the job waits for it, no encoder is at fault
                 if let Some(lost) = self.source_lost(rt, source) {
                     return Err(lost);
+                }
+                // a tuned setting this clip fails with, on every decode it can have (as the tuner
+                // tried it): today's own settings, from the first decode tier again
+                if tuned.as_ref().is_some_and(|(_, s)| s.on_gpu || used_tier.is_none()) {
+                    self.drop_tuned(&mut tuned);
+                    // (those tiers failed with the setting: not known to be at fault)
+                    failed_tiers.clear();
+                    tiers = self.encode_decode_tiers(&selected, zero_copy);
+                    tier_retry = true;
+                    continue;
                 }
                 // only nodes convert this job, and this one cannot be reached: the clip waits
                 // for it, then goes there again (not a new attempt)
@@ -1611,6 +1634,21 @@ impl Service {
                 if let Ok(a) = self.0.o.staging.adopt_encode_output(&op) {
                     adopted_own = Own::from_typed(&a.owned_paths, &a.owned_artifacts);
                     Self::compose_into(rt, &id, &adopted_own);
+                }
+                // a tuned setting's encode the telemetry cannot be put into: once more with today's
+                if tuned.is_some() && about_the_encode(&e.code) && !rt.aborted() && !rt.lock().stopped() {
+                    let cleanup = self.cleanup_ownership(rt, &id, Some(&adopted_own), None, false);
+                    if !cleanup.cleaned {
+                        Self::compose_into(rt, &id, &adopted_own);
+                        return Err(service_error("OWNED_CLEANUP_FAILED"));
+                    }
+                    if let Some(lost) = self.source_lost(rt, source) {
+                        return Err(lost);
+                    }
+                    self.drop_tuned(&mut tuned);
+                    tiers = self.encode_decode_tiers(&selected, zero_copy);
+                    tier_retry = true;
+                    continue;
                 }
                 let _ = latest;
                 return Err(Fail::from(e));
@@ -1733,6 +1771,10 @@ impl Service {
                         let share = UNDER_SOURCE_SHARES[under_source];
                         under_source += 1;
                         quality = None;
+                        // (a set bitrate is encoded as before: the tuner measured the quality level)
+                        if tuned.take().is_some_and(|(_, s)| s.on_gpu) {
+                            tiers = self.encode_decode_tiers(&selected, zero_copy);
+                        }
                         let mut b = initial((item.n("sourceBytes") as f64 * share).floor())?;
                         if selected.hardware {
                             b = (tools::bitrate_floor(&codec) as f64).max((b * 0.93).floor());
@@ -1741,6 +1783,16 @@ impl Service {
                         continue;
                     }
                     return Err(service_error("KEEP_ORIGINAL"));
+                }
+                // a tuned setting's encode that does not verify: once more with today's settings
+                // (not when the job was stopped, or the original changed: that says nothing of it)
+                let of_the_encode = verdict.reason.is_some_and(|r| !r.starts_with("source-") && !r.starts_with("snapshot-") && !["candidate-changed", "candidate-unreadable"].contains(&r));
+                if tuned.is_some() && of_the_encode && !rt.aborted() && !rt.lock().stopped() {
+                    self.drop_tuned(&mut tuned);
+                    super::super::say::warn_each("tuned-not-verified", format!("[CONVERTER] The encode with the speed tuner's setting did not verify ({}); encoding it with the usual settings instead: {:?}", verdict.reason.unwrap_or("unknown"), item.s("relativePath")));
+                    tiers = self.encode_decode_tiers(&selected, zero_copy);
+                    tier_retry = true;
+                    continue;
                 }
                 // a node's encode that does not verify: encoded here instead
                 if selected.remote && !rt.lock().own_lanes_off() {
@@ -1757,6 +1809,9 @@ impl Service {
                 return Err(Fail { code: Some(verdict.reason.unwrap_or("VERIFICATION_FAILED").into()), retryable: verdict.retryable, detail, ..Default::default() });
             }
             let Some(artifact) = verdict.publication_artifact.clone() else { return Err(service_error("INVALID_PUBLICATION_ARTIFACT")) };
+            if let (Some((key, _)), Some(t)) = (&tuned, &self.0.o.tuned) {
+                t.note(key, true);
+            }
             let destination = output_path(&config, &item.v);
             return self.save_split(rt, item, &artifact, &destination, timing, expected, &codec, &verdict, &selected, attempts);
         }
@@ -2325,6 +2380,12 @@ pub const NODE_FALLBACK_AT_ONCE: usize = 2;
 pub const NODE_CHECK_EXTRA: usize = 2;
 /// times a node that answered may be lost with the same clip before the clip fails
 const NODE_LOST_RETRIES: u32 = 3;
+
+/// write_telemetry's errors that say the encode itself is not as it must be (not a disk's, a
+/// cancel's or a changed file's)
+fn about_the_encode(code: &str) -> bool {
+    code.starts_with("INVALID_") || code.starts_with("UNSUPPORTED_") || ["FRAME_COUNT_MISMATCH", "CONTAINER_INVALID"].contains(&code)
+}
 /// look-ups in a row that do not list a node at all before it counts as removed
 const NODE_GONE_LOOKS: u32 = 5;
 

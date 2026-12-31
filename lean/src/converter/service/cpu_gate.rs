@@ -27,6 +27,9 @@ pub const OOM_RETRIES: u32 = 3;
 /// pixels of a camera other than the front one (1448x938), against the front's (2896x1876),
 /// as a share of an encode's memory (more than the pixels alone: buffers per thread stay)
 pub const SIDE_CAMERA_SHARE: f64 = 0.35;
+/// the most pixels a clip planned as another camera's has (1448x938); a larger one is planned as
+/// a front camera's
+pub const SIDE_PIXELS: u64 = 1448 * 938;
 
 /// The CPU encoders that are gated, by how their memory grows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

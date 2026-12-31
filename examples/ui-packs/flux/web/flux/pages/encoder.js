@@ -4,6 +4,7 @@ import '/web/vehicleEncoding.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
 import { resultText, errorWords } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
+import { tunedLine, tuneProgress } from '/web/speedTuner.js';
 import { autoWhy, checkedNow, keepWhy, pausedLine, freshPause } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import { fillServerClock } from '/web/serverClock.js';
@@ -699,8 +700,8 @@ export default {
         <p class="small muted">Encodes copies of a few sample clips at 1, 2, 4… at once and suggests the fastest setting. Originals are only read.</p>
         <div class="row-actions">${seg('bcodec', [['h265', 'H.265'], ['av1', 'AV1'], ['both', 'Both']], store.get('enc:bcodec', 'h265'), 'Benchmark codec')}
           ${b.running ? `<button class="btn danger" type="button" id="bench-cancel">${icon('stop')}Cancel</button>` : `<button class="btn" type="button" id="bench-run"${snap && ACTIVE.has(snap.state) ? ' disabled title="Not while a conversion runs"' : ''}>${icon('gauge')}Run benchmark</button>`}</div>
-        ${b.running ? `<div class="bench-prog">${meter(p?.total ? ((p.index || 0) / p.total) * 100 : 5, 'violet')}<span class="small mono">${esc(p ? `${p.device?.name ? `${p.device.name} · ` : ''}${p.codec ? `${String(p.codec).toUpperCase()} · ` : ''}${p.step}${p.level ? ` · ${p.level} at once` : ''}${p.total ? ` · ${p.index}/${p.total}` : ''}` : 'starting…')}</span></div>` : ''}
-        ${runs.map((r, i) => `<div class="bench-run"><b>${esc([r.device?.name || r.device?.id, String(r.codec || '').toUpperCase()].filter(Boolean).join(' · '))}</b> <span class="faint small">${esc(r.error ? errText({ code: r.error }) : `${r.encoder?.codec || ''}${r.encoder?.hardware ? ' (hardware)' : ''} · ${r.clips} sample clips`)}</span>
+        ${b.running ? `<div class="bench-prog">${meter(p?.total ? ((p.index || 0) / p.total) * 100 : 5, 'violet')}<span class="small mono">${esc(p ? `${p.device?.name ? `${p.device.name} · ` : ''}${p.codec ? `${String(p.codec).toUpperCase()} · ` : ''}${p.step === 'tune' ? tuneProgress(p) : `${p.step}${p.level ? ` · ${p.level} at once` : ''}${p.total ? ` · ${p.index}/${p.total}` : ''}`}` : 'starting…')}</span></div>` : ''}
+        ${runs.map((r, i) => `<div class="bench-run"><b>${esc([r.device?.name || r.device?.id, String(r.codec || '').toUpperCase()].filter(Boolean).join(' · '))}</b> <span class="faint small">${esc(r.error ? errText({ code: r.error }) : `${r.encoder?.codec || ''}${r.encoder?.hardware ? ' (hardware)' : ''} · ${r.clips} sample clips`)}</span>${tunedLine(r) ? `<p class="small muted">${esc(tunedLine(r))}</p>` : ''}
           ${(r.results || []).length ? `<div class="tscroll"><table class="dtable"><thead><tr><th>at once</th><th class="r">clips/min</th><th class="r">fps</th><th class="r">saved</th><th class="r">time</th><th></th></tr></thead><tbody>${r.results.map((x) => `<tr class="${r.best?.level === x.level ? 'best' : ''}"><td class="num">${x.level}</td><td class="r num">${num(x.filesPerMinute, 1)}</td><td class="r num">${num(x.fps, 0)}</td><td class="r num">${fin(x.savedPercent) ? pct(x.savedPercent, 1) : '—'}</td><td class="r num">${x.seconds}s</td><td>${x.ok ? (r.best?.level === x.level ? chip('best', 'green') : '') : chip(`${x.failed} failed`, 'red')}</td></tr>`).join('')}</tbody></table></div>` : ''}
           ${r.best ? `<button class="btn sm cyan" type="button" data-use-level="${i}">Use ${esc(r.best.level)} at once</button>` : ''}</div>`).join('')}`;
       wireSeg($('#enc-bench'), 'bcodec', (x) => store.set('enc:bcodec', x));

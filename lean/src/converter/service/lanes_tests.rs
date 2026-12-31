@@ -139,7 +139,7 @@ impl Tools for FakeTools {
     fn inspect_video(&self, s: &str, _c: &Arc<AtomicBool>) -> CResult<Inspected> {
         // (a clip that cannot be read fails as ffprobe says it, without the share's error)
         let bytes = fs::read(s).map_err(|_| CError::code("VIDEO_INSPECTION_FAILED"))?;
-        Ok(Inspected { codec: if bytes.starts_with(b"hevc") { "h265" } else { "h264" }.into(), duration_seconds: 2.0 })
+        Ok(Inspected { codec: if bytes.starts_with(b"hevc") { "h265" } else { "h264" }.into(), duration_seconds: 2.0, picture: (320, 240) })
     }
     fn read_timeline(&self, _s: &str, _c: &AtomicBool) -> CResult<Timeline> {
         Ok(self.timeline.clone().unwrap_or_else(sample_timeline))
@@ -209,6 +209,10 @@ if [ -e "$CTL/fail-if" ]; then
 fi
 printf 'fps=100\nprogress=end\n'
 [ "$code" = 0 ] && printf 'encoded' > "$last"
+if [ -e "$CTL/bad-if" ]; then
+  pat="$(cat "$CTL/bad-if")"
+  case "$*" in *"$pat"*) printf 'bad' > "$last" ;; esac
+fi
 touch "$CTL/done/$$"
 exit $code
 "#;
@@ -249,11 +253,13 @@ pub struct HarnessOptions {
     pub free_space: Option<u64>,
     pub clip_limit: Option<usize>,
     pub known_originals: Option<super::KnownOriginals>,
+    /// what the speed tuner found
+    pub tuned: Option<Arc<crate::converter::tune::Store>>,
 }
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, away: Default::default(), free_space: None, clip_limit: None, known_originals: None }
+        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, away: Default::default(), free_space: None, clip_limit: None, known_originals: None, tuned: None }
     }
 }
 
@@ -302,7 +308,7 @@ impl Harness {
         let dev3 = devices.clone();
         disc.fixed = Some(Arc::new(move || dev3.clone()));
         ro.discovery = Some(disc);
-        let (nodes, compare) = (o.nodes.clone(), o.compare.clone());
+        let (nodes, compare, tuned) = (o.nodes.clone(), o.compare.clone(), o.tuned.clone());
         if let Some(free) = o.free_space {
             ro.replacement_free_space = Some(Box::new(move |_| Ok(free)));
         }
@@ -314,6 +320,9 @@ impl Harness {
                 so.remote_nodes = Some(n);
             }
             so.compare_picture = compare;
+            if tuned.is_some() {
+                so.tuned = tuned;
+            }
             so.resolve_device = Some(Arc::new(move |id: &str| {
                 r2.lock().unwrap().push(id.to_string());
                 let mut d = dev2.iter().find(|d| d["id"] == id).cloned()?;
@@ -718,6 +727,52 @@ fn arc_decodes(fails: impl Fn(&Path) -> String) -> Vec<bool> {
     h.spawned().iter().map(on_gpu).collect()
 }
 
+/// Six clips at Constant quality Small on the Arc, with a setting the speed tuner found for it
+/// (of clips of picture size `picture`): each encode's arguments as one line. Those with `what`
+/// in them fail (file "fail-if"), or give a file that does not verify ("bad-if").
+fn tuned_runs(recipe: &str, picture: (u32, u32), (file, what): (&str, &str), level: &str) -> Vec<String> {
+    use crate::converter::tune::{key, Found, Setting, Store};
+    let dir = tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path().join("speed-tune.json"), Box::new(|()| Some("ffmpeg 8".into())), Box::new(|_| Some("Arc".into()))));
+    let found = Found { setting: Some(Setting { recipe: recipe.into(), q: 31, on_gpu: recipe == "vdenc" }), speedup: 2.0, size: 1.0, pictures: vec![picture], ..Default::default() };
+    store.keep(&key(Some(&id_of(arc())), "hevc_qsv", "small"), &found).unwrap();
+    let h = Harness::new(HarnessOptions { clips: 6, hold: false, verify_ok: true, tuned: Some(store), ..Default::default() });
+    if !what.is_empty() {
+        fs::write(h.ctl.join(file), what).unwrap();
+    }
+    let mut c = h.config(json!({ "profileId": "quality", "qualityLevel": level, "lanes": [{ "device": id_of(arc()), "concurrency": 1 }] }));
+    c.as_object_mut().unwrap().remove("bitrateKbps");
+    let id = h.service().start(&c).unwrap();
+    let done = h.finish_job(&id);
+    every_clip_encoded(&h, &done, 6);
+    h.spawned().iter().map(|s| s.args.join(" ")).collect()
+}
+
+#[test]
+fn a_setting_the_speed_tuner_found_is_used_and_given_up_where_it_fails() {
+    if !ok_ffmpeg() {
+        return;
+    }
+    let count = |runs: &[String], what: &str| runs.iter().filter(|r| r.contains(what)).count();
+    let (tuned, usual, mapped) = ("-low_power 1 -preset medium -q:v 31", "-global_quality 32", "-vf hwmap=derive_device=qsv,format=qsv");
+    let runs = tuned_runs("vdenc", (320, 240), ("", ""), "small");
+    assert_eq!((runs.len(), count(&runs, tuned), count(&runs, mapped), count(&runs, "-hwaccel_output_format vaapi")), (6, 6, 6, 6), "{runs:?}");
+    // clips of another picture size, and another quality level: as ever
+    for runs in [tuned_runs("vdenc", (2896, 1876), ("", ""), "small"), tuned_runs("vdenc", (320, 240), ("", ""), "high")] {
+        assert_eq!((runs.len(), count(&runs, tuned), count(&runs, mapped)), (6, 0, 0), "{runs:?}");
+    }
+    // a GPU it fails on, or whose files do not verify: three clips try it, each is encoded with
+    // the usual settings, and the clips after them do not try it
+    for file in ["fail-if", "bad-if"] {
+        let runs = tuned_runs("vdenc", (320, 240), (file, "-low_power 1"), "small");
+        assert_eq!((runs.len(), count(&runs, tuned), count(&runs, usual)), (9, 3, 6), "{file}: {runs:?}");
+        assert_eq!(count(&runs, "libx265"), 0, "the GPU still encodes them: {runs:?}");
+    }
+    // a decode that does not work is not the setting's fault: it is used with the next one
+    let runs = tuned_runs("veryfast", (320, 240), ("fail-if", "-hwaccel vaapi"), "small");
+    assert_eq!((runs.len(), count(&runs, "-preset veryfast"), count(&runs, "-hwaccel vaapi")), (9, 9, 3), "{runs:?}");
+}
+
 #[test]
 fn one_clip_the_gpu_cannot_decode_does_not_slow_the_clips_after_it() {
     if !ok_ffmpeg() {
@@ -971,7 +1026,6 @@ fn smallest_encodes_every_clip_with_libx265_here_never_on_its_gpu_lanes() {
         c.as_object_mut().unwrap().remove("bitrateKbps");
         c
     };
-    assert!(h.service().start(&smallest(json!({ "profileId": "smallest", "codec": "av1" }))).is_err(), "H.265 only");
     let id = h.service().start(&smallest(json!({ "profileId": "smallest", "concurrency": 2, "lanes": [{ "device": a, "concurrency": 1 }, { "device": u, "concurrency": 1 }] }))).unwrap();
     let done = h.finish_job(&id);
     assert_eq!(done["state"], "completed");
@@ -985,6 +1039,18 @@ fn smallest_encodes_every_clip_with_libx265_here_never_on_its_gpu_lanes() {
         assert_eq!(&s.args[at("-crf")..at("-crf") + 6], &["-crf", "27", "-maxrate", "9600", "-bufsize", "19200"]);
         assert!(!s.args.iter().any(|x| x == "-bf") && s.args.iter().any(|x| x == "+negative_cts_offsets"));
         assert_eq!(s.gpu, None, "{:?}", s.args);
+    }
+    // and in AV1 with libsvtav1, on the CPU as well
+    let h = Harness::new(HarnessOptions { clips: 2, hold: false, verify_ok: true, ..Default::default() });
+    let mut c = h.config(json!({ "profileId": "smallest", "codec": "av1", "lanes": [{ "device": id_of(arc()), "concurrency": 1 }] }));
+    c.as_object_mut().unwrap().remove("bitrateKbps");
+    let id = h.service().start(&c).unwrap();
+    h.finish_job(&id);
+    let spawned = h.spawned();
+    assert!(!spawned.is_empty());
+    for s in &spawned {
+        let at = s.args.iter().position(|x| x == "-c:v").unwrap();
+        assert_eq!((s.args[at + 1].as_str(), &s.gpu), ("libsvtav1", &None), "{:?}", s.args);
     }
 }
 

@@ -23,6 +23,7 @@ All optional; put them in `.env` next to `docker-compose.yml`.
 | `UPDATE_CHECK` | `on` | `off` = don't check for newer images |
 | `EXPORT_ENCODER` | `auto` | `cpu` = render exports on the CPU even when a GPU could |
 | `CPU_ENCODER_PRESET` | `medium` | `fast` or `faster` = quicker conversions on the CPU, a little less detail ([Encoder](encoder.md#gpu)) |
+| `CONVERTER_TUNED` | on | `off` = never use the quicker settings the speed tuner found ([Encoder](encoder.md)) |
 | `SCRUB_PREPARE_DAYS` | `2` | Days of the newest footage whose timeline previews are made ahead; `0` = only when opened |
 | `EXTRA_ROOTS` | | More container folders the converter may write to (`:`-separated) |
 | `SCAN_INTERVAL_MINUTES` | `15` | How often every vehicle is re-scanned |

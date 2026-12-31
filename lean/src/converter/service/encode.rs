@@ -161,6 +161,8 @@ pub struct EncodeRequest<'a> {
     /// Smallest (CPU only), and whether its clip keeps the original's frame order
     pub smallest: Option<super::super::planner::Smallest>,
     pub keep_order: bool,
+    /// what the speed tuner found for this device and quality level
+    pub tuned: Option<&'a super::super::tune::Setting>,
     /// the decode tier's arguments (None: CPU decode)
     pub decode: Option<&'a [String]>,
     /// the lane (chosen GPU) this clip runs on
@@ -262,6 +264,7 @@ impl Service {
             drop_frames: r.drop_frames,
             smallest: r.smallest,
             keep_order: r.smallest.is_some() && r.keep_order,
+            tuned: r.tuned,
             ..Default::default()
         })
         .map_err(|_| "encoder-start-failed")?;

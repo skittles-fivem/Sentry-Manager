@@ -607,10 +607,6 @@ pub fn validate_start_config(p: Option<&Value>, replacement: &str) -> R<Value> {
     if !PROFILE_IDS.contains(&profile) || !m["profileId"].is_string() {
         return fail("INVALID_PROFILE");
     }
-    // Smallest (CPU only) is an x265 setting: H.265 only
-    if profile == contracts::SMALLEST_PROFILE_ID && m["codec"] != "h265" {
-        return fail("INVALID_CODEC");
-    }
     if !m["networkMode"].as_str().is_some_and(|c| ["auto", "staging", "direct"].contains(&c)) {
         return fail("INVALID_NETWORK_MODE");
     }
@@ -1261,9 +1257,6 @@ impl Bridge {
             None | Some(Value::Null) => "balanced".to_string(),
             Some(v) => v.as_str().filter(|x| PROFILE_IDS.contains(x)).map(str::to_string).map_or_else(|| fail("INVALID_PROFILE"), Ok)?,
         };
-        if profile == contracts::SMALLEST_PROFILE_ID && codecs.iter().any(|c| c != "h265") {
-            return fail("INVALID_CODEC");
-        }
         let bitrate_ok = m.get("bitrateKbps").and_then(super::jobstore::normalize::safe_int_of).is_some_and(|b| (contracts::CUSTOM_BITRATE_KBPS_MIN..=contracts::CUSTOM_BITRATE_KBPS_MAX).contains(&b));
         if if profile == "custom" { !bitrate_ok } else { m.contains_key("bitrateKbps") } {
             return fail("INVALID_BITRATE");
@@ -1638,6 +1631,12 @@ mod tests {
         bridge.set_extras(Extras { devices: Some(Arc::new(|| Ok(json!({ "devices": [{ "id": "pci:0000:01:00.0", "kind": "dri", "name": "Old GPU", "encoders": { "h265": null, "av1": null } }] })))), auto: None, benchmark: None });
         let mut differences = vec![];
         for (n, r) in requests.as_array().unwrap().iter().enumerate() {
+            // (Node refused Smallest in AV1; it is encoded with SVT-AV1 now)
+            let smallest_in_av1 = r["payload"]["codec"] == "av1" && r["payload"]["profileId"] == "smallest";
+            if smallest_in_av1 && theirs[n]["error"]["code"] == "INVALID_CODEC" {
+                assert!(validate_start_config(r.get("payload"), "available").is_ok(), "{r}");
+                continue;
+            }
             let mine = bridge.invoke(r["name"].as_str().unwrap(), r.get("payload").cloned(), None);
             if mine != theirs[n] {
                 differences.push(format!("{n} {} {}: node {} rust {}", r["name"], r.get("payload").map(|p| p.to_string()).unwrap_or_default().chars().take(160).collect::<String>(), theirs[n], mine));

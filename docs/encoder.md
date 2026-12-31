@@ -138,10 +138,31 @@ the vehicles, with *Remove*.
   driving footage; parked footage stays about 95% smaller. Clips converted
   before this keep their keyframes: they play the same, seek a little
   slower, and their previews change less often.
-- **Smallest (CPU only)** (H.265 only) encodes with libx265 on this server's
-  CPU at a constant quality (CRF 27, `veryfast`), with B-frames, which the
+- **The speed tuner** finds the quickest settings for each of your GPUs. With
+  *Constant quality* picked, **Benchmark** first tries a few faster encoder
+  settings on up to three of your clips (20 seconds of each on a GPU, 8 on the
+  CPU): faster NVENC presets, Intel's fixed-function encoder and frames that
+  stay on an Intel GPU, faster CPU presets. Each one's quality number is moved
+  until its pictures measure as good as today's against the original (SSIM and
+  XPSNR, clip by clip). It is kept only if it is then at least 1.1 times as
+  fast and at most 5% bigger, and measures so a second time. If nothing is,
+  everything stays as it is. What it finds is saved per GPU, codec and quality level
+  (`/data/converter-index/speed-tune.json`) and used by every later conversion
+  at that level, for clips of a picture size it measured (a benchmark of another
+  car's clips leaves the other sizes as they are). A clip that fails or
+  does not verify with it is encoded again with the usual settings, and after
+  three such clips in a row the setting is left out until a restart. Run the
+  benchmark again after a new GPU or an update that brings a new ffmpeg (until
+  then the usual settings are used). It can take much longer than the rest of
+  the benchmark. `CONVERTER_TUNED=off` turns it off. It
+  measures this server's own GPUs and CPU, not nodes.
+- **Smallest (CPU only)** encodes on this server's CPU at a constant quality.
+  In H.265: libx265 (CRF 27, `veryfast`), with B-frames, which the
   other profiles leave out, and peaks capped at 60% of each clip's own
-  bitrate. On ten Tesla clips it came out at 38% of the originals' size
+  bitrate. In AV1: SVT-AV1 (CRF 36, preset 9) with the same cap. On five
+  10-second night clips of an HW3 car (4 CPUs) AV1 took 60 to 70% less time
+  per clip than H.265 for about the same size and the same or better measured picture
+  quality (VMAF, SSIM). On ten Tesla clips the H.265 one came out at 38% of the originals' size
   (*Constant quality* Small: 41%) at about the same picture quality, and
   took less time on the same CPU. Every frame keeps its original time
   (checked when the clip is verified). GPUs and nodes are not used for it
@@ -219,7 +240,8 @@ two would. So the server runs at most as many CPU encodes at once as fit:
   what one encode takes: an estimate (AV1: about 1.75 GB plus 0.085 GB per
   online CPU for a front camera, measured 2.06 GB at 4 CPUs and about 4.5 GB
   at 32; x265: about 1.1 GB plus 6 MB per CPU; a side camera about a third
-  of that), or the most an encode of that kind has used on this server so
+  of that; a clip counts as a front camera's by its picture, so an HW3 car's
+  1280x960 front clips count as side ones), or the most an encode of that kind has used on this server so
   far, whichever is more. Each CPU encode also gets at least 2 of the CPUs
   the container may use. The limit is never below 1, and *Clips at once*
   stays the upper bound: it is only ever fewer. With 15 GB and 32 threads
@@ -240,9 +262,9 @@ two would. So the server runs at most as many CPU encodes at once as fit:
   setting.
 - **Where it shows.** Under *Clips at once* (the Encoder, *Encoding per
   vehicle*, and each example interface), when fewer run than set: "AV1 on the
-  CPU: at most 2 front-camera clips at once on this server (each uses about
-  4.5 GB of its 15 GB memory with 32 CPUs; other cameras' clips use less, so
-  more of them run)." The `devices` answer carries it as `cpuLimits`
+  CPU: at most 2 large (HW4) front-camera clips at once on this server (each
+  uses about 4.5 GB of its 15 GB memory with 32 CPUs; smaller clips, from
+  other cameras and HW3 cars, use less, so more of them run)." The `devices` answer carries it as `cpuLimits`
   (per codec: `atOnce`, `reason` memory, cpus, after-out-of-memory or none,
   `perEncodeBytes`, `memoryBytes`, `cpus`, `usableCpus`), and the job's live
   progress has `waitingForMemory` while clips wait for memory.

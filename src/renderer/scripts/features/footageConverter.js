@@ -23,7 +23,7 @@ const COMPARED_VERIFY_MODES = ['quick', 'full'];
 const CODEC_LABELS = { h265: 'H.265', av1: 'AV1' };
 // The benchmark dialog's introduction with several GPUs (encoder.html has the
 // one-GPU text)
-const BENCHMARK_INTRO_LANES = 'Runs real conversions — telemetry, verification and saving — on copies of up to 8 clips from your source folder on each GPU in turn, with H.265 and then AV1 (when that GPU can encode it), at 1–8 parallel conversions with the compression selected above, then repeats each GPU\'s fastest setting with each verification mode (Quick, Full). Each GPU is tested alone, so its results are its own. Your footage is only read; results go to a temporary folder. Takes several minutes for each GPU; close other heavy apps for accurate results.';
+const BENCHMARK_INTRO_LANES = 'Runs real conversions — telemetry, verification and saving — on copies of up to 8 clips from your source folder on each GPU in turn, with H.265 and then AV1 (when that GPU can encode it), at 1–8 parallel conversions with the compression selected above, then repeats each GPU\'s fastest setting with each verification mode (Quick, Full). Each GPU is tested alone, so its results are its own. Your footage is only read; results go to a temporary folder. With Constant quality it first looks for quicker settings on each GPU (or the CPU), which can take much longer; what it finds is used by later conversions at that quality level. Takes several minutes for each GPU; close other heavy apps for accurate results.';
 
 const PAUSED_STATES = new Set(['paused', 'paused_network']);
 
@@ -389,7 +389,7 @@ function withNodeCounts(ui, lanes, devices, { missing = false, storage } = {}) {
 // tools/cpuLimits.test.js keeps them the same.
 const CPU_LIMIT_NAMES = { av1: 'AV1', h265: 'H.265' };
 function cpuLimitLine(answer, run = {}, message = (_key, fallback, params) => String(fallback).replace(/\{(\w+)\}/g, (match, name) => params?.[name] ?? match)) {
-    const key = run.profileId === 'smallest' || run.codec !== 'av1' ? 'h265' : 'av1';
+    const key = run.codec === 'av1' ? 'av1' : 'h265';
     const limit = answer?.cpuLimits?.[key];
     if (!limit || !Number.isSafeInteger(limit.atOnce) || limit.atOnce < 1 || limit.reason === 'none') return '';
     let setting;
@@ -409,10 +409,10 @@ function cpuLimitLine(answer, run = {}, message = (_key, fallback, params) => St
     };
     // (the server counts front-camera clips: another camera's clip counts less)
     const params = { codec: CPU_LIMIT_NAMES[key], count: limit.atOnce, clips: limit.atOnce === 1 ? 'clip' : 'clips', each: gb(limit.perEncodeBytes), memory: gb(limit.memoryBytes), cpus: limit.cpus, usable: limit.usableCpus || limit.cpus };
-    if (limit.reason === 'memory') return message('cpuLimitMemory', '{codec} on the CPU: at most {count} front-camera {clips} at once on this server (each uses about {each} of its {memory} memory with {cpus} CPUs; other cameras\' clips use less, so more of them run).', params);
-    if (limit.reason === 'after-out-of-memory') return message('cpuLimitAfterOom', '{codec} on the CPU: at most {count} front-camera {clips} at once on this server: an encode ran out of memory, so fewer run until the server restarts.', params);
-    if (limit.reason === 'cpus') return message('cpuLimitCpus', '{codec} on the CPU: at most {count} front-camera {clips} at once on this server, so each gets at least 2 of its {usable} CPUs.', params);
-    return message('cpuLimitOther', '{codec} on the CPU: at most {count} front-camera {clips} at once on this server.', params);
+    if (limit.reason === 'memory') return message('cpuLimitMemory', '{codec} on the CPU: at most {count} large (HW4) front-camera {clips} at once on this server (each uses about {each} of its {memory} memory with {cpus} CPUs; smaller clips, from other cameras and HW3 cars, use less, so more of them run).', params);
+    if (limit.reason === 'after-out-of-memory') return message('cpuLimitAfterOom', '{codec} on the CPU: at most {count} large (HW4) front-camera {clips} at once on this server: an encode ran out of memory, so fewer run until the server restarts.', params);
+    if (limit.reason === 'cpus') return message('cpuLimitCpus', '{codec} on the CPU: at most {count} large (HW4) front-camera {clips} at once on this server, so each gets at least 2 of its {usable} CPUs.', params);
+    return message('cpuLimitOther', '{codec} on the CPU: at most {count} large (HW4) front-camera {clips} at once on this server.', params);
 }
 
 // What a replace job did with leftover files of an earlier replace
@@ -788,12 +788,6 @@ function createFootageConverterController(options = {}) {
         setHidden(elements.keepOffTargetRow, NO_TARGET.includes(selectedProfile()));
         // ...and only they have "Always convert, even if larger"
         setHidden(elements.keepLargerRow, !NO_TARGET.includes(selectedProfile()));
-        // Smallest (CPU only) is an x265 setting: H.265 only
-        const smallest = selectedProfile() === 'smallest';
-        for (const input of elements.codecOptions || []) {
-            if (input?.dataset?.converterCodec === 'av1') input.disabled = smallest;
-        }
-        if (smallest && selectedCodec() !== 'h265') selectCodec('h265');
         updateRowsShown();
     }
 
@@ -1820,6 +1814,18 @@ function createFootageConverterController(options = {}) {
         const add = (line) => lines.push(deviceName ? message('benchmarkDeviceLine', '{device} · {line}', { device: deviceName, line }) : line);
         for (const run of runs) {
             const codec = CODEC_LABELS[run.codec] || run.codec;
+            // what the speed tuner found for this device (Constant quality only)
+            if (run.tuned?.faster === true && Number.isFinite(run.tuned.speedup)) {
+                const change = Number(run.tuned.sizeChangePercent) || 0;
+                add(message('benchmarkTuned', '{codec}: found settings {times}× as fast at the same measured picture quality ({size} size); conversions at this quality level now use them',
+                    { codec, times: run.tuned.speedup, size: `${change > 0 ? '+' : ''}${change}%` }));
+            } else if (run.tuned?.error) {
+                add(message('benchmarkTuneFailed', '{codec}: the search for quicker settings did not finish, so the usual settings stay', { codec }));
+            } else if (run.tuned && !(run.tuned.tried > 1)) {
+                add(message('benchmarkTuneNone', '{codec}: none of the quicker settings works on this device, so the usual ones stay', { codec }));
+            } else if (run.tuned) {
+                add(message('benchmarkNotTuned', '{codec}: the usual settings are already the quickest that keep the picture quality and the size', { codec }));
+            }
             if (run.error === 'UNSUPPORTED') {
                 add(deviceName
                     ? message('benchmarkDeviceCodecUnsupported', "{codec}: this GPU can't encode it, so it was not tested", { codec })
@@ -2000,7 +2006,7 @@ function createFootageConverterController(options = {}) {
             const bitrateKbps = profileId === 'custom' ? customBitrateKbps() : undefined;
             if (profileId === 'custom' && bitrateKbps === null) throw apiError('BITRATE_INVALID');
             const request = {
-                codecs: profileId === 'smallest' ? ['h265'] : ['h265', 'av1'],
+                codecs: ['h265', 'av1'],
                 verifyMode: selectedVerifyMode(),
                 profileId,
                 ...profileSettings(profileId),
@@ -2011,6 +2017,9 @@ function createFootageConverterController(options = {}) {
                 if (progress?.step === 'copy') {
                     text = message('benchmarkCopying', 'Copying sample clip {index} of {total}…',
                         { index: progress.index, total: progress.total });
+                } else if (progress?.step === 'tune') {
+                    text = message('benchmarkTuning', '{codec}: looking for the quickest settings that keep the picture quality… ({index} of {total})',
+                        { codec: CODEC_LABELS[progress.codec] || progress.codec || '', index: progress.index, total: progress.total });
                 } else if (progress?.step === 'verify') {
                     text = message('benchmarkVerifyProgress',
                         '{codec}: timing verification {mode} at {count} at once… ({index} of {total})',

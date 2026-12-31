@@ -79,6 +79,17 @@ fn quality_value(table: &str, level: &str) -> &'static str {
     }
 }
 
+/// The number an encoder gets for a quality level (quality_rate_args): where the speed tuner starts
+pub fn quality_number(codec: &str, encoder: &str, level: &str) -> i64 {
+    let table = match encoder {
+        "libx265" => "x265",
+        "libsvtav1" | "libaom-av1" => "av1crf",
+        e if codec == "av1" && (e.ends_with("_amf") || e.ends_with("_vaapi")) => "hw255",
+        _ => "hw51",
+    };
+    quality_value(table, level).parse().unwrap_or(1)
+}
+
 fn v(a: &[&str]) -> Vec<String> {
     a.iter().map(|s| s.to_string()).collect()
 }
@@ -303,8 +314,13 @@ pub fn default_x265_pools(platform: &str, cpus: usize) -> usize {
     if platform == "linux" { cpus } else { 0 }
 }
 
-/// The Smallest (CPU only) profile: libx265 veryfast at CRF 27 with B-frames,
-/// peaks capped at maxrate bit/s (None: no cap)
+/// Smallest (CPU only) in AV1: SVT-AV1's preset and CRF. On night clips of an HW3 car
+/// (ffmpeg 8.1.4, SVT-AV1 4.3.1, 4 CPUs) the same size and picture quality as the H.265
+/// one in about a third of its time.
+pub const SMALLEST_AV1: (&str, &str) = ("9", "36");
+
+/// The Smallest (CPU only) profile: libx265 veryfast at CRF 27 with B-frames, or
+/// SVT-AV1 (SMALLEST_AV1), peaks capped at maxrate bit/s (None: no cap)
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Smallest {
     pub maxrate: Option<u64>,
@@ -321,7 +337,7 @@ pub struct EncodeArgs<'a> {
     pub device: Option<&'a Device>,
     pub hold_frames: i64,
     pub cpu_preset: Option<&'a str>,
-    /// Smallest (CPU only): CRF 27, or a retry's bitrate under the original's
+    /// Smallest (CPU only): its CRF, or a retry's bitrate under the original's
     pub smallest: Option<Smallest>,
     /// a clip given back the original's own timing (lead-in frames or
     /// samples no decoder outputs) is encoded without reordering
@@ -331,7 +347,13 @@ pub struct EncodeArgs<'a> {
     /// pictures left out, as the decoder shows them (lead_in::filtered_frames:
     /// the original's zero-length frames), in order
     pub drop_frames: &'a [usize],
+    /// what the speed tuner found for this device, in place of the quality level's own
+    /// arguments (tune::Setting; only with a quality level)
+    pub tuned: Option<&'a super::tune::Setting>,
 }
+
+/// The frames of a VA-API decode handed to QSV on the GPU, instead of through memory
+const VAAPI_TO_QSV: &str = "hwmap=derive_device=qsv,format=qsv";
 
 /// buildEncodeArgs (cpuPreset defaults to CPU_ENCODER_PRESET, as in Node)
 pub fn build_encode_args(a: &EncodeArgs) -> Result<Vec<String>, String> {
@@ -339,8 +361,8 @@ pub fn build_encode_args(a: &EncodeArgs) -> Result<Vec<String>, String> {
     let (x265, svt, aom) = cpu_preset(a.cpu_preset.or(from_env.as_deref()));
     require_family(a.codec)?;
     if let Some(s) = a.smallest {
-        if a.codec != "h265" || a.encoder != "libx265" || a.quality.is_some() {
-            return Err("Smallest (CPU only) is libx265 without a quality level".into());
+        if !matches!((a.codec, a.encoder), ("h265", "libx265") | ("av1", "libsvtav1")) || a.quality.is_some() {
+            return Err("Smallest (CPU only) is libx265 or libsvtav1 without a quality level".into());
         }
         if s.maxrate.is_some_and(|m| m == 0 || m > 9_007_199_254_740_991) {
             return Err("maxrate must be a positive safe integer or null".into());
@@ -377,6 +399,9 @@ pub fn build_encode_args(a: &EncodeArgs) -> Result<Vec<String>, String> {
     }
     let mut args: Vec<String> = Vec::new();
     let enc = a.encoder;
+    let tuned = a.tuned.filter(|_| a.quality.is_some());
+    let recipe_preset = tuned.and_then(|t| super::tune::recipe_preset(enc, t));
+    let from_vaapi = a.hw_frames && enc.ends_with("_qsv") && tuned.is_some_and(|t| t.on_gpu);
     if enc.ends_with("_vaapi") && !a.hw_frames {
         let node = match a.device {
             Some(d) => device_node(d)?,
@@ -388,11 +413,13 @@ pub fn build_encode_args(a: &EncodeArgs) -> Result<Vec<String>, String> {
         let mut chain = hold.clone();
         chain.push("format=nv12,hwupload".into());
         args.extend(["-vaapi_device".into(), node, "-vf".into(), chain.join(",")]);
+    } else if from_vaapi {
+        args.extend(["-vf".into(), VAAPI_TO_QSV.into()]);
     } else if !hold.is_empty() {
         args.extend(["-vf".into(), hold.join(",")]);
     }
     if let Some(d) = a.device {
-        if enc.ends_with("_qsv") {
+        if enc.ends_with("_qsv") && !from_vaapi {
             args.extend(["-init_hw_device".into(), format!("qsv=qsvenc:hw_any,child_device={}", device_node(d)?)]);
         }
     }
@@ -404,13 +431,16 @@ pub fn build_encode_args(a: &EncodeArgs) -> Result<Vec<String>, String> {
     }
     match (a.smallest, a.quality, a.bitrate) {
         (Some(s), _, None) => {
-            args.extend(v(&["-crf", "27"]));
+            args.extend(v(&["-crf", if enc == "libsvtav1" { SMALLEST_AV1.1 } else { "27" }]));
             if let Some(m) = s.maxrate {
                 args.extend(["-maxrate".into(), m.to_string(), "-bufsize".into(), (2 * m).to_string()]);
             }
         }
         (Some(_), _, Some(b)) => args.extend(bitrate_args(enc, b)),
-        (None, Some(q), _) => args.extend(quality_rate_args(a.codec, enc, q)?),
+        (None, Some(q), _) => args.extend(match tuned.filter(|t| !t.recipe.is_empty()) {
+            Some(t) => super::tune::recipe_args(enc, &t.recipe, t.q).ok_or("Unknown tuned setting")?,
+            None => quality_rate_args(a.codec, enc, q)?,
+        }),
         (None, None, b) => args.extend(bitrate_args(enc, b.unwrap())),
     }
     if a.hw_frames {
@@ -433,14 +463,14 @@ pub fn build_encode_args(a: &EncodeArgs) -> Result<Vec<String>, String> {
         args.extend(v(&["-svtav1-params", "keyint=2s"]));
     }
     if enc == "libx265" {
-        args.extend(["-preset".into(), (if a.smallest.is_some() { "veryfast" } else { x265 }).into()]);
+        args.extend(["-preset".into(), (if a.smallest.is_some() { "veryfast" } else { recipe_preset.unwrap_or(x265) }).into()]);
         let pools = a.x265_pools.unwrap_or_else(|| default_x265_pools(std::env::consts::OS, usable_cpus(&read_trimmed)));
         if pools > 0 {
             args.extend(["-x265-params".into(), format!("pools={pools}")]);
         }
     }
     if enc == "libsvtav1" {
-        args.extend(["-preset".into(), svt.into()]);
+        args.extend(["-preset".into(), (if a.smallest.is_some() { SMALLEST_AV1.0 } else { recipe_preset.unwrap_or(svt) }).into()]);
     }
     if enc == "libaom-av1" {
         args.extend(["-cpu-used".into(), aom.into(), "-row-mt".into(), "1".into()]);
@@ -448,13 +478,15 @@ pub fn build_encode_args(a: &EncodeArgs) -> Result<Vec<String>, String> {
     // B-frames only for Smallest (CPU only): shown at the original's own times
     // (its time base), with composition offsets that may be negative (ctts
     // version 1) and no edit list
-    let reorder = a.smallest.is_some() && !a.keep_order;
+    // (SVT-AV1 stores its frames in the order they are shown: only the time base)
+    let reorder = a.smallest.is_some() && a.codec == "h265" && !a.keep_order;
+    let own_times = reorder || (a.smallest.is_some() && a.codec == "av1" && !a.keep_order);
     if a.codec == "h265" && !reorder {
         args.extend(v(&["-bf", "0"]));
     }
     args.extend(["-tag:v".into(), (if a.codec == "h265" { "hvc1" } else { "av01" }).into()]);
     args.extend(v(&["-fps_mode", "passthrough"]));
-    if reorder {
+    if own_times {
         args.extend(v(&["-enc_time_base", "demux"]));
     }
     args.extend(v(&["-start_at_zero"]));
@@ -523,6 +555,14 @@ pub fn decode_accel_args(encoder: &str, platform: &str, vaapi_device: Option<&st
         }
     }
     Ok(None)
+}
+
+/// The decode of an Intel QSV encode whose frames stay on the GPU: VA-API decode (ffmpeg's own
+/// H.264 parser, as in the tier through memory), its frames mapped to QSV (VAAPI_TO_QSV). Used
+/// only where the speed tuner has compared its pictures on that GPU (tune::Setting::on_gpu).
+pub fn qsv_on_gpu_decode(device: Option<&Device>) -> Result<Vec<String>, String> {
+    let node = match device { Some(d) => device_node(d)?, None => "/dev/dri/renderD128".to_string() };
+    Ok(vec!["-hwaccel".into(), "vaapi".into(), "-hwaccel_device".into(), node, "-hwaccel_output_format".into(), "vaapi".into()])
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -964,6 +1004,26 @@ mod tests {
         assert_eq!(decide_size_retry(0, Some("not-smaller"), "h265", "libx265", 1e6, 2.0, 1.0).unwrap(), (false, None));
     }
 
+    #[test]
+    fn smallest_in_av1() {
+        let args = |maxrate, bitrate, keep_order| build_encode_args(&EncodeArgs { codec: "av1", encoder: "libsvtav1", bitrate, smallest: Some(Smallest { maxrate }), keep_order, cpu_preset: Some("faster"), ..Default::default() });
+        let a = args(Some(3_000_000), None, false).unwrap();
+        let after = |a: &[String], k: &str| a.iter().position(|x| x == k).map(|i| a[i + 1].clone()).unwrap_or_default();
+        assert_eq!(["-crf", "-preset", "-maxrate", "-bufsize", "-tag:v"].map(|k| after(&a, k)), ["36", "9", "3000000", "6000000", "av01"]);
+        // (its frames are stored as shown: nothing to put back in order)
+        assert!(!a.iter().any(|x| x == "-movflags"));
+        // at the original's own times
+        assert_eq!(after(&a, "-enc_time_base"), "demux");
+        assert!(!args(Some(3_000_000), None, true).unwrap().iter().any(|x| x == "-enc_time_base"));
+        // a clip that did not get smaller: the bitrate given
+        let b = args(Some(3_000_000), Some(2_000_000.0), false).unwrap();
+        assert_eq!((after(&b, "-b:v").as_str(), after(&b, "-crf").as_str()), ("2000000", ""));
+        assert!(args(Some(0), None, false).is_err());
+        for (codec, encoder) in [("av1", "av1_nvenc"), ("av1", "libaom-av1"), ("h265", "hevc_nvenc")] {
+            assert!(build_encode_args(&EncodeArgs { codec, encoder, smallest: Some(Smallest::default()), ..Default::default() }).is_err(), "{encoder}");
+        }
+    }
+
     /// Every encoder, quality, device, hold and zero-copy choice against
     /// buildEncodeArgs / decodeAccelArgs of the Node planner
     /// (src/main/converter/encoderPlanner.js, removed), frozen in
@@ -981,7 +1041,7 @@ mod tests {
                         for hw in [false, true] {
                             for hold in [0, 5] {
                                 for preset in ["", "fast", "faster"] {
-                                    let r = build_encode_args(&EncodeArgs { codec, encoder: enc, bitrate: Some(1_234_567.5), quality: q, device: d, hw_frames: hw, hold_frames: hold, cpu_preset: Some(preset), vaapi_device: None, smallest: None, keep_order: false, x265_pools: None, drop_frames: &[] });
+                                    let r = build_encode_args(&EncodeArgs { codec, encoder: enc, bitrate: Some(1_234_567.5), quality: q, device: d, hw_frames: hw, hold_frames: hold, cpu_preset: Some(preset), vaapi_device: None, smallest: None, keep_order: false, x265_pools: None, drop_frames: &[], tuned: None });
                                     mine.push(r.map(|a| json!(a)).unwrap_or(json!("error")));
                                 }
                             }
@@ -1007,6 +1067,11 @@ mod tests {
                     for keep_order in [false, true] {
                         for hold in [0, 5] {
                             for preset in ["", "faster"] {
+                                // (Node had no Smallest in AV1: smallest_in_av1 checks it)
+                                if codec == "av1" {
+                                    mine.push(json!("error"));
+                                    continue;
+                                }
                                 let r = build_encode_args(&EncodeArgs { codec, encoder: enc, bitrate, quality: q, hold_frames: hold, cpu_preset: Some(preset), smallest: Some(Smallest { maxrate }), keep_order, ..Default::default() });
                                 mine.push(r.map(|a| json!(a)).unwrap_or(json!("error")));
                             }

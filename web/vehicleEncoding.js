@@ -53,7 +53,7 @@
       const mbps = Number(config.bitrateKbps) / 1000;
       return short ? `${mbps} Mbps` : `Custom bitrate: ${mbps} Mbps`;
     }
-    if (config.profileId === 'smallest') return short ? 'Smallest (CPU only)' : 'Smallest (CPU only): x265 with B-frames, peaks at 60% of the original (size varies by scene)';
+    if (config.profileId === 'smallest') return short ? 'Smallest (CPU only)' : 'Smallest (CPU only): peaks at 60% of the original (size varies by scene)';
     if (config.profileId === 'quality') {
       const level = (label(QUALITY_LEVELS, config.qualityLevel) || 'Balanced').split(' — ')[0];
       return short ? `Quality ${level}` : `Quality level: ${level} (size varies by scene)`;
@@ -391,8 +391,8 @@
               ${SIZE_PROFILES.map(([id, t, p]) => `<option value="${id}"${sizeValue === id ? ' selected' : ''}>${t} — about ${p}% smaller</option>`).join('')}
               <option value="quality"${sizeValue === 'quality' ? ' selected' : ''}>Quality level — size varies by scene</option>
               <option value="custom"${sizeValue === 'custom' ? ' selected' : ''}>Custom bitrate</option>
-              <option value="smallest"${sizeValue === 'smallest' ? ' selected' : ''}>Smallest (CPU only): x265 with B-frames, H.265 only</option></select></label>
-            <p class="${k.muted} ve-field" data-ve-show="smallest"${sizeValue === 'smallest' ? '' : ' hidden'} style="margin:0">On this server's CPU only (GPUs and nodes are not used): constant quality with B-frames, peaks capped at 60% of each clip's own bitrate.</p>
+              <option value="smallest"${sizeValue === 'smallest' ? ' selected' : ''}>Smallest (CPU only): H.265 or AV1</option></select></label>
+            <p class="${k.muted} ve-field" data-ve-show="smallest"${sizeValue === 'smallest' ? '' : ' hidden'} style="margin:0">On this server's CPU only (GPUs and nodes are not used): constant quality, peaks capped at 60% of each clip's own bitrate. In tests on night clips AV1 took 60 to 70% less time per clip than H.265, for about the same size and quality.</p>
             <label class="${k.field} ve-field" data-ve-show="quality"${sizeValue === 'quality' ? '' : ' hidden'}><span>Quality level</span><select class="${k.input}" name="qualityLevel">${QUALITY_LEVELS.map(([id, t]) => `<option value="${id}"${(c.qualityLevel || 'balanced') === id ? ' selected' : ''}>${esc(t)}</option>`).join('')}</select></label>
             <label class="${k.field} ve-field" data-ve-show="custom"${sizeValue === 'custom' ? '' : ' hidden'}><span>Bitrate (Mbps)</span><input class="${k.input}" type="number" name="bitrate" min="0.25" max="100" step="0.25" inputmode="decimal" value="${c.bitrateKbps ? c.bitrateKbps / 1000 : 8}"></label>
             <label class="${k.check}" data-ve-show="target"${hasTarget(c) ? '' : ' hidden'}><input type="checkbox" name="keepOffTarget"${c.keepOffTarget === true ? ' checked' : ''}> Keep clips that miss the size target (otherwise the original stays)</label>
@@ -520,9 +520,6 @@
       show('count', !lanes || profile === 'smallest');
       show('target', !NO_TARGET.includes(profile));
       show('notarget', NO_TARGET.includes(profile));
-      // Smallest (CPU only) is an x265 setting: H.265 only
-      form.querySelectorAll('input[name="codec"][value="av1"]').forEach((x) => { x.disabled = profile === 'smallest'; });
-      if (profile === 'smallest') form.querySelectorAll('input[name="codec"][value="h265"]').forEach((x) => { x.checked = true; });
       // fewer CPU encodes at once here than set, and why
       const note = form.querySelector('[data-ve-cpulimit]');
       if (note) {

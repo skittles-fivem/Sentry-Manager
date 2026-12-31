@@ -6,6 +6,7 @@ import '/web/vehicleEncoding.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
 import { resultText } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
+import { tunedLine, tuneProgress } from '/web/speedTuner.js';
 import { autoWhy, checkedNow, pausedLine, freshPause } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import { fillServerClock } from '/web/serverClock.js';
@@ -302,7 +303,7 @@ async function overview(ctx) {
         <label class="field" data-hours${win === 'hours' ? '' : ' hidden'}><span>Until</span><select class="input" name="end">${hours.map((h) => `<option value="${h}"${(s.window?.endHour ?? 6) === h ? ' selected' : ''}>${hourName(h)}</option>`).join('')}</select></label>
         <div class="full" data-hours${win === 'hours' ? '' : ' hidden'}><p class="muted small" data-server-clock hidden></p></div>
         <label class="check full" data-window${win === 'any' ? ' hidden' : ''}><input type="checkbox" name="hold"${s.holdManual ? ' checked' : ''}> <span>Pause conversions I start myself outside these times too</span></label>
-        <label class="field"><span>Format</span><select class="input" name="codec"><option value="h265"${ch.codec === 'h265' ? ' selected' : ''}>H.265 (plays on most newer devices)</option><option value="av1"${ch.codec === 'av1' ? ' selected' : ''}>AV1 (smallest, slower)</option></select></label>
+        <label class="field"><span>Format</span><select class="input" name="codec"><option value="h265"${ch.codec === 'h265' ? ' selected' : ''}>H.265 (plays on most newer devices)</option><option value="av1"${ch.codec === 'av1' ? ' selected' : ''}>AV1 (needs newer players)</option></select></label>
         <label class="field"><span>How much smaller</span><select class="input" name="profile">${profiles.map((p) => `<option value="${p}"${ch.profile === p ? ' selected' : ''}>${esc(profileWord(p))}</option>`).join('')}</select></label>
         <label class="field" data-quality${ch.profile === 'quality' ? '' : ' hidden'}><span>Quality level</span><select class="input" name="quality">${Object.entries(QUALITY_WORD).map(([q, t]) => `<option value="${q}"${ch.quality === q ? ' selected' : ''}>${t}</option>`).join('')}</select></label>
         <label class="field"><span>Check each copy</span><select class="input" name="verify">${verifies.map(([k, t]) => `<option value="${k}"${ch.verify === k ? ' selected' : ''}>${t}</option>`).join('')}</select></label>
@@ -451,7 +452,6 @@ async function overview(ctx) {
     if (!groups.length) return toast('Pick at least one kind of footage.', { kind: 'bad' });
     const mine = auto.settings.configs.find((c) => c.sourceRoot === footageOf(v) || vehicleForRoot(c.sourceRoot)?.id === v.id);
     const ch = { mode: f.get('mode') === 'replace' && canReplace() ? 'replace' : 'separate', codec: f.get('codec'), profile: f.get('profile'), quality: f.get('quality') || mine?.qualityLevel || 'balanced', keepOffTarget: f.get('offtarget') === 'on', keepLarger: f.get('keeplarger') === 'on', groups, verify: f.get('verify') || (mine ? mine.verifyMode || 'full' : 'quick'), destination: '' };
-    if (ch.profile === 'smallest' && ch.codec !== 'h265') return toast('Smallest (CPU only) makes H.265 only. Pick H.265 or another size.', { kind: 'bad' });
     // what the form does not show of a vehicle's own settings (folder, devices, order, bitrate) stays as it is
     const changed = () => {
       const { nodesOff, profileId, bitrateKbps, qualityLevel, keepOffTarget, keepLarger, ...own } = mine;
@@ -742,10 +742,16 @@ async function speedTest(ctx) {
   let result = null;
   let error = null;
   const v = () => vehicle();
+  // Constant quality when that is the choice (the test then looks for quicker settings too)
+  const size = () => {
+    const ch = lastChoices();
+    return ch.profile === 'quality' ? { profileId: 'quality', qualityLevel: ch.quality } : { profileId: 'balanced' };
+  };
   const levelRows = (run) => {
-    if (run.error) return `<p class="muted">${esc(run.error === 'UNSUPPORTED' ? `This server can’t encode ${CODEC_WORD[run.codec]}.` : describe({ code: run.error }))}</p>`;
+    const found = tunedLine(run) ? `<p class="muted small">${esc(tunedLine(run))}</p>` : '';
+    if (run.error) return `${found}<p class="muted">${esc(run.error === 'UNSUPPORTED' ? `This server can’t encode ${CODEC_WORD[run.codec]}.` : describe({ code: run.error }))}</p>`;
     const best = run.best?.level;
-    return `<p class="muted small">${esc(run.encoder ? `${run.encoder.hardware ? 'Graphics card' : 'Processor'} (${run.encoder.family || run.encoder.codec || ''})` : '')} · ${plural(run.clips, 'sample clip')}</p>
+    return `<p class="muted small">${esc(run.encoder ? `${run.encoder.hardware ? 'Graphics card' : 'Processor'} (${run.encoder.family || run.encoder.codec || ''})` : '')} · ${plural(run.clips, 'sample clip')}</p>${found}
       <div style="overflow-x:auto"><table class="bench-table"><thead><tr><th>At once</th><th>Clips / min</th><th>Smaller by</th><th>Power</th></tr></thead><tbody>
       ${run.results.map((r) => `<tr class="${r.level === best ? 'best' : ''}"><td>${r.level}${r.level === best ? ' (best)' : ''}</td><td>${r.ok ? r.filesPerMinute : `${r.failed} failed`}</td><td>${fin(r.savedPercent) ? `${Math.round(r.savedPercent)}%` : '—'}</td><td>${fin(r.avgW) ? `${Math.round(r.avgW)} W` : '—'}</td></tr>`).join('')}</tbody></table></div>
       ${best ? `<div class="actions"><button class="btn btn-primary btn-sm" type="button" data-use="${best}">Use ${best} at once</button></div>` : ''}`;
@@ -758,13 +764,14 @@ async function speedTest(ctx) {
   const progressText = (p) => {
     if (!p) return 'Starting…';
     if (p.step === 'scan') return 'Finding sample clips…';
+    if (p.step === 'tune') return `${CODEC_WORD[p.codec] || ''}: ${tuneProgress(p)}…`;
     if (p.step === 'verify') return `Comparing checking modes (${p.index} of ${p.total})…`;
     if (p.step === 'run') return `${CODEC_WORD[p.codec] || ''}: trying ${p.level} at once (${p.index} of ${p.total})${p.codecTotal > 1 ? ` · format ${p.codecIndex} of ${p.codecTotal}` : ''}`;
     return 'Working…';
   };
   const draw = () => {
     view.innerHTML = `<div class="page wizard"><a class="back-link" href="#/encoder">${icon('back')} Encoder</a>
-      <h1>Speed test</h1><p class="lede muted" style="margin:8px 0 20px">Converts a few of your clips into a temporary folder at 1, 2, 4, 6 and 8 at once, and suggests the fastest setting. Your footage is only read.</p>
+      <h1>Speed test</h1><p class="lede muted" style="margin:8px 0 20px">Converts a few of your clips into a temporary folder at 1, 2, 4, 6 and 8 at once, and suggests the fastest setting. Your footage is only read.${size().profileId === 'quality' ? ' With constant quality, your choice, it first looks for quicker settings; that can take much longer, and later conversions use what it finds.' : ''}</p>
       <div class="card stack">
         <div class="row-between"><b>Clips from</b>${vehiclePicker()}</div>
         <fieldset style="border:0;padding:0;margin:0"><legend class="field" style="margin-bottom:8px">Formats to test</legend>
@@ -793,7 +800,7 @@ async function speedTest(ctx) {
       ctx.cleanup(stop);
       try {
         await streamReady();
-        result = await invoke('runBenchmark', { codecs, sourceRoot: footageOf(v()), profileId: 'balanced', verifyMode: 'quick' });
+        result = await invoke('runBenchmark', { codecs, sourceRoot: footageOf(v()), ...size(), verifyMode: 'quick' });
       } catch (err) {
         error = err.code === 'CANCELLED' ? 'The test was cancelled.' : describe(err);
       } finally {

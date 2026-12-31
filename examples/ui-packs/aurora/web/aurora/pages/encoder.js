@@ -6,6 +6,7 @@ import '/web/vehicleEncoding.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
 import { resultText } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
+import { tunedLine, tuneProgress } from '/web/speedTuner.js';
 import { autoWhy, checkedNow, keepWhy, pausedLine, freshPause } from '/web/autoStatus.js';
 import { backupCleanupHtml } from '/web/backupCleanup.js';
 import { fillServerClock } from '/web/serverClock.js';
@@ -416,9 +417,10 @@ export default {
       const runs = b.result ? (b.result.codecs || [b.result]) : [];
       const devRuns = b.result?.devices || [];
       const table = (run, device = null) => {
-        if (run.error) return `<p class="note warn">${esc(CODEC[run.codec] || run.codec)}: ${esc(run.error === 'UNSUPPORTED' ? 'no encoder for it here' : explain({ code: run.error }))}</p>`;
+        const found = tunedLine(run) ? `<p class="muted small" style="margin:6px 0">${esc(tunedLine(run))}</p>` : '';
+        if (run.error) return `${found}<p class="note warn">${esc(CODEC[run.codec] || run.codec)}: ${esc(run.error === 'UNSUPPORTED' ? 'no encoder for it here' : explain({ code: run.error }))}</p>`;
         const best = run.best?.level ?? run.best;
-        return `<h3 style="margin:12px 0 6px">${esc(CODEC[run.codec] || run.codec)} · ${esc(run.encoder?.codec || '')}${run.encoder?.hardware ? ' (GPU)' : ''}</h3>
+        return `<h3 style="margin:12px 0 6px">${esc(CODEC[run.codec] || run.codec)} · ${esc(run.encoder?.codec || '')}${run.encoder?.hardware ? ' (GPU)' : ''}</h3>${found}
           <div class="table-wrap"><table class="tbl bench-table stack-sm"><thead><tr><th>At once</th><th>Clips/min</th><th>fps</th><th>Saved</th><th>Energy</th></tr></thead><tbody>${(run.results || []).map((r) => `<tr class="${r.level === best ? 'best' : ''}"><td data-label="At once">${r.level}${r.level === best ? ' ★' : ''}</td><td data-label="Clips/min">${fin(r.filesPerMinute) ? num(r.filesPerMinute, 1) : '—'}${r.failed ? ` <span class="chip red">${r.failed} failed</span>` : ''}</td><td data-label="fps">${fin(r.fps) ? num(r.fps, 0) : '—'}</td><td data-label="Saved">${fin(r.savedPercent) ? pct(r.savedPercent) : '—'}</td><td data-label="Energy">${fin(r.filesPerWh) ? `${num(r.filesPerWh, 1)} clips/Wh` : '—'}</td></tr>`).join('')}</tbody></table></div>
           ${best ? `<div class="actions start"><button class="btn sm" type="button" data-use-level="${best}" data-use-codec="${esc(run.codec || '')}" data-use-device="${esc(device?.id || '')}"${run.encoder?.hardware === false ? ' data-use-cpu' : ''}>Use ${best} at once</button></div>` : ''}`;
       };
@@ -427,7 +429,7 @@ export default {
         <p class="lead">Converts a few sample clips (copies; your footage is only read) at 1, 2, 4… at once with the settings above, and shows which is fastest on this server.</p>
         <div class="row" style="margin-top:14px"><label class="check"><input type="checkbox" id="b-h265"${store.get('b-h265', true) ? ' checked' : ''}> H.265</label><label class="check"><input type="checkbox" id="b-av1"${store.get('b-av1', false) ? ' checked' : ''}> AV1</label><span class="spacer"></span>
           ${b.running ? `<button class="btn danger" type="button" id="b-cancel">${icon('stop')} Cancel</button>` : `<button class="btn" type="button" id="b-run"${snap && ACTIVE.has(snap.state) ? ' disabled title="Wait for the conversion to finish"' : ''}>${icon('speed')} Run benchmark</button>`}</div>
-        ${b.running ? `<p class="muted" style="margin-top:12px">${esc(p ? `${p.codec ? `${CODEC[p.codec] || p.codec}: ` : ''}${p.step === 'scan' ? 'finding sample clips' : p.step === 'copy' ? `copying sample ${p.index}/${p.total}` : p.step === 'run' ? `${p.level} at once (${p.index}/${p.total})` : p.step === 'verify' ? `timing ${p.verifyMode} verification` : p.step || 'working'}…` : 'Starting…')}</p>` : ''}
+        ${b.running ? `<p class="muted" style="margin-top:12px">${esc(p ? `${p.codec ? `${CODEC[p.codec] || p.codec}: ` : ''}${p.step === 'scan' ? 'finding sample clips' : p.step === 'copy' ? `copying sample ${p.index}/${p.total}` : p.step === 'tune' ? tuneProgress(p) : p.step === 'run' ? `${p.level} at once (${p.index}/${p.total})` : p.step === 'verify' ? `timing ${p.verifyMode} verification` : p.step || 'working'}…` : 'Starting…')}</p>` : ''}
         ${b.error ? `<p class="note bad" style="margin-top:12px">${esc(b.error)}</p>` : ''}
         ${runs.map((r) => table(r)).join('')}
         ${devRuns.map((d) => `<h3 style="margin-top:16px">${esc(d.device?.name || d.device?.id || '')}</h3>${(d.codecs || []).map((r) => table(r, d.device)).join('')}`).join('')}`;
