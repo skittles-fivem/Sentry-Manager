@@ -135,6 +135,12 @@ function configFrom(ch, v) {
 
 export async function render(ctx) {
   const { view, params, query } = ctx;
+  const me = await api('/api/auth/me');
+  if (!ctx.alive()) return;
+  if (me.role !== 'admin') {
+    view.innerHTML = `<div class="page"><div class="page-head"><div><h1>Encoder</h1></div></div><div class="card stack"><p>The Encoder is for administrators. You can watch recordings in the Viewer.</p><div><a class="btn btn-primary" href="#/viewer">${icon('play')} Open Viewer</a></div></div></div>`;
+    return undefined;
+  }
   if (query.get('vehicle') && vehicleById(query.get('vehicle'))) setVehicle(query.get('vehicle'));
   view.innerHTML = '<div class="page"><div class="loading"><span class="spin"></span><span>Waking up the converter…</span></div></div>';
   await loadInfo();

@@ -74,6 +74,7 @@ if (typeof MutationObserver !== 'undefined' && document.body) new MutationObserv
 })).observe(document.body, { childList: true, subtree: true });
 let cleanup = () => {},
   shown = false, // the page on screen is a finished render
+  failed = false, // it is an error: tried again when the connection is back
   seq = 0,
   renderScope;
 // The picker, Studio messages and deep links all switch the same shell state.
@@ -98,6 +99,7 @@ export const pages = {};
 // one is ready, and stays as it is when the server can't be reached
 export async function render(vehicleChanged = false, { quiet = false } = {}) {
   const ticket = ++seq;
+  failed = false;
   // nothing finished to keep (a first load, or one still on its way): draw as usual
   if (!shown) quiet = false;
   if (!quiet) shown = false;
@@ -151,6 +153,15 @@ export async function render(vehicleChanged = false, { quiet = false } = {}) {
   try {
     if (['viewer', 'encoder'].includes(key)) {
       if (vehicleChanged !== true) selectVehicle(q.get('vehicle'));
+      if (key === 'encoder') {
+        const me = await owner.api('/api/auth/me');
+        if (ticket !== seq) return;
+        if (me.role !== 'admin') {
+          mount.hidden = false;
+          mount.innerHTML = '<section class="card"><h2>The Encoder is for administrators.</h2><p>You can watch recordings in the Viewer.</p><a class="btn" href="#/viewer">Open Viewer</a></section>';
+          return;
+        }
+      }
       showStudio(
         key,
         current(),
@@ -193,6 +204,7 @@ export async function render(vehicleChanged = false, { quiet = false } = {}) {
     } else teardown();
   } catch (e) {
     if (ticket !== seq || e?.name === 'AbortError' || quiet) return;
+    failed = true;
     page.innerHTML = `<div class="card"><p>${esc(offline(e) && !e.timeout ? OFFLINE_TEXT : e.message)}</p><div class="form-actions">${offline(e) ? '<button class="btn solid" data-again>Try again</button>' : ''}<a class="btn" href="/original">Open Original</a></div></div>`;
     page.querySelector('[data-again]')?.addEventListener('click', () => render());
   } finally {
@@ -200,6 +212,11 @@ export async function render(vehicleChanged = false, { quiet = false } = {}) {
     if (mount.hidden) mount.remove();
   }
 }
+/** The connection is back: a page that could not be drawn is drawn, as with Try again. */
+const tryFailed = () => {
+  if (failed) render();
+};
+window.addEventListener('online', tryFailed);
 async function refresh() {
   const [v, n, s] = await Promise.all([
     api('/api/vehicles'),
@@ -342,6 +359,7 @@ function connectEvents() {
       window.dispatchEvent(new Event('sentry-live-again'));
     }
     eventsOpened = true;
+    tryFailed();
   });
   events.addEventListener('error', () => {
     if (events.readyState !== EventSource.CLOSED) return; // the browser is trying again itself

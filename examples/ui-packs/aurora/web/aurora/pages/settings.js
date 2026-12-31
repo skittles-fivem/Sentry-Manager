@@ -14,8 +14,10 @@ const SECTIONS = [
   ['vehicles', 'Vehicles', 'car'], ['places', 'Places', 'pin'], ['account', 'Account', 'key'], ['interface', 'Interface', 'sparkle'], ['updates', 'Updates', 'download'],
   ['security', 'Security', 'lock'], ['system', 'System', 'cpu'], ['power', 'Electricity', 'bolt'], ['nodes', 'Nodes', 'nodes'], ['homeassistant', 'Home Assistant', 'nodes'], ['help', 'Help & feedback', 'chat']
 ];
-// Help & feedback is for admins only (a watch-only account does not see it, and /api/reports refuses it)
-const isAdmin = () => api('/api/auth/me', { timeoutMs: 8000 }).then((m) => m?.role === 'admin').catch(() => false);
+// Watch-only accounts do not get the sections that only an administrator can use (the server refuses them)
+const ADMIN_ONLY = ['nodes', 'security', 'power', 'help', 'homeassistant'];
+// (a question that fails is an error of the page, with its Try again: not an answer that this account is watch-only)
+const isAdmin = () => api('/api/auth/me', { timeoutMs: 8000 }).then((m) => m?.role === 'admin');
 const WEEK = [[1, 'Mon'], [2, 'Tue'], [3, 'Wed'], [4, 'Thu'], [5, 'Fri'], [6, 'Sat'], [0, 'Sun']];
 const MAX_RATES = 12;
 const priceText = (n) => (fin(n) ? String(n) : '');
@@ -29,9 +31,11 @@ export default {
   topics: ['vehicles'],
   async mount(ctx) {
     const { body, params } = ctx;
-    const shown = (await isAdmin()) ? SECTIONS : SECTIONS.filter(([k]) => k !== 'help' && k !== 'homeassistant');
+    const admin = await isAdmin();
+    const shown = admin ? SECTIONS : SECTIONS.filter(([k]) => !ADMIN_ONLY.includes(k));
     const section = shown.some(([k]) => k === params[0]) ? params[0] : 'vehicles';
-    const sub = params[1] || null;
+    if (!ctx.alive()) return;
+    const sub = section === 'vehicles' && !admin ? null : params[1] || null;
     let dead = false;
     let inner = null; // the Nodes page, when that section shows
     if (section === 'nodes') document.title = 'Nodes · Settings · Sentry Manager';
@@ -40,7 +44,7 @@ export default {
     const draw = async () => {
       try {
         if (section === 'nodes') inner = await nodesPage.mount({ ...ctx, body: box, params: [] });
-        else await SECTION[section](box, sub, ctx);
+        else await SECTION[section](box, sub, { ...ctx, admin });
       } catch (err) {
         if (dead) return;
         box.innerHTML = `<div class="note bad"><p>${esc(err.message)}</p><button class="btn" type="button" data-retry>Try again</button></div>`;
@@ -92,7 +96,7 @@ function vehicleForm(v, sys) {
   </form>`;
 }
 
-async function vehicles(box, sub) {
+async function vehicles(box, sub, { admin }) {
   const sys = state.system || await api('/api/system').catch(() => null);
   state.system = sys;
   const editing = sub === 'new' ? 'new' : sub ? state.vehicles.find((v) => v.id === sub) || null : null;
@@ -102,11 +106,11 @@ async function vehicles(box, sub) {
     return `<div class="veh-row"><span class="orb">${icon('car')}</span><div style="min-width:0"><b>${esc(v.name)}</b> <span class="muted small">${esc(v.timezone)}</span><br>
       <span class="small mono" style="overflow-wrap:anywhere">${esc(v.source.type === 'smb' ? v.source.share : v.source.path)}</span><br>
       <span class="small"><span class="dot ${ok ? (s.writable === false ? 'warn' : 'ok') : 'bad'}"></span> ${ok ? (s.writable === false ? s.full ? 'Full: empty the Recycle Bin or free some space' : 'Read-only' : 'Connected') : esc(s?.lastError || 'Unavailable')}${v.security ? ` · ${esc(v.security)}` : ''}${fin(s?.freeBytes) ? ` · ${bytes(s.freeBytes)} free` : ''}</span>${s?.warning ? `<br><span class="muted tiny">${esc(s.warning)}</span>` : ''}</div>
-      <div class="row">${v.source.type === 'smb' ? `<button class="btn sm" type="button" data-reconnect="${esc(v.id)}">${icon('refresh')} Reconnect</button>` : ''}<a class="btn sm" href="#/settings/vehicles/${encodeURIComponent(v.id)}">Edit</a></div></div>`;
+      ${admin ? `<div class="row">${v.source.type === 'smb' ? `<button class="btn sm" type="button" data-reconnect="${esc(v.id)}">${icon('refresh')} Reconnect</button>` : ''}<a class="btn sm" href="#/settings/vehicles/${encodeURIComponent(v.id)}">Edit</a></div>` : ''}</div>`;
   }).join('');
   box.innerHTML = `${editing !== null || sub === 'new' ? vehicleForm(editing === 'new' ? null : editing, sys) : ''}
-    <section class="panel"><div class="panel-head"><h2>Vehicles</h2><a class="btn primary" href="#/settings/vehicles/new">${icon('plus')} Add vehicle</a></div>
-      ${state.vehicles.length ? `<div class="veh-list">${list}</div>` : empty('No vehicles yet', 'Add the share or folder where a car’s TeslaCam footage is.')}</section>`;
+    <section class="panel"><div class="panel-head"><h2>Vehicles</h2>${admin ? `<a class="btn primary" href="#/settings/vehicles/new">${icon('plus')} Add vehicle</a>` : ''}</div>
+      ${state.vehicles.length ? `<div class="veh-list">${list}</div>` : empty('No vehicles yet', admin ? 'Add the share or folder where a car’s TeslaCam footage is.' : 'Recordings will appear after an administrator adds a vehicle.')}</section>`;
   if (sub && editing === null && sub !== 'new') toast('That vehicle no longer exists.', 'bad');
 
   box.querySelectorAll('[data-reconnect]').forEach((b) => b.addEventListener('click', async () => {
@@ -116,7 +120,7 @@ async function vehicles(box, sub) {
       toast(out.share?.healthy ? 'Connected.' : (out.share?.lastError || 'Still not reachable.'), out.share?.healthy ? 'ok' : 'bad');
       await loadVehicles();
     } catch (err) { toast(err.message, 'bad'); }
-    vehicles(box, sub);
+    vehicles(box, sub, { admin });
   }));
   const form = $('#veh', box);
   if (!form) return;
@@ -229,7 +233,7 @@ async function account(box) {
 }
 
 // ---------- Interface ----------
-async function iface(box) {
+async function iface(box, sub, { admin }) {
   const ui = await api('/api/ui-packs');
   const fx = document.documentElement.dataset.effect || 'calm';
   const glass = getLocal('aurora:glass', 'chrome');
@@ -240,8 +244,8 @@ async function iface(box) {
       <div class="fx-choice" style="margin-top:14px" role="radiogroup" aria-label="Background effect">${[['full', 'Full', 'flowing aurora, twinkling stars, a shooting star now and then'], ['calm', 'Calm', 'gentler and lighter'], ['off', 'Off', 'a still, painted sky']].map(([k, l, h]) => `<label class="choice"><input type="radio" name="fx" value="${k}"${fx === k ? ' checked' : ''}><b>${l}</b><span>${h}</span></label>`).join('')}</div>
       <div class="fx-choice" style="margin-top:14px" role="radiogroup" aria-label="Glass">${[['chrome', 'Frosted chrome', 'the dock, bars and dialogs blur the sky; windows are tinted glass (smoothest)'], ['frosted', 'Frosted everywhere', 'windows blur the sky too: needs a strong GPU'], ['solid', 'Solid glass', 'no blur at all: the lightest for older devices']].map(([k, l, h]) => `<label class="choice"><input type="radio" name="glass" value="${k}"${glass === k ? ' checked' : ''}><b>${l}</b><span>${h}</span></label>`).join('')}</div></section>
     <section class="panel"><div class="panel-head"><h2>Clock</h2><span class="muted small">for everyone</span></div>
-      <label class="check" style="margin-top:6px"><input type="checkbox" id="clock24"${clockPref.h24 ? ' checked' : ''}> 24-hour clock (otherwise times read like 3:10 PM)</label></section>
-    <section class="panel"><div class="panel-head"><h2>Interface</h2></div>
+      <label class="check" style="margin-top:6px"><input type="checkbox" id="clock24"${clockPref.h24 ? ' checked' : ''}${admin ? '' : ' disabled'}> 24-hour clock (otherwise times read like 3:10 PM)${admin ? '' : '. Only an administrator can change it.'}</label></section>
+    ${!admin ? `<section class="panel"><div class="panel-head"><h2>Interface</h2></div><p class="lead">An administrator chooses the interface for everyone.</p>${ui.original ? '<div class="actions start"><a class="btn sm" href="/original?off=1">Show the chosen interface</a></div>' : ''}</section>` : `<section class="panel"><div class="panel-head"><h2>Interface</h2></div>
       <p class="lead">How Sentry Manager looks and works for everyone who signs in. <b>Sentry</b> is the main interface; the others come with the app or were uploaded.</p>
       ${ui.original ? `<div class="note warn" style="margin-top:12px">This browser shows the original interface because you opened <span class="mono">/original</span>${ui.active ? `; everyone else sees <b>${esc(ui.packs.find((x) => x.id === ui.active)?.name || '')}</b>` : ''}. <div class="actions start"><a class="btn sm" href="/original?off=1">Show the chosen interface</a></div></div>` : ''}
       <label class="field" style="margin-top:16px;max-width:420px">Interface for everyone<select class="input" id="ui-pick">${ui.packs.map((x) => `<option value="${esc(x.id)}"${x.id === ui.active ? ' selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>
@@ -253,7 +257,7 @@ async function iface(box) {
       </div>
       <p class="muted small" style="margin-top:14px">A pack replaces the built-in files with the same path, so it can change one stylesheet or the whole interface. <b>A pack’s scripts run as whoever is signed in and can do anything you can</b>: only upload packs you made or trust. Uploading or choosing one asks for your password.</p>
       <p class="muted small" style="margin-top:8px">If a pack ever breaks the pages, open <span class="mono">${esc(location.origin)}/original</span>: that browser then shows the original interface, and you can switch back here.</p><div class="actions start"><a class="btn sm" href="/original">Open /original in this browser</a></div>
-    </section>`;
+    </section>`}`;
 
   box.onchange = async (e) => {
     const t = e.target;
@@ -300,7 +304,7 @@ async function iface(box) {
         if (await confirmDialog({ title: 'Use it now?', body: `<p><b>${esc(out.pack.name)}</b> is installed. Use it for everyone now? You can switch back to Original here any time.</p>`, ok: 'Use it', cancel: 'Not now' })) {
           await api('/api/ui-packs/active', { method: 'PUT', body: { id: out.pack.id } });
           location.reload();
-        } else iface(box);
+        } else iface(box, sub, { admin });
       } catch (err) { toast(err.message, 'bad'); }
     }
   };
@@ -310,13 +314,13 @@ async function iface(box) {
     try {
       await api(`/api/ui-packs/${encodeURIComponent(x.id)}`, { method: 'DELETE' });
       if (x.id === ui.active) location.reload();
-      else iface(box);
+      else iface(box, sub, { admin });
     } catch (err) { toast(err.message, 'bad'); }
   }));
 }
 
 // ---------- Updates ----------
-async function updates(box) {
+async function updates(box, _sub, { admin }) {
   const u = await api('/api/updates');
   const cur = u.current || {};
   // "Build 128 · Nov 11, 2026", the commit in its tooltip (web/buildLabel.js)
@@ -331,7 +335,7 @@ async function updates(box) {
     ${comingHtml(u)}
     <dl class="kv" style="margin-top:16px"><dt>Running</dt><dd class="mono">${running}</dd>
       ${u.enabled ? `<dt>Newest</dt><dd>${l ? `<span class="mono"${latestTip(l) ? ` title="${esc(latestTip(l))}"` : ''}>${esc(latestText(l))}</span>` : u.error ? esc(u.error) : 'not checked yet'}${u.checkedAt ? ` <span class="muted">(checked ${esc(whenFull(u.checkedAt))})</span>` : ''}${l && u.error ? `<br>The last check failed: ${esc(u.error)}` : ''}</dd>` : ''}</dl>
-    <div class="actions start">${u.enabled ? `<button class="btn" type="button" id="upd">${icon('refresh')} Check now</button>` : ''}<button class="btn" type="button" id="changelog">${icon('sparkle')} Changelog</button></div></section>`;
+    <div class="actions start">${u.enabled && admin ? `<button class="btn" type="button" id="upd">${icon('refresh')} Check now</button>` : ''}<button class="btn" type="button" id="changelog">${icon('sparkle')} Changelog</button></div></section>`;
   wireUpdateHow(box);
   // every build's changes, any time (../whatsnew.js)
   $('#changelog', box).addEventListener('click', () => import('../whatsnew.js').then((w) => w.showWhatsNew(null, { all: true })).catch((err) => toast(err.message, 'bad')));
@@ -341,7 +345,7 @@ async function updates(box) {
       const out = await api('/api/updates/check', { body: {} });
       toast(out.error || (out.updateAvailable ? 'An update is available.' : 'This is the newest version.'), out.error ? 'bad' : 'ok');
     } catch (err) { toast(err.message, 'bad'); }
-    updates(box);
+    updates(box, _sub, { admin });
   });
 }
 
@@ -397,8 +401,8 @@ async function security(box) {
 }
 
 // ---------- System ----------
-async function system(box) {
-  const [sys, admin] = await Promise.all([api('/api/system'), isAdmin()]);
+async function system(box, _sub, { admin }) {
+  const sys = await api('/api/system');
   state.system = sys;
   const caps = sys.converter?.capabilities || {};
   const g = sys.gpu || { gpus: [], nvidia: [], hints: [] };

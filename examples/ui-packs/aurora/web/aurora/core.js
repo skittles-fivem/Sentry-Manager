@@ -251,7 +251,8 @@ export async function api(path, opts = {}, retried = false) {
   // the answer's body is under the same clock
   const data = await res.json().catch(() => ({}));
   clearTimeout(timer);
-  if (res.status === 401 && !path.startsWith('/api/auth/')) {
+  // (/api/auth/me answers everyone: with nobody in it, the session is over)
+  if ((res.status === 401 && !path.startsWith('/api/auth/')) || (path === '/api/auth/me' && data.user === null)) {
     signedOut();
     throw new ApiError('Signed out.', 401);
   }

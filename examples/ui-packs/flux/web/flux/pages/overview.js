@@ -24,7 +24,7 @@ export default {
     const buf = { t: [], cpu: [], mem: [], gpuBusy: [], gpuVideo: [], power: [], rx: [], tx: [], temp: [], cores: [], diskR: [], diskW: [], diskBusy: [], ff: [] };
     const charts = {};
     const logs = { level: store.get('ov:logLevel', 'problems'), filter: '', scope: '', auto: store.get('ov:logAuto', true), lines: [], mark: '', timer: null };
-    let admin = false; // (some pages are for an admin only: no buttons and links to them before that is known)
+    const { admin } = state; // (known or not: main.js draws the page again when the server says otherwise)
 
     el.innerHTML = `
       <div class="phead">
@@ -51,13 +51,13 @@ export default {
           </div>
         </section>
         <aside class="ov-rail" aria-label="Vehicles and attention">
-          <section class="card"><header class="card-h"><h2>Vehicles</h2><a class="btn sm" href="#/settings/vehicles">Manage</a></header><div id="ov-vehicles"></div></section>
+          <section class="card"><header class="card-h"><h2>Vehicles</h2>${state.admin ? `<a class="btn sm" href="#/settings/vehicles">Manage</a>` : ''}</header><div id="ov-vehicles"></div></section>
           <section class="card"><header class="card-h"><h2>Attention</h2><a class="btn sm" href="#/notifications">All</a></header><div id="ov-attn"></div></section>
-          <section class="card" id="ov-enc-card" hidden><header class="card-h"><h2>Encoder</h2><a class="btn sm" href="#/encoder">Open</a></header><div id="ov-enc"></div></section>
+          <section class="card" id="ov-enc-card" hidden><header class="card-h"><h2>Encoder</h2>${state.admin ? `<a class="btn sm" href="#/encoder">Open</a>` : ''}</header><div id="ov-enc"></div></section>
           <section class="card"><header class="card-h"><h2>Storage</h2></header><div id="ov-fs"></div></section>
         </aside>
       </div>
-      <section class="card logs" id="ov-logs" aria-label="Log tail">
+      ${state.admin ? `<section class="card logs" id="ov-logs" aria-label="Log tail">
         <header class="card-h"><h2>Log tail</h2><span class="muted small" id="log-count"></span></header>
         <div class="toolbar">
           ${seg('loglevel', [['problems', 'Warnings + errors'], ['all', 'Everything']], logs.level, 'Log level')}
@@ -70,7 +70,7 @@ export default {
         </div>
         <div class="logbox" id="log-box" tabindex="0" aria-label="Log lines"></div>
         <details class="archives" id="log-arch"><summary>Cleared logs (archives)</summary><div id="log-arch-list" class="small muted">Loading…</div></details>
-      </section>`;
+      </section>` : ''}`;
 
     split(el.querySelector('#ov-split'), { id: 'overview', initial: (room) => Math.max(560, Math.round(room - 390)), min: 480, max: 2400 });
 
@@ -309,11 +309,11 @@ export default {
       const tot = s ? (fin(s.power?.totalW) ? s.power.totalW : null) : null;
       const k = (label, value, sub, tone = '', href = '') => `<${href ? `a href="${href}"` : 'div'} class="kpi ${tone}"><span class="kpi-l">${esc(label)}</span><b class="kpi-v num">${esc(value)}</b><span class="kpi-s">${esc(sub)}</span></${href ? 'a' : 'div'}>`;
       $('#ov-kpis').innerHTML = [
-        k('Vehicles', `${healthy}/${vs.length}`, 'shares reachable', healthy < vs.length ? 'warn' : '', '#/settings/vehicles'),
+        k('Vehicles', `${healthy}/${vs.length}`, 'shares reachable', healthy < vs.length ? 'warn' : '', state.admin ? '#/settings/vehicles' : ''),
         k('Footage', bytes(inv), plural(recs, 'recording'), '', '#/footage'),
         k('Free', bytes(free), v ? `on ${v.name}` : '—', fin(free) && v?.share?.totalBytes && free / v.share.totalBytes < 0.05 ? 'bad' : ''),
         (() => { const f = fullIn(v?.storage); return k('Full in', f ? f.short : '—', f ? (v.storage.capped ? 'policies delete old footage' : `at ${bytes(v.storage.perDay)} a day · ${v.name}`) : 'not known yet', f?.tone === 'bad' ? 'bad' : f?.tone === 'warn' ? 'warn' : ''); })(),
-        k('Saved by conversions', savedB ? bytes(savedB) : 'none yet', savedB ? `${plural(savedN, 'clip')} replaced · all cars` : 'counted as clips are replaced', '', '#/encoder'),
+        k('Saved by conversions', savedB ? bytes(savedB) : 'none yet', savedB ? `${plural(savedN, 'clip')} replaced · all cars` : 'counted as clips are replaced', '', state.admin ? '#/encoder' : ''),
         // days with any footage (any car's; one day once)
         k('Days of footage', fin(state.footageDays) ? state.footageDays.toLocaleString() : '—', vs.length > 1 ? 'all cars' : v?.inventory?.firstDay ? `since ${v.inventory.firstDay}` : 'recorded', '', '#/footage'),
         k('Recycle Bin', bytes(binB), plural(vs.reduce((n, x) => n + (x.binItems || 0), 0), 'item'), '', '#/bin'),
@@ -322,7 +322,7 @@ export default {
         s?.power?.combined && s.power.nodes?.length
           ? k('Power', watts(s.power.combined.totalW), `all servers · this one ${watts(tot)}`)
           : k('Power', watts(tot), s?.power?.todayWh ? `${energy(s.power.todayWh)} today` : 'no sensor'),
-        k('Encoder', s?.encoder ? (s.encoder.running ? 'running' : s.encoder.state || 'idle') : 'idle', s?.encoder ? `${s.encoder.workers.length} lanes busy` : 'no job', s?.encoder?.running ? 'hot' : '', '#/encoder')
+        k('Encoder', s?.encoder ? (s.encoder.running ? 'running' : s.encoder.state || 'idle') : 'idle', s?.encoder ? `${s.encoder.workers.length} lanes busy` : 'no job', s?.encoder?.running ? 'hot' : '', state.admin ? '#/encoder' : '')
       ].join('');
     }
 
@@ -337,7 +337,7 @@ export default {
     function drawVehicles() {
       const box = $('#ov-vehicles');
       if (!state.vehicles.length) {
-        box.innerHTML = '<p class="muted small">No vehicles yet.</p><a class="btn primary sm" href="#/settings/vehicles?add=1">Add a vehicle</a>';
+        box.innerHTML = '<p class="muted small">No vehicles yet.</p>' + (state.admin ? '<a class="btn primary sm" href="#/settings/vehicles?add=1">Add a vehicle</a>' : '');
         return;
       }
       box.innerHTML = state.vehicles.map((v) => {
@@ -352,7 +352,7 @@ export default {
           <div data-savings-chart="${esc(v.id)}"></div>
           ${s.warning ? `<p class="small amber-text">${esc(s.warning)}</p>` : ''}${s.lastError ? `<p class="small bad-text">${esc(s.lastError)}</p>${s.hint ? `<p class="small muted wrap">${esc(s.hint)}</p>` : ''}` : v.scanError ? `<p class="small bad-text">${esc(v.scanError)}</p>` : v.scanPartial ? `<p class="small amber-text">Part of the footage can’t be read. ${esc(v.scanPartial)}</p>` : ''}
           <div class="small faint">${v.scanning ? 'scanning…' : `scanned ${age(v.inventory?.scannedAt)}`} · ${esc(v.timezone || '')}</div>
-          <div class="row-actions"><button class="btn sm" type="button" data-scan="${esc(v.id)}">${icon('refresh')}Refresh inventory</button>${s.healthy ? '' : `<button class="btn sm" type="button" data-reconnect="${esc(v.id)}">Reconnect</button>`}<a class="btn sm" href="#/footage">Footage</a></div></div>`;
+          <div class="row-actions">${state.admin ? `<button class="btn sm" type="button" data-scan="${esc(v.id)}">${icon('refresh')}Refresh inventory</button>${s.healthy ? '' : `<button class="btn sm" type="button" data-reconnect="${esc(v.id)}">Reconnect</button>`}` : ''}<a class="btn sm" href="#/footage">Footage</a></div></div>`;
       }).join('');
       box.querySelectorAll('[data-scan]').forEach((b) => {
         b.onclick = () => busy(b, async () => { await api(`/api/vehicles/${encodeURIComponent(b.dataset.scan)}/scan`, { body: {} }); toast('Refreshing the inventory… Jobs shows the progress.'); });
@@ -410,27 +410,29 @@ export default {
         $('#log-arch-list').textContent = err.message;
       }
     }
-    wireSeg(el, 'loglevel', (v) => { logs.level = v; logs.mark = ''; store.set('ov:logLevel', v); loadLogs(); });
-    $('#log-filter').addEventListener('input', debounce((e) => { logs.filter = e.target.value; drawLogs(); }, 120));
-    $('#log-scope').onchange = (e) => { logs.scope = e.target.value; drawLogs(); };
-    $('#log-box').addEventListener('click', (e) => {
-      if (!e.target.closest('[data-log-clear]')) return;
-      logs.filter = '';
-      logs.scope = '';
-      $('#log-filter').value = '';
-      $('#log-scope').value = '';
-      drawLogs();
-      $('#log-filter').focus(); // (the button is gone)
-    });
-    $('#log-auto').onchange = (e) => { logs.auto = e.target.checked; store.set('ov:logAuto', logs.auto); };
-    $('#log-refresh').onclick = () => loadLogs();
-    $('#log-clear').onclick = async () => {
-      if (!(await confirmDialog({ title: 'Clear the logs?', body: '<p>The log starts empty. Nothing is deleted: the current lines move to <code>logs/archive/</code> and stay downloadable under Cleared logs.</p>', ok: 'Clear logs' }))) return;
-      await busy(null, async () => { await api('/api/logs/clear', { body: {} }); toast('Logs cleared. The earlier lines are under Cleared logs.'); });
-      loadLogs();
-      loadArchives();
-    };
-    $('#log-arch').addEventListener('toggle', (e) => { if (e.target.open) loadArchives(); });
+    if (state.admin) {
+      wireSeg(el, 'loglevel', (v) => { logs.level = v; logs.mark = ''; store.set('ov:logLevel', v); loadLogs(); });
+      $('#log-filter').addEventListener('input', debounce((e) => { logs.filter = e.target.value; drawLogs(); }, 120));
+      $('#log-scope').onchange = (e) => { logs.scope = e.target.value; drawLogs(); };
+      $('#log-box').addEventListener('click', (e) => {
+        if (!e.target.closest('[data-log-clear]')) return;
+        logs.filter = '';
+        logs.scope = '';
+        $('#log-filter').value = '';
+        $('#log-scope').value = '';
+        drawLogs();
+        $('#log-filter').focus(); // (the button is gone)
+      });
+      $('#log-auto').onchange = (e) => { logs.auto = e.target.checked; store.set('ov:logAuto', logs.auto); };
+      $('#log-refresh').onclick = () => loadLogs();
+      $('#log-clear').onclick = async () => {
+        if (!(await confirmDialog({ title: 'Clear the logs?', body: '<p>The log starts empty. Nothing is deleted: the current lines move to <code>logs/archive/</code> and stay downloadable under Cleared logs.</p>', ok: 'Clear logs' }))) return;
+        await busy(null, async () => { await api('/api/logs/clear', { body: {} }); toast('Logs cleared. The earlier lines are under Cleared logs.'); });
+        loadLogs();
+        loadArchives();
+      };
+      $('#log-arch').addEventListener('toggle', (e) => { if (e.target.open) loadArchives(); });
+    }
 
     // ---- polling ----
     // one chain at a time: a range switch mid-poll starts a new one, the old one stops
@@ -457,20 +459,16 @@ export default {
       }
       timer = setTimeout(() => poll(mine), 2000);
     }
-    let logTick = 0;
-    logs.timer = setInterval(() => {
-      if (logs.auto && document.visibilityState === 'visible' && ++logTick % 2 === 0) loadLogs();
-    }, 2500);
+    if (state.admin) {
+      let logTick = 0;
+      logs.timer = setInterval(() => {
+        if (logs.auto && document.visibilityState === 'visible' && ++logTick % 2 === 0) loadLogs();
+      }, 2500);
+    }
     const agoTimer = setInterval(() => { if (document.visibilityState === 'visible') liveDraw([$('#ov-vehicles'), $('#ov-attn')], drawAges); }, 30000);
     wireSeg(el, 'range', (v) => { range = v; store.set('ov:range', v); hist24At = 0; if (v === '24h') { chain++; clearTimeout(timer); poll(); } else drawCharts(); });
 
     wireAlertButtons($('#ov-attn'));
-    api('/api/auth/me').then((me) => {
-      admin = me?.role === 'admin';
-      if (!alive || !admin) return;
-      liveDraw($('#ov-attn'), drawAttention);
-      if (logs.lines.length) liveDraw($('#log-box'), drawLogs);
-    }, () => {});
 
     drawKpis();
     drawVehicles();
@@ -478,7 +476,7 @@ export default {
     await prefill();
     drawCharts();
     poll();
-    loadLogs();
+    if (state.admin) loadLogs();
 
     return {
       unmount() {
@@ -504,7 +502,7 @@ export default {
       commands: () => [
         { group: 'Overview', label: 'Range: live 15 minutes', icon: 'overview', run: () => el.querySelector('[data-seg="range"] button[data-v="live"]')?.click() },
         { group: 'Overview', label: 'Range: last 24 hours', icon: 'overview', run: () => el.querySelector('[data-seg="range"] button[data-v="24h"]')?.click() },
-        { group: 'Overview', label: 'Log tail: everything', icon: 'jobs', run: () => el.querySelector('[data-seg="loglevel"] button[data-v="all"]')?.click() }
+        ...(state.admin ? [{ group: 'Overview', label: 'Log tail: everything', icon: 'jobs', run: () => el.querySelector('[data-seg="loglevel"] button[data-v="all"]')?.click() }] : [])
       ]
     };
   }

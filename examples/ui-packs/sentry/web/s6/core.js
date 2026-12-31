@@ -102,7 +102,10 @@ export async function api(path, { method, body, check = () => {}, timeout, ...re
   }
   check();
   rest.signal?.throwIfAborted();
-  if (res.status === 401 && !path.startsWith('/api/auth/')) location.href = '/login';
+  // (/api/auth/me answers everyone: with nobody in it, the session is over)
+  const over = path === '/api/auth/me' && data?.user === null;
+  if (over || (res.status === 401 && !path.startsWith('/api/auth/')))
+    location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search + location.hash);
   if (res.status === 403 && data.code === 'CONFIRM_PASSWORD' && !retried) {
     if (!(await confirmPassword({ signal: rest.signal, check })))
       throw new DOMException('Cancelled', 'AbortError');
@@ -111,6 +114,7 @@ export async function api(path, { method, body, check = () => {}, timeout, ...re
     // (the same time limit as the first ask)
     return api(path, { method, body, check, timeout, ...rest }, true);
   }
+  if (over) throw Object.assign(new Error('Signed out'), { status: 401 });
   if (!res.ok)
     throw Object.assign(new Error(data.error || res.statusText), {
       status: res.status,
@@ -147,6 +151,7 @@ export function confirmDialog({ title, body, ok = 'Confirm', danger = false, onC
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve(false);
     const dlg = document.createElement('dialog');
+    dlg.setAttribute('aria-label', title);
     dlg.innerHTML = `<form method="dialog"><h2>${esc(title)}</h2><div>${body}</div><footer><button value="cancel" type="button">Cancel</button><button value="ok" class="${danger ? 'danger' : 'primary'}">${esc(ok)}</button></footer></form>`;
     document.body.append(dlg);
     dlg.querySelector('[value=cancel]').onclick = () => dlg.close('cancel');
@@ -178,9 +183,11 @@ export async function confirmPassword({ signal, check = () => {} } = {}) {
   signal?.throwIfAborted();
   return true;
 }
-export function sheet(el, { anchor, popover = false } = {}) {
+export function sheet(el, { anchor, popover = false, label } = {}) {
   const dlg = document.createElement('dialog');
   dlg.className = 'sheet';
+  const name = label || el.querySelector('h2, h3')?.textContent.trim() || anchor?.getAttribute('aria-label') || anchor?.textContent.trim();
+  if (name) dlg.setAttribute('aria-label', name);
   const close = document.createElement('button');
   close.textContent = 'Close';
   close.onclick = () => dlg.close();

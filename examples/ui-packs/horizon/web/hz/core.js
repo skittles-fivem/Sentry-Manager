@@ -291,6 +291,11 @@ export async function api(path, opts = {}, isRetry = false) {
   const data = await res.json().catch(() => ({}));
   clearTimeout(timer);
   if (ctl?.signal.aborted) throw late();
+  // (/api/auth/me answers everyone: with nobody in it, the session is over)
+  if (path === '/api/auth/me' && data.user === null) {
+    toLogin();
+    throw new ApiError('Signed out', 401);
+  }
   if (res.status === 403 && data.code === 'CONFIRM_PASSWORD' && !isRetry) {
     await confirmPassword();
     return api(path, opts, true);
@@ -346,7 +351,8 @@ export const app = {
   vehicleId: local.get('vehicle', null),
   notes: [],
   power: null,
-  converter: null // last known converter state name
+  converter: null, // last known converter state name
+  admin: null // true, false, or null while the server has not said (web/accountRole.js, main.js)
 };
 export const car = () => app.vehicles.find((v) => v.id === app.vehicleId) || app.vehicles[0] || null;
 export const carRoot = (v) => (v ? v.studioRoot || v.root : null);

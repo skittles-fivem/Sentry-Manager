@@ -2,6 +2,7 @@
 // set move to the Recycle Bin once a day; protected ones are always skipped.
 // Per car (Encoding per vehicle) is its sub-tab (Policies | Per car, web/subTabs.js): #/policies/<tab>,
 // each the page module it always was, taken down with the page.
+import { makeFormReadOnly } from '/web/readOnlyForm.js';
 import { pickSubTab, subTabsHtml } from '/web/subTabs.js';
 import { emptyLine, firstRunText, ranText, nextRunWords, BIN_WAITS } from '/web/cleanupNotes.js';
 import { fillServerClock } from '/web/serverClock.js';
@@ -23,7 +24,7 @@ const retention = {
     const savedNow = (id, was) => { if (typed.get(id) === was) typed.delete(id); };
     async function draw() {
       if (!app.vehicles.length) {
-        el.innerHTML = `<section class="ptitle hud"><div><h1 class="chrome">Policies</h1></div></section><section class="panel hud">${blank('Add a vehicle first.', `<a class="btn go" href="#/settings/vehicles?add=1">${ico('plus')}Add a vehicle</a>`)}</section>`;
+        el.innerHTML = `<section class="ptitle hud"><div><h1 class="chrome">Policies</h1></div></section><section class="panel hud">${blank('No vehicle yet.<span data-for-admin> Add one first.</span>', `<a class="btn go" data-for-admin href="#/settings/vehicles?add=1">${ico('plus')}Add a vehicle</a>`)}</section>`;
         return;
       }
       const all = await Promise.all(app.vehicles.map(async (v) => [v, await api(`/api/vehicles/${encodeURIComponent(v.id)}/policy`).catch((err) => ({ error: err.message }))]));
@@ -50,6 +51,7 @@ const retention = {
       fillServerClock(el, { h24: () => clockPref.h24 });
       status(`${all.filter(([, d]) => d.policy?.enabled).length} of ${count(all.length, 'vehicle')} on a schedule`);
       el.querySelectorAll('form.pol').forEach((form) => {
+        if (!app.admin) return makeFormReadOnly(form, app.admin);
         const id = form.dataset.v;
         const url = `/api/vehicles/${encodeURIComponent(id)}/policy`;
         for (const [name, value] of typed.get(id) || []) {

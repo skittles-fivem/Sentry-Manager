@@ -14,16 +14,20 @@ const SECTIONS = [
   ['vehicles', 'Vehicles', 'car'], ['places', 'Places', 'map'], ['account', 'Account', 'key'], ['look', 'Look', 'palette'], ['interface', 'Interface', 'grid'],
   ['security', 'Security', 'lock'], ['updates', 'Updates', 'download'], ['system', 'System & power', 'server'], ['nodes', 'Helper servers', 'nodes'], ['homeassistant', 'Home Assistant', 'nodes'], ['help', 'Help & feedback', 'chat']
 ];
-// Help & feedback is for admins only (a watch-only account does not see it, and /api/reports refuses it)
-const isAdmin = () => api('/api/auth/me', { timeoutMs: 8000 }).then((m) => m?.role === 'admin').catch(() => false);
+// Watch-only accounts do not get the sections that only an administrator can use (the server refuses them)
+const ADMIN_ONLY = ['nodes', 'security', 'help', 'homeassistant'];
+// (a question that fails is an error of the page, with its Try again: not an answer that this account is watch-only)
+const isAdmin = () => api('/api/auth/me', { timeoutMs: 8000 }).then((m) => m?.role === 'admin');
 
 export async function render(ctx) {
   const { view, params } = ctx;
-  const shown = (await isAdmin()) ? SECTIONS : SECTIONS.filter(([k]) => k !== 'help' && k !== 'homeassistant');
+  const admin = await isAdmin();
+  const shown = admin ? SECTIONS : SECTIONS.filter(([k]) => !ADMIN_ONLY.includes(k));
   // left while asking: the shared view is the next page's now
   if (!ctx.alive()) return undefined;
   let section = params[0] || 'vehicles';
-  if (section === 'add-vehicle' || section === 'vehicle') { /* vehicle pages */ } else if (!shown.some(([k]) => k === section)) section = 'vehicles';
+  const editing = section === 'add-vehicle' || section === 'vehicle';
+  if (!(admin && editing) && !shown.some(([k]) => k === section)) section = 'vehicles';
   const navKey = section === 'add-vehicle' || section === 'vehicle' ? 'vehicles' : section;
   view.innerHTML = `<div class="page">
     <div class="page-head"><div><h1>Settings</h1></div><div class="head-actions"><button class="btn btn-ghost" type="button" id="signout">${icon('logout')} Sign out</button></div></div>
@@ -33,7 +37,7 @@ export async function render(ctx) {
   // keep the chosen tab in view on phones
   view.querySelector('.settings-nav a.active')?.scrollIntoView({ block: 'nearest', inline: 'center' });
   const el = view.querySelector('#section');
-  const sub = { el, ctx };
+  const sub = { el, ctx, admin };
   const show = () => {
     if (section === 'vehicles') return vehicles(sub);
     if (section === 'add-vehicle') return addVehicle(sub);
@@ -70,10 +74,10 @@ export async function render(ctx) {
 
 // ---------- vehicles ----------
 const sourceText = (v) => (v.source.type === 'smb' ? v.source.share : v.source.path);
-async function vehicles({ el, ctx }) {
+async function vehicles({ el, ctx, admin }) {
   const draw = () => {
     el.innerHTML = `<div class="row-between" style="margin-bottom:16px"><div><h2>Vehicles</h2><p class="muted" style="margin-top:4px">Each vehicle has its own footage: a network share (like a NAS or TeslaUSB) or a folder on this server.</p></div>
-      <a class="btn btn-primary" href="#/settings/add-vehicle">${icon('plus')} Add a vehicle</a></div>
+      ${admin ? `<a class="btn btn-primary" href="#/settings/add-vehicle">${icon('plus')} Add a vehicle</a>` : ''}</div>
       ${state.vehicles.length ? `<div class="stack">${state.vehicles.map((v) => {
         const h = shareHealth(v);
         return `<div class="card"><div class="row-between"><div class="row"><span class="status-icon" style="width:46px;height:46px;border-radius:14px;display:grid;place-items:center;background:var(--surface-2)">${icon('car')}</span>
@@ -81,8 +85,8 @@ async function vehicles({ el, ctx }) {
           ${h.detail ? `<p class="small" style="margin-top:10px;overflow-wrap:anywhere;color:var(--${h.tone === 'bad' ? 'bad' : 'warn'})">${esc(h.detail)}</p>` : ''}
           ${v.share?.warning ? details('Something to know', `<p class="small">${esc(v.share.warning)}</p>`) : ''}
           ${details('More details', kv([['Footage', `<span class="mono">${esc(sourceText(v))}</span>`], ['Connection', v.security ? esc(v.security) : v.source.type === 'path' ? 'A folder on this server' : ''], ['Free space', fin(v.share?.freeBytes) ? `${bytes(v.share.freeBytes)} of ${bytes(v.share.totalBytes)}` : ''], ['Inside the server', `<span class="mono">${esc(v.root)}</span>`]]))}
-          <div class="actions"><a class="btn btn-sm" href="#/settings/vehicle/${enc(v.id)}">Edit</a>${v.source.type === 'smb' || !h.ok ? `<button class="btn btn-ghost btn-sm" type="button" data-reconnect="${esc(v.id)}">${icon('refresh')} Reconnect</button>` : ''}</div></div>`;
-      }).join('')}</div>` : emptyState({ art: 'car', title: 'No vehicles yet', text: 'Add your Tesla to start looking after its footage.', action: '<a class="btn btn-primary" href="#/settings/add-vehicle">Add my vehicle</a>' })}`;
+          ${admin ? `<div class="actions"><a class="btn btn-sm" href="#/settings/vehicle/${enc(v.id)}">Edit</a>${v.source.type === 'smb' || !h.ok ? `<button class="btn btn-ghost btn-sm" type="button" data-reconnect="${esc(v.id)}">${icon('refresh')} Reconnect</button>` : ''}</div>` : ''}</div>`;
+      }).join('')}</div>` : emptyState({ art: 'car', title: 'No vehicles yet', text: admin ? 'Add your Tesla to start looking after its footage.' : 'Recordings will appear after an administrator adds a vehicle.', action: admin ? '<a class="btn btn-primary" href="#/settings/add-vehicle">Add my vehicle</a>' : '' })}`;
     el.querySelectorAll('[data-reconnect]').forEach((b) => {
       b.onclick = () => busy(b, async () => {
         try {
@@ -294,7 +298,7 @@ async function account({ el }) {
 }
 
 // ---------- look ----------
-async function look({ el }) {
+async function look({ el, admin }) {
   const settings = await api('/api/settings').catch(() => ({}));
   const draw = () => {
     const t = currentTheme();
@@ -302,9 +306,9 @@ async function look({ el }) {
     el.innerHTML = `<div class="card stack"><h2>Look</h2>
       <div><p class="field" style="margin-bottom:8px">Light or dark</p><div class="seg" role="group" aria-label="Light or dark">${[['auto', 'Follow my device'], ['light', 'Light'], ['dark', 'Dark']].map(([k, l]) => `<button type="button" data-theme-pick="${k}" aria-pressed="${t === k}">${l}</button>`).join('')}</div>
         <p class="muted small" style="margin-top:6px">Saved in this browser.</p></div>
-      <label class="switch"><input type="checkbox" id="calm"${calm ? ' checked' : ''}><span>Calm mode: fewer animations, for everyone who signs in</span></label>
-      <label class="switch"><input type="checkbox" id="clock24"${clockPref.h24 ? ' checked' : ''}><span>24-hour clock, for everyone who signs in (otherwise times read like 3:10 PM)</span></label>
-      <p class="muted small">Your device’s “reduce motion” setting is always respected as well.</p></div>`;
+      <label class="switch"><input type="checkbox" id="calm"${calm ? ' checked' : ''}${admin ? '' : ' disabled'}><span>Calm mode: fewer animations, for everyone who signs in</span></label>
+      <label class="switch"><input type="checkbox" id="clock24"${clockPref.h24 ? ' checked' : ''}${admin ? '' : ' disabled'}><span>24-hour clock, for everyone who signs in (otherwise times read like 3:10 PM)</span></label>
+      <p class="muted small">Your device’s “reduce motion” setting is always respected as well.${admin ? '' : ' What is for everyone can only be changed by an administrator.'}</p></div>`;
     el.querySelectorAll('[data-theme-pick]').forEach((b) => { b.onclick = () => { setTheme(b.dataset.themePick); draw(); el.querySelector(`[data-theme-pick="${b.dataset.themePick}"]`)?.focus(); }; });
     el.querySelector('#calm').onchange = async (e) => {
       const on = e.target.checked;
@@ -335,8 +339,12 @@ async function look({ el }) {
 }
 
 // ---------- interface ----------
-async function iface({ el, ctx }) {
+async function iface({ el, admin }) {
   let ui = await api('/api/ui-packs');
+  if (!admin) {
+    el.innerHTML = `<div class="card stack"><h2>Interface</h2><p class="muted">An administrator chooses the interface for everyone.</p>${ui.original ? '<p><a class="btn btn-sm" href="/original?off=1">Show the chosen interface</a></p>' : ''}</div>`;
+    return;
+  }
   const use = async (id) => {
     await api('/api/ui-packs/active', { method: 'PUT', body: { id } });
     location.reload();
@@ -456,7 +464,7 @@ async function security({ el }) {
 }
 
 // ---------- updates ----------
-async function updates({ el }) {
+async function updates({ el, admin }) {
   const draw = (u) => {
     const cur = u.current || {};
     // "Build 128 · Nov 11, 2026", the commit in its tooltip (web/buildLabel.js)
@@ -474,7 +482,7 @@ async function updates({ el }) {
       ${how}
       ${comingHtml(u)}
       ${kv([['Running', running], u.enabled ? ['Newest', u.latest ? `<span class="mono"${latestTip(u.latest) ? ` title="${esc(latestTip(u.latest))}"` : ''}>${esc(latestText(u.latest))}</span>` : u.error ? 'not known' : 'not checked yet'] : null])}
-      <div class="row">${u.enabled ? '<button class="btn" type="button" id="check">Check now</button>' : ''}<button class="btn" type="button" id="changelog">${icon('sparkle')}Changelog</button></div></div>`;
+      <div class="row">${u.enabled && admin ? '<button class="btn" type="button" id="check">Check now</button>' : ''}<button class="btn" type="button" id="changelog">${icon('sparkle')}Changelog</button></div></div>`;
     wireUpdateHow(el);
     // every build's changes, any time (whatsnew.js)
     el.querySelector('#changelog').addEventListener('click', () => import('../whatsnew.js').then((m) => m.openChangelog()).catch(fail));
@@ -502,8 +510,8 @@ function rateRow(r = {}) {
     <div class="field" style="grid-column:1/-1"><span>Days</span><div class="days-pick">${WEEK.map(([d, n]) => `<label><input type="checkbox" value="${d}"${days.has(d) ? ' checked' : ''}><span>${n}</span></label>`).join('')}</div></div>
     <div><button type="button" class="btn btn-ghost btn-sm" data-rate-del>Remove this rate</button></div></div>`;
 }
-async function system({ el }) {
-  const [sys, settings, admin] = await Promise.all([api('/api/system').catch(() => null), api('/api/settings'), isAdmin()]);
+async function system({ el, admin }) {
+  const [sys, settings] = await Promise.all([api('/api/system').catch(() => null), api('/api/settings')]);
   state.system = sys || state.system;
   const p = settings.power || { currency: '$', mode: 'flat', rates: [] };
   let mode = p.mode === 'tou' ? 'tou' : 'flat';
@@ -528,7 +536,7 @@ async function system({ el }) {
         ['Version', `<span${buildTip(sys.version || {}) ? ` title="${esc(buildTip(sys.version))}"` : ''}>${esc(buildText(sys.version, 'development'))}</span>`]
       ])) : ''}</div>
     ${admin ? '<div class="card stack"><h2>Background work</h2><p class="muted">How many clips the background jobs handle at once.</p><div id="work-box"></div></div>' : ''}
-    <form class="card stack" id="power" novalidate><h2>Electricity price</h2>
+    ${!admin ? '' : `<form class="card stack" id="power" novalidate><h2>Electricity price</h2>
       <p class="muted">Shows what converting costs, next to the energy used. Leave it empty to show energy only.</p>
       <div class="seg" role="group" aria-label="Plan"><button type="button" data-mode="flat" aria-pressed="${mode === 'flat'}">One price</button><button type="button" data-mode="tou" aria-pressed="${mode === 'tou'}">Changes by time of day</button></div>
       <div class="form-grid"><label class="field"><span>Currency</span><input class="input" name="currency" maxlength="3" value="${esc(p.currency || '$')}"></label>
@@ -538,7 +546,7 @@ async function system({ el }) {
         <p class="muted small">The first rate whose days and hours match is used. A rate from 23:00 to 07:00 runs past midnight. Times are the server’s${sys?.timezone ? ` (${esc(sys.timezone)})` : ''}.</p>
         <div class="stack" id="rates">${(p.rates || []).map(rateRow).join('')}</div>
         <div><button type="button" class="btn btn-sm" id="add-rate">${icon('plus')} Add a rate</button></div></div>
-      <div><button class="btn btn-primary" type="submit">Save price</button></div></form></div>`;
+      <div><button class="btn btn-primary" type="submit">Save price</button></div></form>`}</div>`;
   // Background work (web/workLimitsSettings.js, the same in every interface; admins only)
   const wb = el.querySelector('#work-box');
   if (wb) {
@@ -547,6 +555,7 @@ async function system({ el }) {
     }).catch(() => { wb.textContent = 'Background work could not load. Reload the page.'; });
   }
   const form = el.querySelector('#power');
+  if (!form) return;
   const list = el.querySelector('#rates');
   form.querySelectorAll('[data-mode]').forEach((b) => {
     b.onclick = () => {

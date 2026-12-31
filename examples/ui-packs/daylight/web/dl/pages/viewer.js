@@ -144,7 +144,7 @@ export async function render(ctx) {
   if (vid && vehicleById(vid)) setVehicle(vid);
   const v = vid ? vehicleById(vid) : vehicle();
   if (!v) {
-    view.innerHTML = `<div class="page"><div class="page-head"><div><h1>Viewer</h1></div></div>${emptyState({ art: 'car', title: 'No vehicle yet', text: 'Add your Tesla first, then watch its footage here.', action: '<a class="btn btn-primary" href="#/settings/add-vehicle">Add my vehicle</a>' })}</div>`;
+    view.innerHTML = `<div class="page"><div class="page-head"><div><h1>Viewer</h1></div></div>${emptyState({ art: 'car', title: 'No vehicle yet', text: '<span data-for-admin>Add your Tesla first, then watch its footage here.</span>', action: '<a class="btn btn-primary" data-for-admin href="#/settings/add-vehicle">Add my vehicle</a>' })}</div>`;
     return;
   }
   const day = query.get('day');

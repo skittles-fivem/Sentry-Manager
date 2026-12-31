@@ -26,8 +26,11 @@ async function renderPage(el, ctx) {
   const { current, state, alive } = ctx;
   const v = current();
   if (!v) {
-    el.innerHTML =
-      '<h2 class="hero">Add your first vehicle to get started.</h2><a class="btn primary" href="#/settings/vehicles">Add a vehicle</a>';
+    const me = await api('/api/auth/me');
+    if (!alive()) return;
+    el.innerHTML = me.role === 'admin'
+      ? '<h2 class="hero">Add your first vehicle to get started.</h2><a class="btn primary" href="#/settings/vehicles">Add a vehicle</a>'
+      : '<h2 class="hero">No vehicles yet.</h2><p>Recordings will appear here after an administrator adds a vehicle.</p>';
     return;
   }
   // (the first read after a start runs every check, which a slow share can hold up for a minute:

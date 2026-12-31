@@ -4,6 +4,7 @@ import { qs, qsa, h, ico, api, conv, app, car, pickCar, loadCars, loadNotes, bus
 import { hiddenRoute } from '/web/hiddenTabs.js';
 import { errorWords } from '/web/clipFailure.js';
 import { clickedAway } from '/web/clickAway.js';
+import { watchRole, drawWhenFree } from '/web/accountRole.js';
 
 export const PAGES = [
   { id: 'dashboard', label: 'Dashboard', short: 'Dash', icon: 'dash' },
@@ -118,6 +119,7 @@ bus.on('converter-state', converterState);
 let convTimer = 0;
 async function pollConverter() {
   clearTimeout(convTimer);
+  if (!app.admin) return;
   if (document.visibilityState === 'visible' && mountedId !== 'encoder') {
     const r = await conv('getCurrent');
     if (r.ok) converterState(r.value?.state || null);
@@ -307,12 +309,12 @@ async function quick() {
   const mode = window.HorizonSky?.choice || 'auto';
   const items = [
     ['play', 'Play the newest footage', '#/viewer'],
-    ['engine', 'Start a conversion', '#/encoder?new=1'],
-    ...(RUNNING.has(st) ? [['pause', 'Pause the conversion', 'pause']] : st === 'paused' || st === 'paused_network' ? [['play', 'Resume the conversion', 'resume']] : []),
-    ['refresh', v ? `Refresh ${v.name}'s inventory` : 'Refresh the inventory', 'scan'],
+    ...(app.admin ? [['engine', 'Start a conversion', '#/encoder?new=1']] : []),
+    ...(!app.admin ? [] : RUNNING.has(st) ? [['pause', 'Pause the conversion', 'pause']] : st === 'paused' || st === 'paused_network' ? [['play', 'Resume the conversion', 'resume']] : []),
+    ...(app.admin && v ? [['refresh', `Refresh ${v.name}'s inventory`, 'scan']] : []),
     ['check', 'Mark every notification read', 'read'],
     ['film', 'Footage track list', '#/footage'],
-    ['gear', 'Interface and background', '#/settings/interface']
+    app.admin ? ['gear', 'Interface and background', '#/settings/interface'] : ['gear', 'Background and clock', '#/settings/display']
   ];
   await sheet('Quick actions', `<div class="quick">${items.map(([i, l, a]) => `<button class="btn quick-i" type="button" value="${h(a)}">${ico(i)}<span>${h(l)}</span></button>`).join('')}
     ${app.vehicles.length > 1 ? `<label class="fld">Vehicle<select class="in" id="q-car">${app.vehicles.map((x) => `<option value="${h(x.id)}"${x.id === v?.id ? ' selected' : ''}>${h(x.name)}</option>`).join('')}</select></label>` : ''}
@@ -397,6 +399,20 @@ qs('#hz-dlg').addEventListener('keydown', (e) => {
   }
 });
 
+// ---------- what this account may change ----------
+let started = false;
+// the pages that offer an administrator more than a watch-only account
+const drawForRole = drawWhenFree(() => { if (['dashboard', 'encoder', 'policies', 'settings'].includes(mountedId)) render(); });
+/** Asked until the server has answered, and again when the connection is back; waits for the first answer (or its failure). */
+function askRole() {
+  return watchRole(() => api('/api/auth/me'), (admin) => {
+    app.admin = admin;
+    if (!started) return; // (the first page is drawn with it)
+    pollConverter();
+    drawForRole();
+  }).asked;
+}
+
 // ---------- start ----------
 (async () => {
   // at the same time, each under the reads' time limit, so the first page never waits long
@@ -405,9 +421,10 @@ qs('#hz-dlg').addEventListener('keydown', (e) => {
     document.documentElement.classList.toggle('calm-ui', Boolean(s.appearance?.reduceEffects));
     clockPref.h24 = Boolean(s.appearance?.clock24);
   }, () => { /* pages show errors */ });
-  await Promise.all([settings, loadCars().catch(() => {}), loadNotes().catch(() => {})]);
+  await Promise.all([askRole(), settings, loadCars().catch(() => {}), loadNotes().catch(() => {})]);
   drawCarPick();
   drawNoteBadge();
+  started = true;
   render();
   live();
   refreshJobs();

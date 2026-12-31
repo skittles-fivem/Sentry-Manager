@@ -244,7 +244,8 @@ export async function api(path, opts = {}, retried = false) {
   // the answer's body is under the same clock
   const data = await res.json().catch(() => ({}));
   clearTimeout(timer);
-  if (res.status === 401 && !path.startsWith('/api/auth/')) {
+  // (/api/auth/me answers everyone: with nobody in it, the session is over)
+  if ((res.status === 401 && !path.startsWith('/api/auth/')) || (path === '/api/auth/me' && data.user === null)) {
     signedOut();
     throw new ApiError('Signed out', 401);
   }
@@ -304,7 +305,8 @@ export const state = {
   vehicleId: store.get('vehicle', null),
   notes: [],
   power: null,
-  system: null
+  system: null,
+  admin: null // true, false, or null while the server has not said (web/accountRole.js, main.js)
 };
 export const current = () => state.vehicles.find((v) => v.id === state.vehicleId) || state.vehicles[0] || null;
 export const sourceOf = (v) => (v ? v.studioRoot || v.root : null);

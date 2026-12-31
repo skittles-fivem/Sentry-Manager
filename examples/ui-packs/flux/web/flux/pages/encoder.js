@@ -1,6 +1,7 @@
 // Encoder: start, watch and steer conversions through /api/converter/invoke/* and
 // the /api/converter/events stream. Per-lane throughput comes from /api/stats.
 import '/web/vehicleEncoding.js';
+import { adminsOnlyText } from '/web/accountRole.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
 import { resultText, errorWords } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
@@ -57,6 +58,10 @@ const STATE_TONE = { encoding: 'cyan', discovering: 'violet', waiting: 'violet',
 
 export default {
   async mount(el, { params }) {
+    if (!state.admin) {
+      el.innerHTML = `<section class="card"><h2>Encoder</h2><p role="status">${esc(adminsOnlyText(state.admin, 'The Encoder'))}</p><p style="margin-top:12px"><a class="btn" href="#/viewer">Open Viewer</a></p></section>`;
+      return {};
+    }
     let snap = null;
     let problem = ''; // why what converts cannot be shown
     let live = null;

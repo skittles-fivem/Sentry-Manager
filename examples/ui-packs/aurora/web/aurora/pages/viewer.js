@@ -78,7 +78,7 @@ export default {
     const v = current();
     // (the title bar is hidden on the Viewer: its vehicle picker is by the list of recordings)
     if (!v) {
-      body.innerHTML = empty('No vehicle yet', 'Add one in Settings to watch its footage.', `<a class="btn primary" href="#/settings/vehicles/new">${icon('plus')} Add a vehicle</a>`);
+      body.innerHTML = empty('No vehicle yet', '<span data-for-admin>Add one in Settings to watch its footage.</span>', `<a class="btn primary" data-for-admin href="#/settings/vehicles/new">${icon('plus')} Add a vehicle</a>`);
       return {};
     }
     // speed in the units of every page (web/units.js: mph where miles are the custom, until changed on any of them)
@@ -648,12 +648,15 @@ export default {
     let pendingAt = null; // the second asked for while a clip loads (its videos still say 0)
     let waitBack = null; // waiting for a clip the server could not send
     let wanted = -1; // `pauses` when a clip was opened to play (the same still: it is to play)
-    function loadClip(i, at = 0, autoplay = playing) {
+    const BEFORE_EVENT = 8; // an event opens this many seconds before it
+    /** event: the second of the event the clip is opened for, which can be past the clip's real end. */
+    function loadClip(i, at = 0, autoplay = playing, event = null) {
       const mine = ++clipSeq;
       const pausedBefore = pauses; // (a pause from here on keeps it paused)
       waitBack?.();
       waitBack = null;
       pendingAt = Math.max(0, at);
+      const openAt = pendingAt;
       wanted = autoplay ? pauses : -1;
       index = Math.max(0, Math.min(clips.length - 1, i));
       const c = clips[index];
@@ -696,7 +699,10 @@ export default {
         started = true;
         const len = vids[master]?.duration;
         if (fin(len) && len > 0) durations[index] = len;
-        at = now(); // (moved on while it loaded: there)
+        const moved = now() !== openAt; // (moved on while it loaded: there)
+        at = now();
+        // (an event later than the end of its clip, which was cut off: shown from before that end)
+        if (!moved && event !== null && event > durations[index]) at = Math.max(0, durations[index] - BEFORE_EVENT);
         pendingAt = null;
         if (autoplay) skipped = 0;
         // (a camera already there is not sent a seek: even one to where it is
@@ -842,7 +848,9 @@ export default {
       s.setAttribute('aria-valuetext', `${clock(pos)} of ${clock(tot)}`);
       // hundreds of clips (a whole day): no dividers, which would fill the track
       const dividers = clips.length > 1 && clips.length <= (q('#track').clientWidth || 800) / 6;
-      const marks = clips.length > 1 || events.length ? `${(dividers ? clips.slice(1) : []).map((c, i) => `<span class="scrub-clip" style="left:${((offsetOf(i + 1) / tot) * 100).toFixed(2)}%"></span>`).join('')}${events.map((e) => `<span class="scrub-event" title="Event" style="left:${(((offsetOf(e.clip) + e.offset) / tot) * 100).toFixed(2)}%"></span>`).join('')}` : '';
+      // (an event later than the end of its clip, which was cut off, is marked at that end)
+      const eventAt = (e) => offsetOf(e.clip) + Math.min(e.offset, durations[e.clip]);
+      const marks = clips.length > 1 || events.length ? `${(dividers ? clips.slice(1) : []).map((c, i) => `<span class="scrub-clip" style="left:${((offsetOf(i + 1) / tot) * 100).toFixed(2)}%"></span>`).join('')}${events.map((e) => `<span class="scrub-event" title="Event" style="left:${((eventAt(e) / tot) * 100).toFixed(2)}%"></span>`).join('')}` : '';
       if (marks !== drawnMarks) {
         $$('.scrub-clip, .scrub-event', ctrlEl).forEach((x) => x.remove());
         q('#track').insertAdjacentHTML('beforeend', marks);
@@ -1213,7 +1221,7 @@ export default {
       const [atClip, atSec] = String(query?.get('at') || '').split('~');
       const atIdx = atClip ? indexOfKey(clips, atClip) : -1;
       if (atIdx >= 0) loadClip(atIdx, Math.max(0, (Number(atSec) || 0) - 3), auto);
-      else if (ev && recId) loadClip(ev.clip, Math.max(0, ev.offset - 8), auto && motionOK());
+      else if (ev && recId) loadClip(ev.clip, Math.max(0, ev.offset - BEFORE_EVENT), auto && motionOK(), ev.offset);
       else loadClip(0, 0, auto && motionOK());
       moments.load(v.id, day || clips[0]?.key.slice(0, 10));
       paintPlay();

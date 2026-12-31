@@ -108,7 +108,7 @@ export default {
   async mount(el, { params, go, status, alive: here }) {
     const v = car();
     if (!v) {
-      el.innerHTML = `<section class="ptitle hud"><div><h1 class="chrome">Footage</h1></div></section><section class="panel hud"><div class="blank">${ico('car', 'i big')}<p>No vehicle yet. Add one to see its footage.</p><a class="btn go" href="#/settings/vehicles?add=1">${ico('plus')}Add a vehicle</a></div></section>`;
+      el.innerHTML = `<section class="ptitle hud"><div><h1 class="chrome">Footage</h1></div></section><section class="panel hud"><div class="blank">${ico('car', 'i big')}<p>No vehicle yet.<span data-for-admin> Add one to see its footage.</span></p><a class="btn go" data-for-admin href="#/settings/vehicles?add=1">${ico('plus')}Add a vehicle</a></div></section>`;
       return {};
     }
     // back from the Viewer: the same Protected filter, search and place (web/footagePlace.js)
@@ -133,7 +133,7 @@ export default {
     el.innerHTML = `
       <section class="ptitle hud">
         <div><h1 class="chrome">Footage</h1><p id="ft-sum">${h(v.name)} · loading the library…</p></div>
-        <div class="pacts"><button class="btn" type="button" id="ft-scan">${ico('refresh')}Refresh inventory</button><button class="btn" type="button" id="ft-index" title="Read every clip's speed now, for the Viewer's speed graph">${ico('hud')}Index speeds</button><a class="btn" href="#/encoder?new=1">${ico('engine')}Convert</a></div>
+        <div class="pacts"><button class="btn" type="button" id="ft-scan" data-for-admin>${ico('refresh')}Refresh inventory</button><button class="btn" type="button" id="ft-index" data-for-admin title="Read every clip's speed now, for the Viewer's speed graph">${ico('hud')}Index speeds</button><a class="btn" href="#/encoder?new=1" data-for-admin>${ico('engine')}Convert</a></div>
       </section>
       <div id="ft-usb" hidden></div>
       <section class="hud panel ft-filters" aria-label="Filters">
@@ -273,7 +273,7 @@ export default {
       keepPlace($('#ft-days'), f.day, () => paint($('#ft-days'), `<button type="button" class="album${f.day ? '' : ' on'}" data-day="" aria-pressed="${!f.day}">
           <span class="album-art all" aria-hidden="true">${ico('horizon')}</span>
           <span class="album-t"><b>All days</b><span class="small dim">${count(days.recordings || 0, 'track')} · ${!exact && list.length < days.total ? 'over ' : ''}${size(all)}</span></span></button>
-        ${days.error ? `<p class="small badtx">${h(days.error)}</p>${driveGone(days.error) ? `<button class="btn sm" type="button" data-drive-gone>${DRIVE_GONE.button}</button>` : ''}` : ''}
+        ${days.error ? `<p class="small badtx">${h(days.error)}</p>${driveGone(days.error) ? `<button class="btn sm" type="button" data-drive-gone data-for-admin>${DRIVE_GONE.button}</button>` : ''}` : ''}
         ${list.map((d) => {
           const cats = Object.entries(d.byCategory || {});
           const enc = d.clips ? Math.round((d.encoded / d.clips) * 100) : 0;

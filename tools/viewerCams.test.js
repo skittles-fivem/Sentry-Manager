@@ -248,6 +248,35 @@ test('aurora: one camera large loads that one and the leading one; all of them a
   assert.deepEqual([vids.back.src, vids.back.currentTime, vids.front.currentTime], ['a-back', 12, 12]);
 });
 
+test('aurora: an event later than the end of its clip keeps its mark at that end, and opens before it', async () => {
+  const open = async (length, moveTo = null) => {
+    const vids = Object.fromEntries(CAMS.map((c) => [c, new Video()]));
+    const durations = [60];
+    const env = {
+      ...await camSync(), showLarge: none,
+      CAMS, vids, NAMES: {}, opts: { speed: 1 }, dead: false, durations, clips: [{ key: 'a', cams: files('a') }], media: String,
+      camEl: () => ({ classList: { add: none, remove: none } }), note: none, scrubPos: null, scrubber: { warm: none, show: none, release: none },
+      ahead: { follow: none, clear: none }, readyTogether: async () => {}, title: none, loadTelemetry: none, paint: none, play: none, fin: Number.isFinite
+    };
+    const page = run(env, `let index = 0; let master = null; let playing = false; let focus = null;
+      ${between(viewer('aurora'), '    function pickMaster() {', '    function play() {')}
+      function now() { return pendingAt ?? vids[master].currentTime; }
+      return { loadClip, move(to) { pendingAt = to; } };`);
+    page.loadClip(0, 45 - 8, false, 45);
+    if (moveTo !== null) page.move(moveTo);
+    vids.front.ready(length);
+    const offsetOf = () => 0;
+    const eventAt = run({ offsetOf, durations }, `${between(viewer('aurora'), '      const eventAt = ', '      const marks = ')} return eventAt;`);
+    return [vids.front.currentTime, vids.back.currentTime, eventAt({ clip: 0, offset: 45 })];
+  };
+  assert.deepEqual(await open(60), [37, 37, 45], 'a whole clip: 8 seconds before the event');
+  assert.deepEqual(await open(38), [30, 30, 38], 'cut off before the event: at its end');
+  assert.deepEqual(await open(5), [0, 0, 5]);
+  assert.deepEqual(await open(38, 12), [12, 12, 38], 'moved on while it loaded: there');
+  // every event has its mark
+  assert.match(viewer('aurora'), /\$\{events\.map\(\(e\) => `<span class="scrub-event"[^`]*eventAt\(e\) \/ tot/);
+});
+
 test('daylight: only a phone held sideways hides the small cameras', () => {
   const of = (matches, focus, s) => run({ matchMedia: () => ({ matches }), st: { focus }, present: CAMS },
     `${between(viewer('daylight'), '  const onlyBig = ', '  const cantLead')} return camsFor;`)(s);

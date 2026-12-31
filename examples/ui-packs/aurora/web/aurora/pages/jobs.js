@@ -17,7 +17,7 @@ export default {
     let asked = 0; // (a newer load is under way: its answer counts)
     let scope = store.get('jobs-scope', 'all');
     if (scope !== 'all' && !state.vehicles.some((v) => v.id === scope)) scope = 'all';
-    actions.innerHTML = `${state.vehicles.length > 1 ? `<label class="veh-pick"><span class="sr-only">Vehicle</span>${icon('car')}<select class="input" id="j-scope"><option value="all">All vehicles</option>${state.vehicles.map((v) => `<option value="${esc(v.id)}"${v.id === scope ? ' selected' : ''}>${esc(v.name)}</option>`).join('')}</select></label>` : ''}<button class="btn" type="button" id="j-clear">${icon('x')} Clear finished</button>`;
+    actions.innerHTML = `${state.vehicles.length > 1 ? `<label class="veh-pick"><span class="sr-only">Vehicle</span>${icon('car')}<select class="input" id="j-scope"><option value="all">All vehicles</option>${state.vehicles.map((v) => `<option value="${esc(v.id)}"${v.id === scope ? ' selected' : ''}>${esc(v.name)}</option>`).join('')}</select></label>` : ''}<button class="btn" type="button" id="j-clear" data-for-admin>${icon('x')} Clear finished</button>`;
 
     async function load() {
       const mine = ++asked;

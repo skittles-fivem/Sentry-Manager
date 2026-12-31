@@ -245,7 +245,7 @@ function dayCard(v, d) {
 }
 
 function noVehicle(view) {
-  view.innerHTML = `<div class="page"><div class="page-head"><div><h1>Footage</h1></div></div>${emptyState({ art: 'car', title: 'No vehicle yet', text: 'Add your Tesla and its footage shows up here, day by day.', action: '<a class="btn btn-primary" href="#/settings/add-vehicle">Add my vehicle</a>' })}</div>`;
+  view.innerHTML = `<div class="page"><div class="page-head"><div><h1>Footage</h1></div></div>${emptyState({ art: 'car', title: 'No vehicle yet', text: '<span data-for-admin>Add your Tesla and its footage shows up here, day by day.</span>', action: '<a class="btn btn-primary" data-for-admin href="#/settings/add-vehicle">Add my vehicle</a>' })}</div>`;
 }
 
 export async function render(ctx) {
@@ -285,21 +285,21 @@ async function renderDays(ctx, v) {
     const lists = [...byMonth].map(([k, list]) => `<h2 class="month-label">${esc(new Date(`${k}-15T12:00:00`).toLocaleDateString(undefined, { month: 'long', year: 'numeric' }))}</h2>
       <div class="day-grid">${list.map((d) => dayCard(v, d)).join('')}</div>`).join('');
     const empty = data.error
-      ? emptyState({ art: 'alert', title: 'Can’t read the footage right now', text: esc(data.error), action: '<button class="btn btn-primary" type="button" id="scan2">Try again</button>' })
+      ? emptyState({ art: 'alert', title: 'Can’t read the footage right now', text: esc(data.error), action: '<button class="btn btn-primary" type="button" id="scan2" data-for-admin>Try again</button>' })
       : data.scanning && !data.days.length ? emptyState({ art: 'film', title: 'Looking through the footage…', text: 'This can take a minute the first time.' })
         : emptyState({ art: 'film', title: view$.category === 'all' && !view$.onlyProtected ? 'No footage yet' : 'Nothing matches', text: view$.category === 'all' && !view$.onlyProtected ? `Once ${esc(v.name)} records something, it shows up here.` : 'Try another filter.', action: view$.category !== 'all' || view$.onlyProtected ? '<button class="btn btn-soft" type="button" id="reset-filter">Show everything</button>' : '' });
     view.innerHTML = `<div class="page">
       <div class="page-head"><div><h1>Footage</h1><p class="lede">${plural(data.total, 'day')} · ${plural(data.recordings, 'recording')}${data.scannedAt ? ` · up to date as of ${ago(data.scannedAt)}` : ''}${data.scanning ? ' · looking for new footage…' : ''}</p></div>
-        <div class="head-actions">${vehiclePicker()}<button class="btn" type="button" id="scan">${icon('refresh')} <span>Refresh</span></button><button class="btn" type="button" id="speed-index" title="Read every clip's speed now, for the Viewer's speed graph">${icon('refresh')} <span>Index speeds</span></button></div></div>
+        <div class="head-actions">${vehiclePicker()}<button class="btn" type="button" id="scan" data-for-admin>${icon('refresh')} <span>Refresh</span></button><button class="btn" type="button" id="speed-index" data-for-admin title="Read every clip's speed now, for the Viewer's speed graph">${icon('refresh')} <span>Index speeds</span></button></div></div>
       <div id="dl-usb" hidden></div>
       <div class="toolbar"><div class="filter-chips" role="group" aria-label="Show">
         ${CATS.map(([k, label]) => `<button type="button" class="filter-chip" data-cat="${k}" aria-pressed="${view$.category === k}">${label}</button>`).join('')}
         <button type="button" class="filter-chip" id="only-prot" aria-pressed="${Boolean(view$.onlyProtected)}">${icon('lock')} Protected</button>
         ${view$.onlyProtected ? `<button type="button" class="filter-chip" id="no-star" aria-pressed="${view$.onlyProtected === 'nostar'}" title="${esc(PROTECTED_HELP)}">Without a star</button>` : ''}</div></div>
-      ${driveGone(data.error) ? `<div class="note note-warn">${icon('alert')}<span>${esc(data.error)} <button class="btn btn-sm" type="button" id="drive-gone">${DRIVE_GONE.button}</button></span></div>` : ''}
+      ${driveGone(data.error) ? `<div class="note note-warn">${icon('alert')}<span>${esc(data.error)} <button class="btn btn-sm" type="button" id="drive-gone" data-for-admin>${DRIVE_GONE.button}</button></span></div>` : ''}
       <div class="footage-layout">
         <div>${data.dates.length ? calendar(data.dates, month, null) : ''}
-          <div class="card" style="margin-top:16px"><h3>Save space</h3><p class="muted small" style="margin:6px 0 12px">Convert this car’s footage to a smaller format. Every clip stays watchable.</p><a class="btn btn-soft btn-block" href="#/encoder?vehicle=${enc(v.id)}">Review conversion</a></div></div>
+          <div class="card" style="margin-top:16px" data-for-admin><h3>Save space</h3><p class="muted small" style="margin:6px 0 12px">Convert this car’s footage to a smaller format. Every clip stays watchable.</p><a class="btn btn-soft btn-block" href="#/encoder?vehicle=${enc(v.id)}">Review conversion</a></div></div>
         <div>${data.days.length ? lists : empty}
           ${data.total > data.days.length && view$.shown < 100 ? '<div class="row" style="justify-content:center"><button class="btn" type="button" id="older">Show older days</button></div>' : ''}
           ${data.total > 100 && view$.shown >= 100 ? `<p class="muted small" style="text-align:center">Showing the newest 100 days. Use the calendar to jump to an older one.</p>` : ''}

@@ -5,6 +5,7 @@ import { $, $$, esc, icon, api, state, loadVehicles, loadNotes, setVehicle, on, 
 import { createSky } from './sky.js';
 import { hiddenRoute } from '/web/hiddenTabs.js';
 import { comingBack } from '/web/footagePlace.js';
+import { watchRole } from '/web/accountRole.js';
 
 // Each page's code is fetched the first time it is opened (the first page needs
 // only its own). What its window shows before then (the title bar: title,
@@ -140,6 +141,7 @@ let active = null; // { route, ctl, win }
 let opening = null; // the page still loading its content (active is null until it is done)
 let pending = new Set();
 let seq = 0;
+let failed = false; // the page shows an error in place of its content: tried again when the connection is back
 
 // pages that moved inside another as its sub-tab: their old addresses open them there
 const MOVED = { driving: 'drives/driving', map: 'drives/map', vehicles: 'policies/per-car', nodes: 'settings/nodes' };
@@ -165,6 +167,7 @@ window.auroraGo = go;
 
 async function render() {
   const my = ++seq;
+  failed = false;
   const { route, params, query } = parseHash();
   const page = PAGES[route];
   toggleMore(false);
@@ -228,6 +231,7 @@ async function render() {
     try {
       ctl = await mod.mount(ctx);
     } catch (err) {
+      if (my === seq) failed = true;
       if (my === seq) ctx.body.innerHTML = `<div class="empty"><h3>Something went wrong</h3><p class="muted">${esc(err.message)}</p><button class="btn" type="button" data-retry>Try again</button></div>`;
       ctx.body.querySelector('[data-retry]')?.addEventListener('click', () => render());
     }
@@ -241,6 +245,9 @@ async function render() {
   active = { route, ctl, win, page: mod || page };
 }
 
+/** The connection is back: a page that could not be drawn is drawn, as with Try again. */
+const tryFailed = () => { if (failed) render(); };
+window.addEventListener('online', tryFailed);
 window.addEventListener('hashchange', () => {
   // (back from the Viewer, Footage goes to the hour or recording that was pressed; asked first,
   // the page takes that place from the history when it is made)
@@ -349,6 +356,7 @@ function connect() {
       window.dispatchEvent(new Event('sentry-live-again'));
     }
     helloSeen = true;
+    tryFailed();
   });
   es.addEventListener('changed', async (e) => {
     let topics = [];
@@ -449,6 +457,8 @@ document.addEventListener('error', (e) => {
 
 // ---------- start ----------
 renderDock();
+// (shows the controls marked data-for-admin; the pages ask by themselves what they draw)
+watchRole(() => api('/api/auth/me'), () => {});
 (async () => {
   // at the same time, each under the reads' time limit, so the first page never waits long
   const settings = api('/api/settings').then((s) => {

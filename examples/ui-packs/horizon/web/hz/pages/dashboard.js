@@ -23,7 +23,7 @@ export default {
     let dayInfo = null;
     const hist = { cpu: [], mem: [], gpu: [], power: [], rx: [], tx: [], dr: [], dw: [], temp: [] };
     const log = { level: local.get('log.level', 'problems'), text: '', scope: '', follow: local.get('log.follow', true), lines: [], mark: '' };
-    let admin = false; // (some pages are for an admin only: no buttons and links to them before that is known)
+    const { admin } = app; // (known or not: main.js draws the page again when the server says otherwise)
 
     el.innerHTML = `
       <section class="cluster hud" aria-label="Instrument cluster">
@@ -47,11 +47,11 @@ export default {
           <div id="d-alerts"></div>
         </section>
         <div class="stack">
-          <section class="panel hud" aria-label="Vehicles">${panelHead(`${ico('car')}Vehicles`, '<a class="btn sm" href="#/settings/vehicles">Garage</a>')}<div id="d-cars"></div></section>
+          <section class="panel hud" aria-label="Vehicles">${panelHead(`${ico('car')}Vehicles`, app.admin ? '<a class="btn sm" href="#/settings/vehicles">Garage</a>' : '')}<div id="d-cars"></div></section>
           <section class="panel hud orange" aria-label="Attention">${panelHead(`${ico('warn')}Attention`, '<a class="btn sm" href="#/alerts">All alerts</a>')}<div id="d-attn"></div></section>
         </div>
         <div class="stack">
-          <section class="panel hud cyan" aria-label="Encoder">${panelHead(`${ico('engine')}Engine room`, '<a class="btn sm" href="#/encoder">Encoder</a>')}<div id="d-enc"></div></section>
+          <section class="panel hud cyan" aria-label="Encoder">${panelHead(`${ico('engine')}Engine room`, app.admin ? '<a class="btn sm" href="#/encoder">Encoder</a>' : '')}<div id="d-enc"></div></section>
           <section class="panel hud" aria-label="Storage">${panelHead(`${ico('disk')}Storage`)}<div id="d-fs"></div></section>
         </div>
       </div>
@@ -59,7 +59,7 @@ export default {
         <section class="panel hud" aria-label="GPUs and sensors">${panelHead(`${ico('temp')}GPUs and sensors`)}<div id="d-gpu"></div></section>
         <section class="panel hud" aria-label="Disks and processes">${panelHead(`${ico('jobs')}Disks and processes`)}<div id="d-procs"></div></section>
       </div>
-      <section class="panel hud blackbox" aria-label="Server log">
+      ${app.admin ? `<section class="panel hud blackbox" aria-label="Server log">
         ${panelHead(`${ico('flag')}Black box <span class="faint tiny" id="d-logn"></span>`, `<a class="btn sm" href="/api/logs/download" download>${ico('download')}Download</a><button class="btn sm" type="button" id="d-logclear">Clear…</button>`)}
         <div class="row logbar">
           ${segs('lvl', [['problems', 'Warnings + errors'], ['all', 'Everything']], log.level, 'Log level')}
@@ -70,7 +70,7 @@ export default {
         </div>
         <div class="logbox" id="d-log" tabindex="0" aria-label="Log lines"></div>
         <details class="arch" id="d-arch"><summary>Cleared logs (archives)</summary><div id="d-archl" class="small dim">Loading…</div></details>
-      </section>`;
+      </section>` : ''}`;
     const $ = (s) => el.querySelector(s);
 
     // ---------- trip counters + gauges from the vehicle ----------
@@ -262,7 +262,7 @@ export default {
       const e = s.encoder;
       $('#d-enc').innerHTML = e ? `<div class="row"><span class="pill ${e.running ? 'cyan' : 'org'}">${h(e.state || 'idle')}</span><span class="small dim">${e.workers.length} of ${e.concurrency ?? '—'} lanes busy${e.device ? ` · ${h(e.device.encoder)}${e.device.gpuName ? ` on ${h(e.device.gpuName)}` : ''}` : ''}</span></div>
           ${e.workers.map((w) => `<div class="lane-mini"><span class="mono ell small">${h(String(w.relativePath || '').split('/').pop())}</span>${bar(w.durationUs ? (w.outTimeUs / w.durationUs) * 100 : 0)}<span class="num small">${ok(w.fps) ? `${Math.round(w.fps)} fps` : ''}</span></div>`).join('')}
-          <p class="small faint">${fixed(e.run?.clips)} clips this run, ${size(e.run?.savedB)} smaller${e.run && ok(e.run.wh) ? ` · ${wh(e.run.wh)}${e.run.nodeWh > 0 ? ` (${wh(e.run.nodeWh)} on nodes)` : ''}` : ''}</p>` : '<p class="small dim">The engine is idle. No conversion is running.</p><a class="btn sm" href="#/encoder?new=1">' + ico('play') + 'Start a conversion</a>';
+          <p class="small faint">${fixed(e.run?.clips)} clips this run, ${size(e.run?.savedB)} smaller${e.run && ok(e.run.wh) ? ` · ${wh(e.run.wh)}${e.run.nodeWh > 0 ? ` (${wh(e.run.nodeWh)} on nodes)` : ''}` : ''}</p>` : '<p class="small dim">The engine is idle. No conversion is running.</p>' + (admin ? '<a class="btn sm" href="#/encoder?new=1">' + ico('play') + 'Start a conversion</a>' : '');
       $('#d-fs').innerHTML = (s.filesystems || []).map((f) => {
         const u = ok(f.usedB) && f.totalB ? (f.usedB / f.totalB) * 100 : null;
         return `<div class="fs"><div class="row"><b>${h(f.label)}</b><span class="num small dim">${u === null ? '—' : `${size(f.freeB)} free`}</span></div>${bar(u, u > 92 ? 'red' : u > 80 ? 'org' : '')}<p class="mono tiny faint ell">${h(f.path)}</p>
@@ -274,7 +274,7 @@ export default {
     function drawCars() {
       const box = $('#d-cars');
       if (!app.vehicles.length) {
-        box.innerHTML = '<p class="dim small">No vehicles yet.</p><a class="btn go sm" href="#/settings/vehicles?add=1">' + ico('plus') + 'Add a vehicle</a>';
+        box.innerHTML = '<p class="dim small">No vehicles yet.</p>' + (app.admin ? '<a class="btn go sm" href="#/settings/vehicles?add=1">' + ico('plus') + 'Add a vehicle</a>' : '');
         return;
       }
       // space the conversions won back: per car on its row, all cars on the top line
@@ -292,7 +292,7 @@ export default {
           <div class="row">${cats}</div>
           <div data-savings-chart="${h(v.id)}"></div>
           ${sh.warning ? `<p class="small warm">${h(sh.warning)}</p>` : ''}${sh.lastError ? `<p class="small badtx">${h(sh.lastError)}</p>${sh.hint ? `<p class="small dim wrap-any">${h(sh.hint)}</p>` : ''}` : v.scanError ? `<p class="small badtx">${h(v.scanError)}</p>` : v.scanPartial ? `<p class="small warm">Part of the footage can’t be read. ${h(v.scanPartial)}</p>` : ''}
-          <div class="row"><button class="btn sm" type="button" data-scan="${h(v.id)}">${ico('refresh')}Refresh inventory</button>${sh.healthy ? '' : `<button class="btn sm" type="button" data-recon="${h(v.id)}">Reconnect</button>`}</div></div>`;
+          ${app.admin ? `<div class="row"><button class="btn sm" type="button" data-scan="${h(v.id)}">${ico('refresh')}Refresh inventory</button>${sh.healthy ? '' : `<button class="btn sm" type="button" data-recon="${h(v.id)}">Reconnect</button>`}</div>` : ''}</div>`;
       }).join('');
       box.querySelectorAll('[data-scan]').forEach((b) => { b.onclick = () => act(b, async () => { await api(`/api/vehicles/${encodeURIComponent(b.dataset.scan)}/scan`, { body: {} }); toast('Refreshing the inventory. Jobs shows the progress.'); }); });
       box.querySelectorAll('[data-recon]').forEach((b) => { b.onclick = () => act(b, async () => { await api(`/api/vehicles/${encodeURIComponent(b.dataset.recon)}/reconnect`, { body: {} }); toast('Reconnecting…'); }); });
@@ -341,27 +341,29 @@ export default {
         $('#d-archl').innerHTML = archives.length ? `<ul class="arch-l">${archives.map((a) => `<li><a class="btn sm" href="/api/logs/archive/${encodeURIComponent(a.name)}" download>${ico('download')}${h(stampFull(a.at))}</a> <span class="faint small">${size(a.bytes)}</span></li>`).join('')}</ul>` : 'None yet. Clear moves the log here instead of deleting it.';
       } catch (err) { $('#d-archl').textContent = err.message; }
     }
-    onSegs(el, 'lvl', (v) => { log.level = v; log.mark = ''; local.set('log.level', v); loadLog(); });
-    $('#d-logq').addEventListener('input', debounce((e) => { log.text = e.target.value; drawLog(); }, 120));
-    $('#d-logscope').onchange = (e) => { log.scope = e.target.value; drawLog(); };
-    $('#d-log').addEventListener('click', (e) => {
-      if (!e.target.closest('[data-log-clear]')) return;
-      log.text = '';
-      log.scope = '';
-      $('#d-logq').value = '';
-      $('#d-logscope').value = '';
-      drawLog();
-      $('#d-logq').focus(); // (the button is gone)
-    });
-    $('#d-follow').onchange = (e) => { log.follow = e.target.checked; local.set('log.follow', log.follow); };
-    $('#d-logref').onclick = loadLog;
-    $('#d-logclear').onclick = async () => {
-      if (!(await ask({ title: 'Clear the log?', body: '<p>The log starts empty. Nothing is lost: the current lines move to the archives below and stay downloadable.</p>', yes: 'Clear log' }))) return;
-      await act($('#d-logclear'), async () => { await api('/api/logs/clear', { body: {} }); toast('Log cleared. The earlier lines are under Cleared logs.'); });
-      loadLog();
-      loadArch();
-    };
-    $('#d-arch').addEventListener('toggle', (e) => { if (e.target.open) loadArch(); });
+    if (app.admin) {
+      onSegs(el, 'lvl', (v) => { log.level = v; log.mark = ''; local.set('log.level', v); loadLog(); });
+      $('#d-logq').addEventListener('input', debounce((e) => { log.text = e.target.value; drawLog(); }, 120));
+      $('#d-logscope').onchange = (e) => { log.scope = e.target.value; drawLog(); };
+      $('#d-log').addEventListener('click', (e) => {
+        if (!e.target.closest('[data-log-clear]')) return;
+        log.text = '';
+        log.scope = '';
+        $('#d-logq').value = '';
+        $('#d-logscope').value = '';
+        drawLog();
+        $('#d-logq').focus(); // (the button is gone)
+      });
+      $('#d-follow').onchange = (e) => { log.follow = e.target.checked; local.set('log.follow', log.follow); };
+      $('#d-logref').onclick = loadLog;
+      $('#d-logclear').onclick = async () => {
+        if (!(await ask({ title: 'Clear the log?', body: '<p>The log starts empty. Nothing is lost: the current lines move to the archives below and stay downloadable.</p>', yes: 'Clear log' }))) return;
+        await act($('#d-logclear'), async () => { await api('/api/logs/clear', { body: {} }); toast('Log cleared. The earlier lines are under Cleared logs.'); });
+        loadLog();
+        loadArch();
+      };
+      $('#d-arch').addEventListener('toggle', (e) => { if (e.target.open) loadArch(); });
+    }
 
     // ---------- polling ----------
     async function poll() {
@@ -380,16 +382,10 @@ export default {
       }
       timer = setTimeout(poll, 2000);
     }
-    logTimer = setInterval(() => { if (log.follow && document.visibilityState === 'visible') loadLog(); }, 5000);
+    if (admin) logTimer = setInterval(() => { if (log.follow && document.visibilityState === 'visible') loadLog(); }, 5000);
     agoTimer = setInterval(() => { if (document.visibilityState === 'visible') liveDraw([el.querySelector('.cluster'), $('#d-attn')], drawAges); }, 30000);
 
     wireAlertButtons($('#d-attn'));
-    api('/api/auth/me').then((me) => {
-      admin = me?.role === 'admin';
-      if (!alive || !admin) return;
-      liveDraw($('#d-attn'), drawAttn);
-      if (log.lines.length) liveDraw($('#d-log'), drawLog);
-    }, () => {});
 
     await loadDays();
     drawCluster();
@@ -397,7 +393,7 @@ export default {
     drawAttn();
     await prefill();
     poll();
-    loadLog();
+    if (app.admin) loadLog();
 
     return {
       unmount() { alive = false; clearTimeout(timer); clearInterval(logTimer); clearInterval(agoTimer); },
@@ -406,9 +402,9 @@ export default {
         if (t.includes('notifications')) { liveDraw($('#d-attn'), drawAttn); liveDraw($('#d-lamps'), drawLamps); }
       },
       async onCar() { await loadDays(); drawCluster(); },
-      keys: [['l', 'Focus the log filter']],
+      keys: app.admin ? [['l', 'Focus the log filter']] : [],
       onKey(e) {
-        if (e.key === 'l') { $('#d-logq').focus(); return true; }
+        if (app.admin && e.key === 'l') { $('#d-logq').focus(); return true; }
         return false;
       }
     };
