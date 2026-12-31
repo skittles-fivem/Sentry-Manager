@@ -479,7 +479,14 @@ pub const SYSTEM_FOLDER_RESULT: &str = "system-folder";
 pub const CUT_OFF_RESULT: &str = "source-cut-off";
 pub const DAMAGED_RESULT: &str = "source-damaged";
 pub const TIMING_RESULT: &str = "source-timing-unsupported";
-pub const LEFT_RESULTS: [&str; 3] = [CUT_OFF_RESULT, DAMAGED_RESULT, TIMING_RESULT];
+/// one with sound or any other track beside its video: the converted file would not have it
+pub const EXTRA_TRACK_RESULT: &str = "extra-track";
+pub const LEFT_RESULTS: [&str; 4] = [CUT_OFF_RESULT, DAMAGED_RESULT, TIMING_RESULT, EXTRA_TRACK_RESULT];
+/// the result of a clip of a recording protected in Footage: an in-place job leaves it as recorded.
+/// Never kept as settled, so it converts once it is not protected any more
+pub const PROTECTED_RESULT: &str = "protected";
+/// which clips are protected could not be read, so no original is replaced
+pub const PROTECTION_UNREADABLE: &str = "PROTECTION_UNREADABLE";
 /// a file changed this lately may still be written: what is wrong with it is not taken for damage
 pub const SETTLED_MS: f64 = 10.0 * 60_000.0;
 
@@ -527,6 +534,8 @@ pub struct Options {
     pub known_codecs: Option<KnownCodecs>,
     /// the clips an in-place job begins with, before the disk is searched (only the real service has it)
     pub footage_list: Option<FootageList>,
+    /// the clips the owner protected, left as recorded by in-place jobs (only the real service has it)
+    pub protection: Option<Protection>,
     /// how long one MP4 header check may take before the clip takes the normal path
     pub header_check_timeout_ms: u64,
     /// resolveDevice(id): a lane's device from the devices the container has
@@ -575,6 +584,7 @@ impl Options {
             converted_index: None,
             known_codecs: None,
             footage_list: None,
+            protection: None,
             header_check_timeout_ms: 20_000,
             resolve_device: None,
             default_device: None,
@@ -960,6 +970,12 @@ pub type KnownCodec = Arc<dyn Fn(&Value) -> Option<&'static str> + Send + Sync>;
 pub type KnownCodecs = Arc<dyn Fn(&Value) -> Option<KnownCodec> + Send + Sync>;
 /// The files of a job's folder as the footage list has them now (None: it has no list).
 pub type FootageList = Arc<dyn Fn(&Value) -> Option<Vec<super::scanner::ListedFile>> + Send + Sync>;
+
+/// Whether a clip as the search found it is protected (no file or database is read for it).
+pub type ProtectedClips = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
+/// The clips protected now, for a job's config: every one, or to ask about the one clip given (which
+/// is less to put together). Err: it could not be read, and nothing may be replaced.
+pub type Protection = Arc<dyn Fn(&Value, Option<&Value>) -> Result<ProtectedClips, String> + Send + Sync>;
 
 /// createConverterJobService
 #[derive(Clone)]

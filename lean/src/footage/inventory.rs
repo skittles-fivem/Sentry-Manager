@@ -175,7 +175,7 @@ fn hash_id(s: &str) -> String {
     h.digest().to_string()[0..16].to_string()
 }
 
-fn dirname(rel: &str) -> &str {
+pub(crate) fn dirname(rel: &str) -> &str {
     rel.rfind('/').map_or(".", |i| &rel[..i])
 }
 pub(crate) fn basename(rel: &str) -> &str {

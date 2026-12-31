@@ -191,6 +191,27 @@ cut off, damaged or has a frame timing that cannot be carried over is not a
 failure: when originals are replaced it is left as it is and listed under
 Skipped with the reason.
 
+**Protected recordings are never replaced.** When originals are replaced, the
+clips of a recording protected in Footage (by hand or by a star) are left as
+recorded and listed under Skipped as protected. This is looked at when the
+clips are found, before each encode, and once more right before the converted
+clip takes its original's place, so protecting a recording while the job runs
+is enough: at most the clip being saved at that moment is already converted.
+If the server cannot read what is protected, it replaces nothing: the clips
+fail with that reason (*Retry failed* runs them again), and automatic
+conversion starts nothing until it can. An automatic conversion never starts
+for protected clips alone, and does not list the ones it finds; once a
+recording is no longer protected, the next one converts it. A separate
+destination converts protected clips too, as it never touches an original.
+
+**Clips with sound keep their original.** The converted file holds the video
+and its driving data, nothing else. Tesla's own clips have no other track. A
+clip that has one (sound added by another program, for example) is left as it
+is when originals are replaced, and is listed under Skipped with the reason,
+before anything is encoded. With a separate destination it is converted
+without the sound, or fails when the sound's timing cannot be read; the
+original stays either way.
+
 Two frames at one time, as a car's computer writes them when it stalls for a
 moment, are converted: one of them is left out, and every other shown frame
 keeps its time. Where frames were lost around them too, the server decodes the

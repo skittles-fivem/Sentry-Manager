@@ -274,6 +274,7 @@ pub struct HarnessOptions {
     pub clip_limit: Option<usize>,
     pub known_codecs: Option<super::KnownCodecs>,
     pub footage_list: Option<super::FootageList>,
+    pub protection: Option<super::Protection>,
     pub outcome: Option<Outcome>,
     pub broken_encodes: bool,
     /// how long each header read of the search takes
@@ -282,7 +283,7 @@ pub struct HarnessOptions {
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, untested: None, away: Default::default(), free_space: None, clip_limit: None, known_codecs: None, header_takes: Duration::ZERO, footage_list: None, outcome: None, broken_encodes: false }
+        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, untested: None, away: Default::default(), free_space: None, clip_limit: None, known_codecs: None, header_takes: Duration::ZERO, footage_list: None, protection: None, outcome: None, broken_encodes: false }
     }
 }
 
@@ -328,6 +329,7 @@ impl Harness {
         ro.hold_discovered = o.hold_discovered.clone();
         ro.known_codecs = o.known_codecs.clone();
         ro.footage_list = o.footage_list.clone();
+        ro.protection = o.protection.clone();
         let mut disc = Discovery::new(None);
         let dev3 = devices.clone();
         disc.fixed = Some(Arc::new(move || dev3.clone()));
@@ -1262,6 +1264,154 @@ fn an_in_place_job_begins_with_the_footage_list_and_the_search_adds_what_it_lack
     assert_eq!(names, [2, 3, 4, 5, 0, 1].map(clip_name), "the list's first, then what the search found");
     assert_eq!(job["discoveryComplete"], true);
     assert_eq!(job["items"][1]["sourceBytes"], 4000, "its size as it is now");
+}
+
+/// The clips protected now, by the number of their name; Err while `unread`.
+#[derive(Clone, Default)]
+struct Kept {
+    clips: Arc<Mutex<Vec<usize>>>,
+    unread: Arc<AtomicBool>,
+    /// how often they were read
+    reads: Arc<AtomicUsize>,
+}
+impl Kept {
+    fn of(clips: &[usize]) -> Kept {
+        Kept { clips: Arc::new(Mutex::new(clips.to_vec())), ..Default::default() }
+    }
+    fn set(&self, clips: &[usize]) {
+        *self.clips.lock().unwrap() = clips.to_vec();
+    }
+    fn protection(&self) -> super::Protection {
+        let me = self.clone();
+        Arc::new(move |config: &Value, _only: Option<&Value>| {
+            assert_eq!(config["outputMode"], "replace", "a separate folder never touches an original");
+            me.reads.fetch_add(1, Ordering::SeqCst);
+            if me.unread.load(Ordering::SeqCst) {
+                return Err("database disk image is malformed".into());
+            }
+            let kept: Vec<String> = me.clips.lock().unwrap().iter().map(|i| clip_name(*i)).collect();
+            Ok(Arc::new(move |d: &Value| kept.iter().any(|k| d["relativePath"].as_str().unwrap().ends_with(k.as_str()))) as super::ProtectedClips)
+        })
+    }
+}
+/// each clip's end, by its place in the folder
+fn ends(job: &Value) -> Vec<String> {
+    let mut all: Vec<(String, String)> = job["items"].as_array().unwrap().iter().map(|i| (i["relativePath"].as_str().unwrap().to_string(), format!("{}:{}", i["state"].as_str().unwrap(), i["resultCode"].as_str().unwrap_or("")))).collect();
+    all.sort();
+    all.into_iter().map(|x| x.1).collect()
+}
+fn in_place(over: Value) -> Value {
+    let mut c = json!({ "outputMode": "replace", "destinationRoot": null, "replacementConfirmed": true });
+    for (k, v) in over.as_object().unwrap() {
+        c[k] = v.clone();
+    }
+    c
+}
+
+/// Protected clips stay as recorded in an in-place job, whether the footage list has them or the disk
+/// search finds them, their headers unread; a separate folder gets them converted.
+#[test]
+fn protected_clips_are_left_as_recorded_by_an_in_place_job() {
+    let kept = Kept::of(&[1, 3]);
+    let files: Arc<Mutex<Vec<crate::converter::scanner::ListedFile>>> = Default::default();
+    let f2 = files.clone();
+    let list: super::FootageList = Arc::new(move |_: &Value| Some(f2.lock().unwrap().clone()));
+    let h = Harness::new(HarnessOptions { clips: 5, hold: false, verify_ok: true, footage_list: Some(list), protection: Some(kept.protection()), ..Default::default() });
+    let root = fs::canonicalize(h.dir.path().join("footage")).unwrap();
+    let bytes = |i: usize| fs::read(root.join("RecentClips").join(clip_name(i))).unwrap();
+    // to a separate folder first: every clip, and protection is not asked for
+    let id = h.service().start(&h.config(json!({}))).unwrap();
+    assert_eq!(ends(&h.finish_job(&id)), ["completed:converted"; 5]);
+    let encoded = h.spawned().len();
+    h.header_reads.lock().unwrap().clear();
+    // (the list has the first three; the search finds the others)
+    *files.lock().unwrap() = (0..3).map(|i| {
+        let rel = format!("RecentClips/{}", clip_name(i));
+        let st = fs::metadata(root.join(&rel)).unwrap();
+        crate::converter::scanner::ListedFile { size: st.len(), mtime_ms: crate::converter::jobstore::mtime_ms(&st), rel }
+    }).collect();
+    let id = h.service().start(&h.config(in_place(json!({ "sourceRoot": root })))).unwrap();
+    let job = h.finish_job(&id);
+    assert_eq!(ends(&job), ["completed:converted", "skipped:protected", "completed:converted", "skipped:protected", "completed:converted"], "{}", job["items"]);
+    assert_eq!(job["state"], "completed");
+    assert_eq!(h.spawned().len(), encoded + 3);
+    assert_eq!((bytes(1), bytes(3)), (vec![0u8; 4000], vec![0u8; 4000]));
+    assert_eq!(bytes(0), b"encoded");
+    assert!(!h.header_reads.lock().unwrap().iter().any(|p| p.ends_with(&clip_name(1)) || p.ends_with(&clip_name(3))));
+    // once to begin, then twice for each clip it converts: never once per clip it finds
+    assert_eq!(kept.reads.load(Ordering::SeqCst), 1 + 2 * 3);
+    // not protected any more: the next job converts it
+    kept.set(&[3]);
+    let id = h.service().start(&h.config(in_place(json!({ "sourceRoot": root, "autoConvert": true })))).unwrap();
+    let job = h.finish_job(&id);
+    let has = |i: usize| job["items"].as_array().unwrap().iter().any(|x| x["relativePath"].as_str().unwrap().ends_with(&clip_name(i)));
+    assert!(has(1) && !has(3), "an automatic job lists no protected clip: {}", job["items"]);
+    assert_eq!((bytes(1), bytes(3)), (b"encoded".to_vec(), vec![0u8; 4000]));
+}
+
+/// Protected while the job runs: a clip that waits is not begun, and one whose encode is done is not
+/// saved over its original; nothing made for it is left.
+#[test]
+fn a_clip_protected_while_the_job_runs_keeps_its_original() {
+    for network in ["direct", "staging"] {
+        let kept = Kept::default();
+        let h = Harness::new(HarnessOptions { clips: 3, verify_ok: true, protection: Some(kept.protection()), ..Default::default() });
+        let id = h.service().start(&h.config(in_place(json!({ "networkMode": network })))).unwrap();
+        assert!(until(|| h.held().len() == 1));
+        kept.set(&[0, 2]);
+        let job = h.finish_job(&id);
+        assert_eq!(ends(&job), ["skipped:protected", "completed:converted", "skipped:protected"], "{network}: {}", job["items"]);
+        assert_eq!(job["state"], "completed");
+        assert_eq!(h.spawned().len(), 2, "the third was never encoded");
+        let rc = h.dir.path().join("footage/RecentClips");
+        for i in [0, 2] {
+            assert_eq!(fs::read(rc.join(clip_name(i))).unwrap(), vec![0u8; 4000]);
+        }
+        assert_eq!(fs::read_dir(&rc).unwrap().count(), 3, "{:?}", walk(&rc));
+        let left = walk(&h.dir.path().join("temp"));
+        assert!(!left.iter().any(|p| p.ends_with(".mp4")), "{left:?}");
+        let owned = |v: &Value| v["ownedPaths"].as_object().is_some_and(|o| !o.is_empty());
+        let stored = h.service().store().load(&id).unwrap().unwrap();
+        assert!(!stored.items.iter().any(|i| owned(&i.value())), "no record of a file that is gone");
+        assert!(job["replacementPhase"].is_null());
+    }
+}
+
+/// Which clips are protected cannot be read: no original is replaced, and it is no lasting failure.
+#[test]
+fn nothing_is_replaced_while_the_protection_cannot_be_read() {
+    let kept = Kept::default();
+    let h = Harness::new(HarnessOptions { clips: 2, verify_ok: true, protection: Some(kept.protection()), ..Default::default() });
+    let id = h.service().start(&h.config(in_place(json!({})))).unwrap();
+    assert!(until(|| h.held().len() == 1));
+    kept.unread.store(true, Ordering::SeqCst);
+    let job = h.finish_job(&id);
+    assert_eq!(ends(&job), ["failed:protection-unreadable"; 2], "{}", job["items"]);
+    let rc = h.dir.path().join("footage/RecentClips");
+    for i in 0..2 {
+        assert_eq!(fs::read(rc.join(clip_name(i))).unwrap(), vec![0u8; 4000]);
+    }
+    assert_eq!(h.spawned().len(), 1, "the second was not encoded for nothing");
+    kept.unread.store(false, Ordering::SeqCst);
+    h.service().retry_failed(&id).unwrap();
+    assert_eq!(ends(&h.finish_job(&id)), ["completed:converted"; 2]);
+}
+
+/// The encode takes the pictures alone: an original with sound is not replaced by one without.
+#[test]
+fn a_clip_with_another_track_keeps_its_original() {
+    let timeline = Timeline { other_tracks: true, ..sample_timeline() };
+    for network in ["direct", "staging"] {
+        let h = Harness::new(HarnessOptions { clips: 1, hold: false, verify_ok: true, timeline: Some(timeline.clone()), ..Default::default() });
+        let id = h.service().start(&h.config(in_place(json!({ "networkMode": network })))).unwrap();
+        let job = h.finish_job(&id);
+        assert_eq!(ends(&job), ["skipped:extra-track"], "{}", job["items"]);
+        assert!(h.spawned().is_empty(), "known before any encode");
+        assert_eq!(fs::read(h.dir.path().join("footage/RecentClips").join(clip_name(0))).unwrap(), vec![0u8; 4000]);
+        // (a separate folder keeps the original as well, sound and all)
+        let id = h.service().start(&h.config(json!({}))).unwrap();
+        assert_eq!(ends(&h.finish_job(&id)), ["completed:converted"]);
+    }
 }
 
 /// An encode that cannot be read is no reason to call its original damaged: the clip failed, and is tried again.

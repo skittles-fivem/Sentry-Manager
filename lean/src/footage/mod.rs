@@ -15,6 +15,7 @@ pub mod bin;
 pub mod deleted_clips;
 pub mod integrity;
 pub mod policies;
+pub mod protection;
 pub mod routes;
 pub mod stars;
 

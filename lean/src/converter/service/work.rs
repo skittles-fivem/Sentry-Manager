@@ -82,6 +82,10 @@ impl Item_ {
 /// convert()'s end for an original that is left as it is; its detail is the clip's result.
 const LEFT_AS_IT_IS: &str = "ORIGINAL_LEFT_AS_IT_IS";
 
+fn left_as_it_is(result: &str) -> Fail {
+    Fail { detail: Some(result.into()), ..Fail::code(LEFT_AS_IT_IS) }
+}
+
 impl Service {
     // ---- the save slot and the lead
 
@@ -513,6 +517,12 @@ impl Service {
         let replace = config.get("outputMode").and_then(Value::as_str) == Some("replace");
         // the clips whose codec the footage list has: their headers are not read again
         let codecs = if replace { self.0.o.known_codecs.as_ref().and_then(|f| f(&config)) } else { None };
+        // (not read now: each clip is asked about again before its encode, and waits for the answer there)
+        let protected: Option<super::ProtectedClips> = self.0.o.protection.as_ref().filter(|_| replace).and_then(|read| {
+            read(&config, None).map_err(|e| super::super::say::warn_each("protection-unread", format!("[CONVERTER] Which clips are protected could not be read as a job began: {e}"))).ok()
+        });
+        let is_protected = |d: &Value| d["kind"] == "video" && protected.as_ref().is_some_and(|p| p(d));
+        let automatic = config.get("autoConvert") == Some(&json!(true));
         let mut told = Instant::now();
         // (what is known when the search begins is not read ahead)
         let begun_with = known.clone();
@@ -568,11 +578,18 @@ impl Service {
             } else {
                 let mut found = d.value.clone();
                 found["ino"] = json!(d.ino);
-                self.converted_codec_of(rt, &found, codecs.as_deref(), read).map(|_| "already-converted")
+                if is_protected(&d.value) {
+                    // (its header is not read: converted already or not, it stays as it is)
+                    let converted = self.0.o.converted_index.as_ref().is_some_and(|i| i.has(&found).is_some()) || codecs.as_ref().and_then(|known| known(&found)).is_some_and(|c| c != "h264");
+                    Some(if converted { "already-converted" } else { super::PROTECTED_RESULT })
+                } else {
+                    self.converted_codec_of(rt, &found, codecs.as_deref(), read).map(|_| "already-converted")
+                }
             };
-            // (an automatic job is about new clips: one converted already is not listed in it. The
-            // index has it now, so the next check does not count it as new either)
-            if replace && done.is_some() && config.get("autoConvert") == Some(&json!(true)) && self.0.o.converted_index.is_some() {
+            // (an automatic job is about new clips: one converted already is not listed in it, nor a
+            // protected one. The index has the converted one now, so the next check does not count it
+            // as new either)
+            if replace && automatic && (done == Some(super::PROTECTED_RESULT) || (done.is_some() && self.0.o.converted_index.is_some())) {
                 return passed(&mut pending, &mut pending_work, &mut last_flush);
             }
             known.insert(key);
@@ -639,7 +656,7 @@ impl Service {
                 let tidy_ref: Option<super::super::scanner::Tidy> = if replace { Some(&tidy) } else { None };
                 let ahead = |d: &super::super::scanner::Discovered| -> Option<Reading> {
                     let later = resume_after.as_ref().is_none_or(|after| super::super::scanner::compare_scan_paths(d.value["relativePath"].as_str().unwrap_or(""), after, &order) == std::cmp::Ordering::Greater);
-                    if !replace || d.value["kind"] != "video" || !later || begun_with.contains(&identity(&d.value)) || self.0.o.skip_discovered.as_ref().is_some_and(|skip| skip(&config, &d.value)) {
+                    if !replace || d.value["kind"] != "video" || !later || is_protected(&d.value) || begun_with.contains(&identity(&d.value)) || self.0.o.skip_discovered.as_ref().is_some_and(|skip| skip(&config, &d.value)) {
                         return None;
                     }
                     let mut clip = d.value.clone();
@@ -815,6 +832,30 @@ impl Service {
             index.add(discovered, &codec);
         }
         Some(codec)
+    }
+
+    /// Whether an in-place job leaves this clip because it is protected now (read again each time: it
+    /// may have been protected since the job began). An answer that cannot be had is asked for a few
+    /// times; then the clip fails, its original as it is.
+    fn protected_now(&self, rt: &Arc<Runtime>, item: &Value) -> SResult<bool> {
+        let config = rt.manifest().config().clone();
+        let Some(read) = self.0.o.protection.as_ref().filter(|_| config["outputMode"] == "replace" && item["kind"] != "asset") else { return Ok(false) };
+        let mut delay = self.0.o.backoff_initial_ms;
+        for last in [false, false, true] {
+            match read(&config, Some(item)) {
+                Ok(protected) => return Ok(protected(item)),
+                Err(e) if last => super::super::say::warn_each("protection-unread", format!("[CONVERTER] Whether {:?} is protected could not be read, so it is left as it is: {e}", item["relativePath"].as_str().unwrap_or(""))),
+                Err(_) => {
+                    let s = rt.lock();
+                    drop(rt.cv.wait_timeout_while(s, Duration::from_millis(delay), |s| !s.stopped() && !s.recovery_required).unwrap_or_else(|p| p.into_inner()));
+                    delay = (delay * 2).min(self.0.o.backoff_max_ms);
+                }
+            }
+            if rt.lock().stopped() || rt.aborted() {
+                return Err(service_error("CANCELLED"));
+            }
+        }
+        Err(service_error(super::PROTECTION_UNREADABLE))
     }
 
     /// The codec of a clip from its MP4 header. A share that drops meanwhile is waited for.
@@ -1498,6 +1539,10 @@ impl Service {
                 }
             }
         }
+        // (protected since it was found, or queued by an earlier version)
+        if self.protected_now(rt, &item.v)? {
+            return self.skip_as(rt, &id, super::PROTECTED_RESULT);
+        }
         let inspected = match self.0.o.tools.inspect_video(&source_path, &signal).map_err(|e| self.or_source_lost(rt, Fail::from(e), &source_path)) {
             Ok(i) => i,
             Err(e) => match self.beyond_repair(&e, &source_path).filter(|_| !separate) {
@@ -1559,14 +1604,16 @@ impl Service {
             None => self.convert(rt, &item, &source, staged_own.as_ref(), expected.as_ref(), &inspected, &mut timing, lane, ready),
         };
         if let Err(e) = r {
-            let cleanup = self.cleanup_ownership(rt, &id, staged_own.as_ref(), None, false);
+            // (one left as it is only now, its encode done: with everything made for it)
+            let made = if e.is(LEFT_AS_IT_IS) { Self::ownership_for(rt, &id).filter(|o| !o.paths.is_empty()) } else { None }.or(staged_own);
+            let cleanup = self.cleanup_ownership(rt, &id, made.as_ref(), None, false);
             if !cleanup.cleaned {
-                if let Some(o) = &staged_own {
+                if let Some(o) = &made {
                     Self::compose_into(rt, &id, o);
                 }
             } else if let Some(why) = e.detail.as_deref().filter(|_| e.is(LEFT_AS_IT_IS)) {
                 // (the staged copy is gone: the record no longer names it)
-                self.item_patch(rt, &id, vec![("ownedPaths", Some(json!({}))), ("ownedArtifacts", Some(json!({}))), ("publicationArtifact", None)], vec![("ownedPaths", json!({})), ("ownedArtifacts", json!({})), ("publicationArtifact", Value::Null)])?;
+                self.item_patch(rt, &id, vec![("ownedPaths", Some(json!({}))), ("ownedArtifacts", Some(json!({}))), ("publicationArtifact", None)], vec![("ownedPaths", json!({})), ("ownedArtifacts", json!({})), ("publicationArtifact", Value::Null), ("replacementPhase", Value::Null)])?;
                 return self.skip_as(rt, &id, why);
             }
             return Err(e);
@@ -1578,6 +1625,9 @@ impl Service {
     /// as it is and is no failure of the job. None: another failure, or a file still being written.
     fn beyond_repair(&self, e: &Fail, source: &str) -> Option<&'static str> {
         let code = e.code.as_deref()?;
+        if code == super::super::timeline::OTHER_TRACKS {
+            return Some(super::EXTRA_TRACK_RESULT);
+        }
         if !["VIDEO_INSPECTION_FAILED", "SOURCE_DAMAGED", "SOURCE_TIMING_UNSUPPORTED", "INVALID_H264", "INVALID_MP4"].contains(&code) {
             return None;
         }
@@ -1607,11 +1657,15 @@ impl Service {
         let timeline = self.0.o.tools.read_timeline(source, &signal).map_err(Fail::from).map_err(|e| {
             let left = if config["outputMode"] == "replace" { self.beyond_repair(&e, &item.s("sourcePath")) } else { None };
             match left {
-                Some(why) => Fail { detail: Some(why.into()), ..Fail::code(LEFT_AS_IT_IS) },
+                Some(why) => left_as_it_is(why),
                 None if e.is("INVALID_MP4") || e.is("INVALID_H264") => Fail::code("SOURCE_DAMAGED"),
                 None => e,
             }
         })?;
+        // (the encode takes the pictures alone: what else the original has would go with it)
+        if timeline.other_tracks && config["outputMode"] == "replace" {
+            return Err(left_as_it_is(super::EXTRA_TRACK_RESULT));
+        }
         timing.mark("timeline");
         let hold_frames = super::super::lead_in::hold_frames(Some(&timeline.lead_in)) as i64;
         // the original's zero-length frames, left out by the encode
@@ -1951,7 +2005,7 @@ impl Service {
                     if let Some(lost) = self.source_lost(rt, source) {
                         return Err(lost);
                     }
-                    return Err(if config["outputMode"] == "replace" { Fail { detail: Some(super::TIMING_RESULT.into()), ..Fail::code(LEFT_AS_IT_IS) } } else { service_error("SOURCE_TIMING_UNSUPPORTED") });
+                    return Err(if config["outputMode"] == "replace" { left_as_it_is(super::TIMING_RESULT) } else { service_error("SOURCE_TIMING_UNSUPPORTED") });
                 }
             }
             let verify_mode = contracts::effective_verify_mode(config["verifyMode"].as_str(), config["outputMode"].as_str());
@@ -2128,6 +2182,10 @@ impl Service {
         let saved = (|| -> SResult<staging::Saved> {
             let op = Op { prepared: Some(&prepared), persist: Some(&common), ..Default::default() };
             if replace {
+                // (looked at once more, with nothing left to do but the swap)
+                if self.protected_now(rt, &item.v)? {
+                    return Err(left_as_it_is(super::PROTECTED_RESULT));
+                }
                 self.0.o.staging.swap_replacement(&op).map_err(Fail::from)
             } else {
                 self.update(rt, |s| {

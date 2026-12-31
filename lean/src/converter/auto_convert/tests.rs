@@ -929,6 +929,61 @@ fn held_clips_are_counted_and_convert_once_let_go_and_event_files_alone_start_no
 }
 
 #[test]
+fn protected_clips_start_no_job_and_convert_once_they_are_not_protected() {
+    let d = tempdir().unwrap();
+    let mut c = give_up_config(d.path());
+    c.as_object_mut().unwrap().shift_remove("autoConvert");
+    let root = c["sourceRoot"].as_str().unwrap().to_string();
+    let kept = Arc::new(Mutex::new(vec!["RecentClips/a.mp4".to_string(), "RecentClips/b.mp4".to_string()]));
+    let (unread, reads) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(0)));
+    let (k, u, r) = (kept.clone(), unread.clone(), reads.clone());
+    let (auto, s) = in_place(d.path(), vec![clip("RecentClips/a.mp4", 1), clip("RecentClips/b.mp4", 1)], Default::default(), |o| {
+        o.protection = Some(Arc::new(move |_c: &Value, _only: Option<&Value>| {
+            *r.lock().unwrap() += 1;
+            if u.load(Ordering::SeqCst) {
+                return Err("disk I/O error".into());
+            }
+            let kept = k.lock().unwrap().clone();
+            Ok(Arc::new(move |d: &Value| kept.iter().any(|p| d["relativePath"] == p.as_str())) as crate::converter::service::ProtectedClips)
+        }));
+    });
+    auto.configure(&json!({ "enabled": true, "intervalMinutes": 60, "window": null, "config": c })).unwrap();
+    *reads.lock().unwrap() = 0;
+    let st = auto.check_now();
+    assert_eq!(s.started().len(), 0, "{st}");
+    assert_eq!(st["status"]["sources"][&root]["lastNewFiles"], 0);
+    assert_eq!(*reads.lock().unwrap(), 1, "read once for the whole check");
+    // not known which are protected: nothing starts, and the check says so
+    unread.store(true, Ordering::SeqCst);
+    kept.lock().unwrap().clear();
+    let st = auto.check_now();
+    assert_eq!(s.started().len(), 0);
+    assert_eq!(st["status"]["sources"][&root]["error"], "PROTECTION_UNREADABLE");
+    // one is not protected any more
+    unread.store(false, Ordering::SeqCst);
+    *kept.lock().unwrap() = vec!["RecentClips/a.mp4".to_string()];
+    let st = auto.check_now();
+    assert_eq!(s.started().len(), 1);
+    assert_eq!(st["status"]["sources"][&root]["lastNewFiles"], 1);
+}
+
+#[test]
+fn a_clip_left_for_its_protection_is_not_remembered_and_one_with_sound_is() {
+    let d = tempdir().unwrap();
+    let failed = |rel: &str, code: &str| json!({ "state": "failed", "resultCode": code, "failure": { "code": code }, "relativePath": rel, "sourceBytes": 100, "mtimeMs": 5 });
+    let skipped = |rel: &str, code: &str| json!({ "state": "skipped", "resultCode": code, "relativePath": rel, "sourceBytes": 100, "mtimeMs": 5 });
+    let c = give_up_config(d.path());
+    let items = json!([skipped("RecentClips/kept.mp4", "protected"), failed("RecentClips/unread.mp4", "protection-unreadable"), skipped("RecentClips/sound.mp4", "extra-track"), skipped("RecentClips/done.mp4", "already-converted")]);
+    let auto = Auto::new(opts(Arc::new(FakeService::default()), Arc::new(|_: &Value, _: &AtomicBool, _: &mut dyn FnMut(Value) -> bool| Ok(())), d.path()));
+    for _ in 0..MAX_FAILED_SWEEPS {
+        auto.record_finished_job(&json!({ "id": "x", "state": "completed", "config": c, "items": items }));
+    }
+    let known = |rel: &str| auto.is_known(&c, &clip(rel, 100));
+    assert!(!known("RecentClips/kept.mp4") && !known("RecentClips/unread.mp4"));
+    assert!(known("RecentClips/sound.mp4") && known("RecentClips/done.mp4"));
+}
+
+#[test]
 fn a_check_that_cannot_run_says_what_is_in_the_way() {
     let d = tempdir().unwrap();
     let c = give_up_config(d.path());

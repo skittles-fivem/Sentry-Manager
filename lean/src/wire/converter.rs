@@ -363,6 +363,24 @@ fn listed_below(files: &crate::scanner::FileList, root: &std::path::Path, source
     Some(files.iter().filter_map(|f| Some(crate::converter::scanner::ListedFile { rel: f.rel.as_str().strip_prefix(below.as_str())?.to_string(), size: f.size, mtime_ms: f.mtime_ms })).collect())
 }
 
+/// The clips protected in Footage among those of a job's folder (service::Protection). A folder of
+/// no vehicle has none.
+fn protected_clips(app: &crate::app::App, config: &Value, only: Option<&Value>) -> Result<crate::converter::service::ProtectedClips, String> {
+    let source = std::path::Path::new(config["sourceRoot"].as_str().unwrap_or(""));
+    let vehicles = &app.vehicles;
+    let list = vehicles.try_list().map_err(|e| e.to_string())?;
+    let found = crate::footage::vehicles::vehicle_root_in_quick(list, source, |v| vehicles.share(&v.id).is_none_or(|s| s.is_healthy()))?;
+    let Some((vehicle, root)) = found else { return Ok(Arc::new(|_: &Value| false)) };
+    // (the job's folder is the vehicle's, or one below it)
+    let below = source.strip_prefix(&root).map_err(|e| e.to_string())?.to_string_lossy().into_owned();
+    let rel_of = move |clip: &Value| {
+        let rel = clip["relativePath"].as_str().unwrap_or("");
+        if below.is_empty() { rel.to_string() } else { format!("{below}/{rel}") }
+    };
+    let protected = crate::footage::protection::protected(app, &vehicle, only.map(&rel_of).as_deref()).map_err(|e| e.to_string())?;
+    Ok(Arc::new(move |clip: &Value| protected.holds(&rel_of(clip))))
+}
+
 /// The Recycle Bin, for an original a replace left beside its converted copy
 /// (converter/leftovers.rs case c, footage/bin.rs adopt_original).
 struct OriginalsBin {
@@ -1082,6 +1100,9 @@ pub fn spawn(srv: &Arc<Server>) {
                     };
                     listed_below(&files, &v.root, std::path::Path::new(source))
                 }));
+                // the recordings protected in Footage: their originals are never replaced
+                let w = Arc::downgrade(&s);
+                o.protection = Some(Arc::new(move |config: &Value, only: Option<&Value>| protected_clips(w.upgrade().ok_or("the server is stopping")?.app(), config, only)));
                 // a helper server being benchmarked: no automatic conversion starts or resumes meanwhile
                 let w = Arc::downgrade(&s);
                 o.node_benchmark = Some(Arc::new(move || w.upgrade().is_some_and(|srv| srv.nodes().is_some_and(|n| n.bench.busy()))));
@@ -1318,6 +1339,59 @@ mod replaced_tests {
 #[cfg(test)]
 mod event_queue_tests {
     use super::*;
+
+    #[test]
+    fn a_jobs_protected_clips_are_those_footage_shows_protected() {
+        use crate::footage::bin::set_protected;
+        let f = crate::footage::testing::on_core("conv-protect");
+        let car = std::fs::canonicalize(f.dir.join("footage/car")).unwrap();
+        let ev = "TeslaCam/SentryClips/2026-11-08_13-20-00";
+        let (front, back) = (format!("{ev}/2026-11-08_13-15-37-front.mp4"), format!("{ev}/2026-11-08_13-15-37-back.mp4"));
+        // two minutes of one drive, and one of another
+        let recent = |t: &str| format!("TeslaCam/RecentClips/2026-11-08_{t}-front.mp4");
+        for rel in [&front, &back, &recent("08-00-00"), &recent("08-01-00"), &recent("12-00-00")] {
+            std::fs::create_dir_all(car.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(car.join(rel), b"clip").unwrap();
+        }
+        let holds = |root: &std::path::Path, rels: &[&str]| -> Vec<bool> {
+            let config = json!({ "sourceRoot": root, "outputMode": "replace" });
+            let all = protected_clips(&f.app, &config, None).unwrap();
+            rels.iter()
+                .map(|rel| {
+                    let clip = json!({ "relativePath": rel });
+                    let one = protected_clips(&f.app, &config, Some(&clip)).unwrap()(&clip);
+                    assert_eq!(all(&clip), one, "{rel}: asked about alone it is the same");
+                    one
+                })
+                .collect()
+        };
+        let later = format!("{ev}/2026-11-08_13-16-37-front.mp4");
+        let every = [front.clone(), back.clone(), later, recent("08-00-00"), recent("08-01-00"), recent("12-00-00")];
+        let every = every.each_ref().map(String::as_str);
+        assert_eq!(holds(&car, &every), [false; 6]);
+        // one file of each is protected: before the first scan, the event as a whole and that file
+        set_protected(&f.app, "car", &[front.clone(), recent("08-00-00")], true).unwrap();
+        assert_eq!(holds(&car, &every), [true, true, true, true, false, false]);
+        f.app.scan_now("car", false).unwrap();
+        // with the scan, each recording as a whole
+        assert_eq!(holds(&car, &every), [true, true, true, true, true, false]);
+        // a job of a folder below the vehicle's
+        assert_eq!(holds(&car.join("TeslaCam"), &[front.strip_prefix("TeslaCam/").unwrap(), recent("12-00-00").strip_prefix("TeslaCam/").unwrap()]), [true, false]);
+        // a folder of no vehicle has none
+        assert_eq!(holds(&f.dir.join("elsewhere"), &[&front]), [false]);
+        // released: at once for the file, and the recording with it
+        set_protected(&f.app, "car", &[front.clone(), recent("08-00-00")], false).unwrap();
+        f.app.rebuild("car", None);
+        assert_eq!(holds(&car, &every), [false; 6]);
+        // the vehicle's folder set a level down, not scanned yet: still known by where it was
+        set_protected(&f.app, "car", &[front.clone()], true).unwrap();
+        f.app.vehicles.update("car", &json!({ "source": { "type": "path", "path": car.join("TeslaCam") } })).unwrap();
+        assert_eq!(holds(&car.join("TeslaCam"), &[front.strip_prefix("TeslaCam/").unwrap(), recent("08-00-00").strip_prefix("TeslaCam/").unwrap()]), [true, false]);
+        // not read: no answer
+        f.db.fail_setting_reads("vehicles");
+        assert!(protected_clips(&f.app, &json!({ "sourceRoot": car }), None).is_err());
+        f.db.mend_reads();
+    }
 
     #[test]
     fn a_page_that_stops_reading_is_closed_not_buffered_forever() {
