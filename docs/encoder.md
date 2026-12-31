@@ -385,6 +385,10 @@ needs the same build on the node. While one of this server's own rows is on, a
 conversion you start yourself is refused if a node's GPU is known not to encode
 the chosen codec (set that row to 0, or a number on the node's CPU row). A node
 that is off is never a reason to refuse one: what it can encode is not known.
+If only nodes convert and it turns out to have no encoder for the codec once it
+is back, it leaves the clips to the other nodes of the conversion, also to one
+that is off itself or still tests its GPU, and takes clips again as soon as it
+can encode them. The clips fail only when none of the nodes can.
 
 A node tests each GPU with a short encode before it uses it, also while it
 converts. A GPU that fails that test is tested again after a minute, then after
@@ -478,8 +482,8 @@ whole queue failing over never swamps this server), on this server's GPU when it
 has one (the CPU otherwise). A node that is off when a conversion starts does
 not hold it up, and is told how many to convert at once when it is back.
 With every one of this server's own rows set to
-**Off**, clips wait for an offline node instead, until it is back or you turn
-a row on here, pause or cancel.
+**Off**, clips wait for an offline node instead when no other node can take
+them, until it is back or you turn a row on here, pause or cancel.
 
 At most two clips are sent to each node at once, and a few over all nodes: this
 server begins with four and tries more, or fewer, now and then, and stays with
@@ -497,7 +501,8 @@ it is read until it is saved, a clip that does not fit waits for the others, and
 the originals are replaced on that same disk, the new files beside them have
 their room there too, and 512 MB stay free. A clip there is no room for beside
 its original waits as well, while others are saved and make room; it fails only
-when no other clip could. And
+when no other clip could. When that is a disk of its own, only that conversion
+waits, and one with its originals on another disk goes on. And
 its processor and memory: everything a node sends back is checked here, a few
 clips at a time (half as many as there are processor threads, at least two, and
 fewer with little memory). Clips encoded on this server itself are not held back

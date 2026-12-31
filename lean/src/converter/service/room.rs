@@ -125,7 +125,7 @@ impl Drop for Hold {
             }
             s.beside.retain(|_, n| n.0 > 0);
         }
-        self.of.feed.room_again();
+        self.of.feed.room_again(self.disk);
         self.of.freed.notify_all();
     }
 }

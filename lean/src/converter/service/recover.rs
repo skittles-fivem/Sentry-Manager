@@ -103,6 +103,8 @@ impl Service {
                 }
                 rt2.cv.notify_all();
                 me.run_if_resumed_in_recovery(&rt2);
+                // (a job that went on did so in here: this is where it ended)
+                me.give_the_others_workers(&rt2);
             });
             Ok(Snap::of(&rt.manifest()))
         })

@@ -269,10 +269,14 @@ pub struct HarnessOptions {
     pub untested: Option<Arc<AtomicBool>>,
     /// the nodes that cannot be reached now, by id
     pub away: Arc<Mutex<Vec<String>>>,
+    /// the nodes that are there and cannot encode the codec now, by id
+    pub unable: Arc<Mutex<Vec<String>>>,
     /// the free space beside the originals
     pub free_space: Option<u64>,
     /// the same, while it changes
     pub beside_free: Option<Arc<AtomicU64>>,
+    /// the same, by the folder
+    pub beside_of: Option<Arc<dyn Fn(&Path) -> u64 + Send + Sync>>,
     pub clip_limit: Option<usize>,
     pub known_codecs: Option<super::KnownCodecs>,
     pub footage_list: Option<super::FootageList>,
@@ -294,7 +298,7 @@ pub struct HarnessOptions {
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, untested: None, away: Default::default(), free_space: None, beside_free: None, clip_limit: None, known_codecs: None, header_takes: Duration::ZERO, footage_list: None, protection: None, outcome: None, broken_encodes: false, hooks: None, host: None, temp_free: None, one_disk: None, most_workers: None }
+        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, untested: None, away: Default::default(), unable: Default::default(), free_space: None, beside_free: None, beside_of: None, clip_limit: None, known_codecs: None, header_takes: Duration::ZERO, footage_list: None, protection: None, outcome: None, broken_encodes: false, hooks: None, host: None, temp_free: None, one_disk: None, most_workers: None }
     }
 }
 
@@ -362,6 +366,9 @@ impl Harness {
         if let Some(free) = o.beside_free.clone() {
             ro.replacement_free_space = Some(Box::new(move |_| Ok(free.load(Ordering::SeqCst))));
         }
+        if let Some(free) = o.beside_of.clone() {
+            ro.replacement_free_space = Some(Box::new(move |dir| Ok(free(dir))));
+        }
         let one_disk = o.one_disk.map(|free| {
             let (temp, clips) = (dir.path().join("temp"), rc.clone());
             Arc::new(move || free.saturating_sub(4000 * (files_in(&temp, "") + files_in(&clips, "TEMP-"))))
@@ -370,6 +377,7 @@ impl Harness {
             ro.replacement_free_space = Some(Box::new(move |_| Ok(free())));
         }
         let (away, removed, untested, clip_limit, gone) = (o.nodes_away.clone(), o.nodes_removed.clone(), o.untested.clone(), o.clip_limit, o.away.clone());
+        let unable = o.unable.clone();
         let (host, temp_free, most_workers) = (o.host.clone(), o.temp_free, o.most_workers);
         ro.tune = Some(Box::new(move |so| {
             if let Some(n) = nodes {
@@ -387,6 +395,8 @@ impl Harness {
                 if d["kind"] == "node" && (away.as_ref().is_some_and(|a| a.load(Ordering::SeqCst)) || gone.lock().unwrap().iter().any(|g| g == id)) {
                     d["encoders"] = Value::Null;
                     d["online"] = json!(false);
+                } else if d["kind"] == "node" && unable.lock().unwrap().iter().any(|g| g == id) {
+                    d["encoders"] = json!({ "h265": null, "av1": null });
                 } else if d["kind"] == "node" && untested.as_ref().is_some_and(|u| u.load(Ordering::SeqCst)) {
                     d["encoders"] = json!({});
                 }

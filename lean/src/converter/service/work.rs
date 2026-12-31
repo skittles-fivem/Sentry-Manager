@@ -1017,7 +1017,7 @@ impl Service {
 
     /// Workers of this job have ended: the other jobs may have had to do with fewer than they asked
     /// for (most_on_a_lane), and get the rest now.
-    fn give_the_others_workers(&self, ended: &Arc<Runtime>) {
+    pub(super) fn give_the_others_workers(&self, ended: &Arc<Runtime>) {
         let others: Vec<Arc<Runtime>> = self.0.jobs.lock().unwrap().values().filter(|r| !Arc::ptr_eq(r, ended)).cloned().collect();
         for rt in &others {
             self.start_missing_workers(rt);
@@ -1116,8 +1116,9 @@ impl Service {
                         break;
                     }
                 }
-                // (its node is away and another one takes the clips: none is taken here meanwhile)
-                if lane.as_ref().is_some_and(|l| self.another_node_converts(rt, l)) {
+                // (its node is away and another one takes the clips, or it cannot encode them and another
+                // one can or may: none is taken here meanwhile)
+                if lane.as_ref().is_some_and(|l| self.another_node_converts(rt, l) || self.left_to_another_lane(rt, l)) {
                     // (the other node's workers may have ended before a clip came back)
                     self.start_missing_workers(rt);
                     let s = rt.lock();
@@ -1408,9 +1409,9 @@ impl Service {
     // ---- one clip
 
     /// How the original is read ("staging": copied here first, else where it is), with the clip's
-    /// room on the temp disk. None: the clips in hand have it all, and one of them has to end first.
-    /// `beside`: the free bytes of the disk of an original to replace.
-    fn source_mode(&self, rt: &Runtime, item: &Item_, beside: Option<Result<u64, ()>>) -> SResult<Option<(&'static str, room::Hold)>> {
+    /// room on the temp disk. Err: the disk of which the clips in hand have all the room, and one of
+    /// them has to end first. `beside`: the free bytes of the disk of an original to replace.
+    fn source_mode(&self, rt: &Runtime, item: &Item_, beside: Option<Result<u64, ()>>) -> SResult<Result<(&'static str, room::Hold), room::Disk>> {
         let m = rt.manifest();
         let mode = m.config()["networkMode"].as_str().unwrap_or("direct").to_string();
         let network = if mode == "auto" { staging::classify_path(&item.s("sourcePath")).map_err(Fail::from)? } else { staging::Classification { kind: "network", reason: "not-asked" } };
@@ -1428,14 +1429,14 @@ impl Service {
                     return Err(service_error("INSUFFICIENT_REPLACEMENT_SPACE"));
                 }
                 Self::say_beside_full(b);
-                return Ok(None);
+                return Ok(Err(d));
             }
         }
         Ok(match self.0.space.take(size, &mode, &network, saves, disk, free)? {
-            room::Fits::Yes(how, hold) => Some((how, hold)),
+            room::Fits::Yes(how, hold) => Ok((how, hold)),
             room::Fits::Later => {
                 super::super::say::warn_each("temp-full", format!("[CONVERTER] The disk of the converter's temp folder has room for no more clips at once ({} MB free): the next ones wait until one is done", free.unwrap_or(0) >> 20));
-                None
+                Err(room::Disk::Temp)
             }
         })
     }
@@ -1700,11 +1701,12 @@ impl Service {
         }
         let (mode, hold) = loop {
             let beside = (!separate).then(|| self.0.o.staging.free_beside(&source_path));
-            if let Some(found) = self.source_mode(rt, &item, beside)? {
-                break found;
-            }
+            let full = match self.source_mode(rt, &item, beside)? {
+                Ok(found) => break found,
+                Err(full) => full,
+            };
             // (nothing is held while it waits: what the others need to end may be just that)
-            self.0.feed.no_room();
+            self.0.feed.no_room(rt.manifest().id(), full);
             drop(place);
             drop(ready);
             (place, ready) = self.take_place(rt, &id, lane, true)?;
@@ -1823,7 +1825,7 @@ impl Service {
         if let Some(l) = lane_now.as_mut().filter(|l| !cpu_only && drop_frames.is_empty() && !seen && l.id.starts_with("node:")) {
             let able = |d: &Value| d["encoders"][codec.as_str()].as_str().is_some_and(|e| !e.is_empty());
             // (there, and it has not tested that device yet: it does that as soon as it is asked)
-            let untested = |d: &Value| d["online"] != json!(false) && d["encoders"].as_object().is_some_and(|e| !e.contains_key(codec.as_str()));
+            let untested = |d: &Value| d["online"] != json!(false) && not_tested(d, &codec);
             let mut testing: Option<Instant> = None;
             let mut test_delay = self.0.o.backoff_initial_ms;
             let mut unlisted = 0u32;
@@ -1840,7 +1842,7 @@ impl Service {
                     self.wait_for_node(rt, l, &mut test_delay, false)?;
                     continue;
                 }
-                if able(&l.device) || l.device["online"] != json!(false) || !rt.lock().own_lanes_off() {
+                if able(&l.device) || (unlisted == 0 && l.device["online"] != json!(false)) || !rt.lock().own_lanes_off() {
                     break;
                 }
                 // (a node that was removed never comes back; the nodes are also not listed for a
@@ -1878,6 +1880,12 @@ impl Service {
         // the node has no encoder for the codec): its encodes here wait their turn
         let mut from_node = lane.is_some_and(|l| l.id.starts_with("node:")) && !selected.remote;
         if from_node && rt.lock().own_lanes_off() {
+            // (another node does it, or may once it is back: the clip waits for that one. Not one that
+            // no node is given)
+            if let Some(l) = lane.filter(|l| !seen && drop_frames.is_empty() && self.another_lane_may(rt, l)) {
+                super::super::say::warn_each("node-unable", format!("[CONVERTER] {} cannot encode {} now: its clips are left to the other nodes", l.device["name"].as_str().unwrap_or(&l.id), if codec == "h265" { "H.265" } else { "AV1" }));
+                return Err(service_error("NODE_WITHDRAWN"));
+            }
             return Err(service_error("NODE_NO_ENCODER"));
         }
         if from_node {
@@ -2936,6 +2944,25 @@ const NODE_LEFT_FOR: Duration = Duration::from_millis(super::super::devices::DEV
 /// look-ups in a row that do not list a node at all before it counts as removed
 const NODE_GONE_LOOKS: u32 = 5;
 
+/// See Service::node_can. `Away`: what it can is not known now.
+#[derive(Clone, Copy, PartialEq)]
+enum NodeCan {
+    Encode,
+    Away,
+    Untested,
+    Not,
+}
+
+/// A listed node's device encodes this codec, or that node's CPU does it instead.
+fn encodes(d: &Value, codec: &str) -> bool {
+    ["encoders", "cpuFallback"].iter().any(|k| d[*k][codec].as_str().is_some_and(|e| !e.is_empty()))
+}
+
+/// The node has not said yet whether this device encodes the codec: it still tests it.
+fn not_tested(d: &Value, codec: &str) -> bool {
+    d["encoders"].as_object().is_some_and(|e| !e.contains_key(codec))
+}
+
 impl Service {
     /// Waits for a node that cannot be reached, while every device of this server is set to
     /// Off: at least `delay` (doubled each time), then until the node is not listed offline.
@@ -3006,8 +3033,50 @@ impl Service {
             let others: Vec<String> = s.lane_plan.iter().flat_map(|p| p.limits.iter()).filter(|(id, n)| **n > 0 && id.starts_with("node:") && key(id) != own && !left(&s, &key(id))).map(|(id, _)| id.clone()).collect();
             (others, s.manifest.config()["codec"].as_str().unwrap_or("h265").to_string())
         };
-        let encodes = |d: &Value| ["encoders", "cpuFallback"].iter().any(|k| d[*k][codec.as_str()].as_str().is_some_and(|e| !e.is_empty()));
-        others.iter().any(|id| there(id).is_some_and(|d| encodes(&d)))
+        others.iter().any(|id| there(id).is_some_and(|d| encodes(&d, &codec)))
+    }
+
+    /// What a lane's node does with the job's clips while only nodes convert.
+    fn node_can(&self, rt: &Runtime, id: &str, codec: &str) -> NodeCan {
+        match self.0.o.resolve_device.as_ref().and_then(|f| f(id)) {
+            // (not listed for a moment, or removed)
+            None if rt.lock().gone_nodes.contains(id) => NodeCan::Not,
+            None => NodeCan::Away,
+            Some(d) if d["online"] == json!(false) => NodeCan::Away,
+            Some(d) if encodes(&d, codec) => NodeCan::Encode,
+            Some(d) if not_tested(&d, codec) => NodeCan::Untested,
+            Some(_) => NodeCan::Not,
+        }
+    }
+
+    /// Only nodes convert this job, and this lane's node is there and cannot encode its codec, but
+    /// another lane can, or may: that one takes the clips, until this one can as well.
+    fn left_to_another_lane(&self, rt: &Runtime, lane: &lanes::Lane) -> bool {
+        let codec = {
+            let s = rt.lock();
+            if !lane.id.starts_with("node:") || !s.own_lanes_off() {
+                return false;
+            }
+            s.manifest.config()["codec"].as_str().unwrap_or("h265").to_string()
+        };
+        self.node_can(rt, &lane.id, &codec) == NodeCan::Not && self.another_lane_may(rt, lane)
+    }
+
+    /// Whether another lane of the job can encode a clip this one could not, or may once its node is
+    /// back or has tested its GPU. (Another device of the same node counts: they are not alike.)
+    fn another_lane_may(&self, rt: &Runtime, lane: &lanes::Lane) -> bool {
+        let (others, codec) = {
+            let s = rt.lock();
+            let others: Vec<String> = s.lane_plan.iter().flat_map(|p| p.limits.iter()).filter(|(id, n)| **n > 0 && id.starts_with("node:") && **id != lane.id).map(|(id, _)| id.clone()).collect();
+            (others, s.manifest.config()["codec"].as_str().unwrap_or("h265").to_string())
+        };
+        // (two whose tests never end would hand a clip to each other for good)
+        let waited_for_its_test = self.node_can(rt, &lane.id, &codec) == NodeCan::Untested;
+        others.iter().any(|id| match self.node_can(rt, id, &codec) {
+            NodeCan::Encode | NodeCan::Away => true,
+            NodeCan::Untested => !waited_for_its_test,
+            NodeCan::Not => false,
+        })
     }
 
     /// localEncoder(codec, cpuOnly): this server's own encoder, never a node

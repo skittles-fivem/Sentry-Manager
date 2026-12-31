@@ -19,8 +19,13 @@ impl Drop for TempDir {
 }
 
 pub fn tempdir() -> std::io::Result<TempDir> {
+    tempdir_in(&std::env::temp_dir())
+}
+
+/// The same in another folder (one on another disk).
+pub fn tempdir_in(base: &Path) -> std::io::Result<TempDir> {
     static N: AtomicUsize = AtomicUsize::new(0);
-    let d = std::env::temp_dir().join(format!("lean-conv-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let d = base.join(format!("lean-conv-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d)?;
     Ok(TempDir(std::fs::canonicalize(&d)?))

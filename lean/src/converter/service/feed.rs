@@ -4,6 +4,7 @@
 //! waiting for. Now a few are prepared at a time, and the lane with the fewest clips ready for its
 //! number at once goes first.
 
+use super::room::Disk;
 use super::*;
 
 /// Clips prepared at once (probed, and read in turn: SOURCE_READS_AT_ONCE), for the whole service
@@ -36,6 +37,9 @@ struct Line {
     lanes: HashMap<Key, LaneLine>,
     /// a clip found no room on the temp disk: no other tries before then, or before room comes free
     full: Option<Instant>,
+    /// jobs whose clip found no room beside its original on another disk, by that disk: no other clip
+    /// of theirs tries before then, or before a clip of that disk ended
+    held_back: HashMap<String, (Disk, Instant)>,
 }
 
 impl Line {
@@ -48,9 +52,11 @@ impl Line {
             return;
         }
         self.full = None;
+        self.held_back.retain(|_, (_, until)| Instant::now() < *until);
         while self.busy < CLIPS_PREPARED_AT_ONCE {
+            let held = &self.held_back;
             // (a/b < c/d as a*d < c*b)
-            let next = self.lanes.values_mut().filter(|l| !l.waiting.is_empty()).min_by(|x, y| {
+            let next = self.lanes.iter_mut().filter(|((job, _), l)| !l.waiting.is_empty() && !held.contains_key(job)).map(|(_, l)| l).min_by(|x, y| {
                 (x.ready * y.at_once.max(1)).cmp(&(y.ready * x.at_once.max(1))).then_with(|| x.waiting[0].0.cmp(&y.waiting[0].0))
             });
             let Some(lane) = next else { return };
@@ -129,15 +135,28 @@ impl Feed {
         (Place(self.clone()), Ready(self.clone(), key))
     }
 
-    /// A clip that had a place found no room on the temp disk: it goes back in line (`again`), and
-    /// those in line are given places once a clip gives its room back.
-    pub fn no_room(&self) {
-        self.lock().full = Some(Instant::now() + LOOK_EVERY);
+    /// A clip of `job` that had a place found no room on this disk: it goes back in line (`again`), and
+    /// those in line are given places once a clip gives its room back. The temp disk is every job's;
+    /// another one, full beside the originals, holds back that job alone.
+    pub fn no_room(&self, job: &str, disk: Disk) {
+        let until = Instant::now() + LOOK_EVERY;
+        let mut l = self.lock();
+        match disk {
+            Disk::Temp => l.full = Some(until),
+            Disk::Other(_) => {
+                l.held_back.insert(job.to_string(), (disk, until));
+            }
+        }
     }
 
-    pub fn room_again(&self) {
+    /// A clip ended and gave its room back, on the temp disk and on `disk`, where its original is
+    /// replaced. (Not for a job held back for another disk: with every clip of the other jobs that
+    /// ends it would read some of its own again for nothing.)
+    pub fn room_again(&self, disk: Option<Disk>) {
         let mut l = self.lock();
-        if l.full.take().is_some() {
+        let held = l.held_back.len();
+        l.held_back.retain(|_, (d, _)| Some(*d) != disk);
+        if l.full.take().is_some() || l.held_back.len() < held {
             l.give();
         }
     }
@@ -202,7 +221,7 @@ pub const GIVEN_BACK: &str = "CLIP_GIVEN_BACK";
 
 impl Service {
     /// A place to prepare clip `clip` of `lane` in, and that lane's clip that is then ready. `again`:
-    /// it had one and found no room on the temp disk.
+    /// it had one and found no room on a disk.
     pub fn take_place(&self, rt: &Runtime, clip: &str, lane: Option<&lanes::Lane>, again: bool) -> SResult<(Place, Ready)> {
         let id = lane.map(|l| l.id.clone());
         let (key, saves) = {
@@ -357,7 +376,7 @@ mod tests {
         let key = ("job".to_string(), Some("a".to_string()));
         let (place, ready) = feed.take(key.clone(), false, || Ok(1)).unwrap();
         let order = Arc::new(Mutex::new(vec![]));
-        feed.no_room();
+        feed.no_room("job", Disk::Temp);
         let wait = |name: &'static str, again: bool| {
             let (f, o, k, before) = (feed.clone(), order.clone(), key.clone(), feed.lock().in_line());
             let h = std::thread::spawn(move || {
@@ -379,17 +398,63 @@ mod tests {
         // one that the others wait for has a place all the same
         drop(feed.take_now(key.clone()));
         let t = Instant::now();
-        feed.room_again();
+        feed.room_again(None);
         hands.drain(..).for_each(|h| h.join().unwrap());
         assert!(t.elapsed() < Duration::from_millis(700), "{:?}", t.elapsed());
         assert_eq!(order.lock().unwrap().len(), 2);
         // without word of it they look again by themselves
         let (place, ready) = feed.take(key.clone(), false, || Ok(1)).unwrap();
-        feed.no_room();
+        feed.no_room("job", Disk::Temp);
         let h = wait("again", true);
         drop((place, ready));
         h.join().unwrap();
         let l = feed.lock();
         assert_eq!((l.busy, l.in_line(), l.lanes.len()), (0, 0, 0));
+    }
+
+    /// No room beside the originals of one job, on a disk of their own: its clips alone wait, until
+    /// room comes free there, or for a second.
+    #[test]
+    fn a_full_disk_beside_one_jobs_originals_holds_back_that_job_alone() {
+        let feed = Arc::new(Feed::default());
+        let (full, order) = (Disk::Other(7), Arc::new(Mutex::new(vec![])));
+        let wait = |job: &'static str| {
+            let (f, o, before) = (feed.clone(), order.clone(), feed.lock().tickets);
+            let h = std::thread::spawn(move || {
+                let taken = f.take((job.into(), None), false, || Ok(1)).unwrap();
+                o.lock().unwrap().push(job);
+                drop(taken);
+            });
+            while feed.lock().tickets == before {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            h
+        };
+        let now = || order.lock().unwrap().clone();
+        let t = Instant::now();
+        feed.no_room("full", full);
+        let held = wait("full");
+        wait("other").join().unwrap();
+        // (what the other job's clips give back is not what this one waits for)
+        feed.room_again(Some(Disk::Other(8)));
+        feed.room_again(Some(Disk::Temp));
+        feed.room_again(None);
+        wait("other").join().unwrap();
+        assert!(t.elapsed() >= LOOK_EVERY || now() == ["other", "other"], "{:?}", now());
+        feed.room_again(Some(full));
+        held.join().unwrap();
+        assert!(t.elapsed() < LOOK_EVERY, "{:?}", t.elapsed());
+        // without word of it, it looks again by itself, and not before
+        let t = Instant::now();
+        feed.no_room("full", full);
+        wait("full").join().unwrap();
+        assert!(t.elapsed() >= LOOK_EVERY, "{:?}", t.elapsed());
+        // the temp disk is every job's
+        let t = Instant::now();
+        feed.no_room("full", Disk::Temp);
+        wait("other").join().unwrap();
+        assert!(t.elapsed() >= LOOK_EVERY, "{:?}", t.elapsed());
+        let l = feed.lock();
+        assert_eq!((l.busy, l.in_line(), l.lanes.len(), l.held_back.len()), (0, 0, 0, 0));
     }
 }
