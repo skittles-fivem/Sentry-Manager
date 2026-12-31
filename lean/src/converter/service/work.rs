@@ -1015,6 +1015,15 @@ impl Service {
         self.add_workers(rt, missing);
     }
 
+    /// Workers of this job have ended: the other jobs may have had to do with fewer than they asked
+    /// for (most_on_a_lane), and get the rest now.
+    fn give_the_others_workers(&self, ended: &Arc<Runtime>) {
+        let others: Vec<Arc<Runtime>> = self.0.jobs.lock().unwrap().values().filter(|r| !Arc::ptr_eq(r, ended)).cloned().collect();
+        for rt in &others {
+            self.start_missing_workers(rt);
+        }
+    }
+
     /// The workers each lane may have now, so that all jobs together stay within what this process
     /// can have (room::most_workers): with more, every lane gives up as many as the others.
     fn most_on_a_lane(&self, s: &RtState) -> usize {
@@ -1214,6 +1223,9 @@ impl Service {
         if retired {
             // its GPU may be waiting for it (a switch to or from lanes)
             self.start_missing_workers(rt);
+            if rt.lock().retiring == 0 {
+                self.give_the_others_workers(rt);
+            }
         }
         let _ = self.persist_pause_when_parked(rt);
         r
@@ -1373,6 +1385,7 @@ impl Service {
             // (with the commands: a Retry failed that took this runtime and relaunches it must
             // not find it dropped from the map meanwhile, running where no command reaches it)
             me.mutate(|| me.forget_finished(&rt3));
+            me.give_the_others_workers(&rt3);
         });
         if let Err(e) = started {
             // (or it would show as running for good, with nothing that runs it)
