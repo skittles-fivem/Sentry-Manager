@@ -10,20 +10,35 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub type Handler = Arc<dyn Fn(&mut WorkerRequest) -> WorkerReply + Send + Sync>;
 
 pub struct Server {
     pub port: u16,
     stop: Arc<AtomicBool>,
+    open: Arc<Mutex<Vec<Arc<Open>>>>,
+    /// connections accepted so far
+    pub accepted: Arc<AtomicUsize>,
+}
+
+/// A connection kept open for the main's next request.
+struct Open {
+    tcp: TcpStream,
+    /// it waits for a request (one being answered is let through)
+    idle: Mutex<bool>,
 }
 
 impl Server {
     pub fn close(&self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(("127.0.0.1", self.port));
+        for o in self.open.lock().unwrap().drain(..) {
+            if *o.idle.lock().unwrap() {
+                let _ = o.tcp.shutdown(std::net::Shutdown::Both);
+            }
+        }
     }
 }
 
@@ -48,37 +63,58 @@ pub fn serve(cert_pem: &[u8], key_pem: &[u8], port: u16, handler: Handler) -> io
     let stop = Arc::new(AtomicBool::new(false));
     let s = stop.clone();
     let served = Arc::new(served);
+    let open: Arc<Mutex<Vec<Arc<Open>>>> = Arc::default();
+    let opened = open.clone();
+    let accepted: Arc<AtomicUsize> = Arc::default();
+    let count = accepted.clone();
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             if s.load(Ordering::SeqCst) {
                 break;
             }
             let Ok(tcp) = conn else { continue };
-            let (config, handler, served) = (config.clone(), handler.clone(), served.clone());
+            // (as core's server: a small answer leaves at once)
+            let _ = tcp.set_nodelay(true);
+            count.fetch_add(1, Ordering::SeqCst);
+            let Ok(again) = tcp.try_clone() else { continue };
+            let o = Arc::new(Open { tcp: again, idle: Mutex::new(false) });
+            opened.lock().unwrap().push(o.clone());
+            let (config, handler, served, opened, s) = (config.clone(), handler.clone(), served.clone(), opened.clone(), s.clone());
             std::thread::spawn(move || {
-                let _ = one(tcp, config, handler, &served);
+                let _ = connection(tcp, config, handler, &served, &o, &s);
+                opened.lock().unwrap().retain(|x| !Arc::ptr_eq(x, &o));
             });
         }
     });
-    Ok(Server { port, stop })
+    Ok(Server { port, stop, open, accepted })
 }
 
-fn one(tcp: TcpStream, config: Arc<ServerConfig>, handler: Handler, served: &[u8]) -> io::Result<()> {
+/// The requests of one connection, one after the other, until the main says "Connection: close",
+/// is silent for 2 minutes, or the server closes.
+fn connection(tcp: TcpStream, config: Arc<ServerConfig>, handler: Handler, served: &[u8], open: &Open, stop: &AtomicBool) -> io::Result<()> {
     let address = tcp.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
     let address = address.strip_prefix("::ffff:").unwrap_or(&address).to_string();
     tcp.set_read_timeout(Some(std::time::Duration::from_secs(120)))?;
     let conn = ServerConnection::new(config).map_err(io::Error::other)?;
-    let mut tls = StreamOwned::new(conn, tcp);
-    let mut r = BufReader::new(&mut tls);
+    let mut r = BufReader::new(StreamOwned::new(conn, tcp));
+    while one(&mut r, &handler, served, &address, open, stop)? {}
+    Ok(())
+}
+
+/// One request; whether the connection stays open for another.
+fn one(r: &mut BufReader<StreamOwned<ServerConnection, TcpStream>>, handler: &Handler, served: &[u8], address: &str, open: &Open, stop: &AtomicBool) -> io::Result<bool> {
     let mut line = String::new();
-    r.read_line(&mut line)?;
+    if r.read_line(&mut line)? == 0 {
+        return Ok(false);
+    }
+    *open.idle.lock().unwrap() = false;
     let mut parts = line.trim_end().splitn(3, ' ');
     let (method, target) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
     let mut headers = Vec::new();
     loop {
         let mut h = String::new();
         if r.read_line(&mut h)? == 0 {
-            return Ok(());
+            return Ok(false);
         }
         let h = h.trim_end();
         if h.is_empty() {
@@ -90,9 +126,9 @@ fn one(tcp: TcpStream, config: Arc<ServerConfig>, handler: Handler, served: &[u8
     }
     let length: u64 = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
     let path = target.split('?').next().unwrap_or("").to_string();
-    let mut body = (&mut r).take(length);
+    let mut body = Read::take(&mut *r, length);
     let reply = {
-        let mut req = WorkerRequest { method: &method, path: &path, headers: &headers, address: &address, served_cert: Some(served), body: &mut body };
+        let mut req = WorkerRequest { method: &method, path: &path, headers: &headers, address, served_cert: Some(served), body: &mut body };
         handler(&mut req)
     };
     // what was not read of the body is drained (closing with it unread resets the
@@ -105,7 +141,7 @@ fn one(tcp: TcpStream, config: Arc<ServerConfig>, handler: Handler, served: &[u8
             Ok(_) => {}
         }
     }
-    drop(body);
+    let whole = body.limit() == 0;
     // (a chunked body: the worker asks for its length and never reads it; skip it)
     if headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")) {
         loop {
@@ -119,14 +155,15 @@ fn one(tcp: TcpStream, config: Arc<ServerConfig>, handler: Handler, served: &[u8
                 r.read_line(&mut end)?;
                 break;
             }
-            io::copy(&mut (&mut r).take(n + 2), &mut io::sink())?;
+            io::copy(&mut Read::take(&mut *r, n + 2), &mut io::sink())?;
         }
     }
-    drop(r);
     if matches!(reply.body, ReplyBody::Close) {
-        return Ok(());
+        return Ok(false);
     }
-    let mut head = format!("HTTP/1.1 {} {}\r\nConnection: close\r\n", reply.status, reason(reply.status));
+    let ends = !whole || stop.load(Ordering::SeqCst) || headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close"));
+    let tls = r.get_mut();
+    let mut head = format!("HTTP/1.1 {} {}\r\n{}", reply.status, reason(reply.status), if ends { "Connection: close\r\n" } else { "" });
     for (k, v) in &reply.headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -137,18 +174,25 @@ fn one(tcp: TcpStream, config: Arc<ServerConfig>, handler: Handler, served: &[u8
         match &mut reply.body {
             ReplyBody::Bytes(b) => tls.write_all(b)?,
             ReplyBody::File(f, _) => {
-                io::copy(f, &mut tls)?;
+                io::copy(f, tls)?;
             }
             ReplyBody::Close => {}
         }
         tls.flush()?;
-        tls.conn.send_close_notify();
-        tls.flush()
+        if ends {
+            tls.conn.send_close_notify();
+            tls.flush()?;
+        }
+        Ok(())
     })();
-    if written.is_ok() {
+    let ok = written.is_ok();
+    if ok {
         reply.delivered();
     }
-    Ok(())
+    // (under its lock: a server that closes now either sees it idle, or is seen here)
+    let mut idle = open.idle.lock().unwrap();
+    *idle = ok && !ends && !stop.load(Ordering::SeqCst);
+    Ok(*idle)
 }
 
 pub fn reason(status: u16) -> &'static str {
