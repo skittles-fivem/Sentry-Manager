@@ -1747,22 +1747,27 @@ impl Service {
                 return Err(service_error("RECOVERY_REQUIRED"));
             }
             if self.hold_the_run(&rt)? {
-                let r = self.requeue_failed(&rt);
-                {
-                    let mut s = rt.lock();
-                    s.requeueing -= 1;
+                /// (given back however the requeue ends)
+                struct Held<'a>(&'a Runtime);
+                impl Drop for Held<'_> {
+                    fn drop(&mut self) {
+                        self.0.lock().requeueing -= 1;
+                        self.0.cv.notify_all();
+                    }
                 }
-                rt.cv.notify_all();
-                return r.map(|()| Snap::of(&rt.manifest()));
+                let _held = Held(&rt);
+                self.requeue_failed(&rt)?;
+                return Ok(Snap::of(&rt.manifest()));
             }
             // (it may have ended just now: a runtime that is spent is not run again)
             let rt = self.live_runtime(id)?;
             let m = rt.manifest();
             // at rest, as after a restart: its clips wait for the Resume with the others
-            if matches!(m.state(), JobState::Paused | JobState::PausedNetwork) {
-                // (as a Resume would refuse it: a clip was left half done)
+            if m.state() == JobState::Paused {
+                // (a clip was left half done: that is put right first, by a Resume or at the start)
                 let recovery = m.get("recovery").filter(|r| super::jobstore::normalize::truthy(r));
-                if recovery.is_some_and(|r| m.str("activeItemId").is_some() || r["action"] == "manual-intervention") {
+                let half_done = m.items.iter().any(|i| i.state() == ItemState::Processing);
+                if half_done || recovery.is_some_and(|r| m.str("activeItemId").is_some() || r["action"] == "manual-intervention") {
                     return Err(service_error("RECOVERY_REQUIRED"));
                 }
                 self.requeue_failed(&rt)?;
@@ -1801,6 +1806,9 @@ impl Service {
                 s.queue.clear();
                 s.queue_closed = false;
                 s.producer_done = false;
+                // (a Pause pressed as the job ended was for that run)
+                s.pause_requested = false;
+                s.pause_persisted = false;
             }
             let ids = Self::queued_ids(&rt.manifest());
             self.launch(&rt, false, ids);

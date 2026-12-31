@@ -938,21 +938,39 @@ impl Service {
         };
         for (lane, n) in missing {
             for _ in 0..n {
-                self.add_worker(rt, lane.clone());
+                if !self.add_worker(rt, lane.clone()) {
+                    return;
+                }
             }
         }
     }
 
-    fn add_worker(&self, rt: &Arc<Runtime>, lane: Option<lanes::Lane>) {
+    /// One more worker; false: the system has no thread for it (the ones there are go on without it).
+    fn add_worker(&self, rt: &Arc<Runtime>, lane: Option<lanes::Lane>) -> bool {
+        let lane_id = lane.as_ref().map(|l| l.id.clone());
         let me = self.clone();
         let rt2 = rt.clone();
         {
             let mut s = rt.lock();
             s.live_workers += 1;
-            s.lane_counter(&lane.as_ref().map(|l| l.id.clone())).0 += 1;
+            s.lane_counter(&lane_id).0 += 1;
         }
-        let h = std::thread::spawn(move || me.work(&rt2, lane));
-        rt.lock().workers.push(h);
+        match std::thread::Builder::new().spawn(move || me.work(&rt2, lane)) {
+            Ok(h) => {
+                rt.lock().workers.push(h);
+                true
+            }
+            Err(e) => {
+                super::super::say::warn_each("no-worker", format!("[CONVERTER] No thread for another clip at once: {e}"));
+                {
+                    let mut s = rt.lock();
+                    s.live_workers -= 1;
+                    s.lane_counter(&lane_id).0 -= 1;
+                }
+                rt.cv.notify_all();
+                false
+            }
+        }
     }
 
     /// work(runtime, lane): one worker (its live counts already taken)
@@ -1039,14 +1057,17 @@ impl Service {
                 }
                 Self::begin_item(rt, &item);
                 let id = item["id"].as_str().unwrap_or("");
-                let outcome = if super::super::scanner::in_system_folder(item["relativePath"].as_str().unwrap_or("")) && Self::ownership_for(rt, id).is_none_or(|o| o.paths.is_empty()) {
+                // (a panic fails its clip, which is cleaned up after as any other: a save slot it had would
+                // stop every other clip)
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if super::super::scanner::in_system_folder(item["relativePath"].as_str().unwrap_or("")) && Self::ownership_for(rt, id).is_none_or(|o| o.paths.is_empty()) {
                     // (queued by an earlier version from a NAS recycle bin or snapshot)
                     self.skip_as(rt, id, super::SYSTEM_FOLDER_RESULT)
                 } else if item["kind"] == "asset" {
                     self.process_asset(rt, &item, ("asset-retained", "copied"))
                 } else {
                     self.keep_original_when_no_savings(rt, &item, lane.as_ref())
-                };
+                }))
+                .unwrap_or_else(|_| Err(service_error("WORKER_PANICKED")));
                 // (one tried before, whose share was away meanwhile, goes the way of a clip taken
                 // back from a node: its record says it is under way)
                 let begun = rt.lock().item(id).is_some_and(|i| item_state(&i) != ItemState::Queued);
@@ -1118,12 +1139,16 @@ impl Service {
                 _ => vec![(None, s.concurrency())],
             }
         };
-        for (lane, n) in start {
-            for _ in 0..n {
-                self.add_worker(rt, lane.clone());
-            }
-        }
         let mut first_err = None;
+        let (mut wanted, mut started) = (0, 0);
+        for (lane, n) in start {
+            wanted += n;
+            started += (0..n).take_while(|_| self.add_worker(rt, lane.clone())).count();
+        }
+        if wanted > 0 && started == 0 {
+            // (none of its clips is converted: that is no job completed)
+            first_err = Some(service_error("NO_THREADS"));
+        }
         loop {
             let h = {
                 let mut s = rt.lock();
