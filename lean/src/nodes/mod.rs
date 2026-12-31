@@ -62,6 +62,17 @@ impl std::fmt::Display for NodeError {
     }
 }
 
+/// How many nodes are paired, read from manager.db before the server opens it (0: none, or it cannot
+/// be read now).
+pub fn paired_at_start(db: &std::path::Path) -> usize {
+    let read = || -> Option<usize> {
+        let c = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+        let text: String = c.query_row("SELECT value FROM settings WHERE key = ?", [main_side::SETTINGS_KEY], |r| r.get(0)).ok()?;
+        serde_json::from_str::<Value>(&text).ok()?.as_array().map(Vec::len)
+    };
+    if db.is_file() { read().unwrap_or(0) } else { 0 }
+}
+
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }

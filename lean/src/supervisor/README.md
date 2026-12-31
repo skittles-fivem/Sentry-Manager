@@ -112,7 +112,8 @@ vehicles run side by side. Only a root supervisor answers.
    root with a warning when PUID is 0. Environment: the supervisor's, plus
    APP_ROOT, HOME=DATA_PATH, SENTRY_TLS_DIR (when TLS), minus
    UI_PASSWORD_FILE, LD_PRELOAD, LD_LIBRARY_PATH, LD_AUDIT, TLS_KEY_FILE,
-   TLS_CERT_FILE. MALLOC_ARENA_MAX is passed on; the app drops it itself.
+   TLS_CERT_FILE. MALLOC_ARENA_MAX is passed on; the app drops it itself
+   (and allows itself more when it starts with more than 32 paired nodes, `main.rs`).
    stdin is /dev/null, stdout and stderr are the supervisor's, cwd `/`.
 4. Let's Encrypt starts after the first launch.
 5. The app exits: "server exited (<code or signal>); restarting in 5 s", and

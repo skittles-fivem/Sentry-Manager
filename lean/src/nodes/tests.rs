@@ -2313,3 +2313,20 @@ fn benchmark_samples_are_found_without_opening_the_clips_known_as_converted() {
     assert_eq!((files.len(), opened.lock().unwrap().len()), (4, 30));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn the_nodes_paired_are_counted_before_the_server_opens_its_database() {
+    let dir = tmp("paired-at-start");
+    let file = dir.join("manager.db");
+    assert_eq!(paired_at_start(&file), 0);
+    assert!(!file.exists(), "it makes none");
+    let db = crate::core::db::Db::open(&file).unwrap();
+    assert_eq!(paired_at_start(&file), 0);
+    db.set("nodes", &Value::Array((0..12).map(|i| json!({ "id": i.to_string() })).collect())).unwrap();
+    assert_eq!(paired_at_start(&file), 12);
+    drop(db);
+    assert_eq!(paired_at_start(&file), 12);
+    std::fs::write(&file, b"not a database").unwrap();
+    assert_eq!(paired_at_start(&file), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}

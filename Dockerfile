@@ -112,7 +112,8 @@ RUN build=""; case "$BUILD_NUMBER" in ''|0*|*[!0-9]*) ;; *) build=",\"build\":$B
       "${BUILD_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" "$IMAGE" "$IMAGE_TAG" "$build" > /app/BUILD_INFO.json
 
 # Two malloc arenas for the server (the app drops it from its environment at
-# start, so ffmpeg keeps glibc's default).
+# start, so ffmpeg keeps glibc's default; with more than 32 paired nodes it
+# starts with more of them, see lean/src/main.rs).
 ENV MALLOC_ARENA_MAX=2
 
 VOLUME ["/data"]

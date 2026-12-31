@@ -467,6 +467,10 @@ clips at a time (half as many as there are processor threads, at least two, and
 fewer with little memory). Clips encoded on this server itself are not held back
 by this.
 
+A server with more than 32 paired nodes allows itself more pools of memory, so its
+many threads do not wait for each other. It decides that as it starts: after
+pairing many nodes at once, restart it.
+
 Security:
 
 - **Nodes never touch your footage.** They get one clip at a time and send

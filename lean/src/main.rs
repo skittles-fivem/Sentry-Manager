@@ -16,7 +16,20 @@ use std::time::Duration;
 
 fn main() {
     // before any thread: as the top of server/index.js, and the supervisor's channel (fd 3)
+    let pools: Option<i32> = std::env::var("MALLOC_ARENA_MAX").ok().and_then(|v| v.parse().ok());
     sentry_lean::supervisor::link::drop_malloc_arena_max();
+    // The image allows the C library two pools of memory, which keeps a small server small. With a
+    // large fleet thousands of threads then wait for each other at them. How many there may be is
+    // settled for good when the second thread starts (raised later, glibc says yes and does
+    // nothing), so it is decided here, by the nodes paired as the server starts.
+    #[cfg(target_env = "gnu")]
+    if let Some(set) = pools {
+        if let Some(n) = memory_pools(sentry_lean::nodes::paired_at_start(&core::Config::from_env().db_file())).filter(|n| *n > set) {
+            unsafe {
+                libc::mallopt(libc::M_ARENA_MAX, n);
+            }
+        }
+    }
     let fd = sentry_lean::supervisor::ipc::take_from_env();
     sentry_lean::ops::routes::mend_tz();
     // Large blocks (128 KiB and up: a job file being written, a read buffer) get pages of their
@@ -40,6 +53,13 @@ fn main() {
     tokio::runtime::Builder::new_multi_thread().worker_threads(workers).enable_all().build().expect("runtime").block_on(run(fd, open_files));
 }
 
+/// The pools of memory for a server with this many paired nodes; None: as the image has it. (Measured
+/// on 4 CPUs: with 32 nodes the two do as well and take less memory; with 64 they cost a little
+/// speed, with 128 a quarter of it.)
+fn memory_pools(nodes: usize) -> Option<i32> {
+    (nodes > 32).then(|| (nodes / 4).min(32) as i32)
+}
+
 /// The threads that answer the pages (TLS, the network; the routes' own work runs on blocking
 /// threads): two, and one more per four CPUs past eight this container may use, at most four.
 /// Each is about 100 KB of memory while it is idle.
@@ -50,6 +70,13 @@ fn http_workers(cpus: f64) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_server_with_many_nodes_gets_more_pools_of_memory() {
+        use super::memory_pools;
+        assert_eq!([0, 1, 8, 32].map(memory_pools), [None; 4]);
+        assert_eq!([33, 64, 128, 1000].map(memory_pools), [8, 16, 32, 32].map(Some));
+    }
+
     #[test]
     fn http_workers_from_the_cpus() {
         use super::http_workers;
