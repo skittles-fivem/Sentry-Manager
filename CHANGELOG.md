@@ -10,6 +10,10 @@ docs/updates.md says how updates work and how to add an entry.
 
 _On `release/next-update`, not published yet. It gets its build number when it is._
 
+### New
+
+- Retry failed works while a conversion still runs or is paused, in every interface with an Encoder: the failed clips go to the front of its queue at once. Before, you had to wait for the job to end.
+
 ### Improved
 
 - A clip that comes out bigger than its original at a size target (Balanced and the like) is tried again smaller. If it still does not shrink, the original stays and the clip is listed under Skipped, not Failed.

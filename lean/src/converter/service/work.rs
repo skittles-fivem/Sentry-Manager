@@ -1119,7 +1119,20 @@ impl Service {
         }
         let mut first_err = None;
         loop {
-            let h = rt.lock().workers.pop();
+            let h = {
+                let mut s = rt.lock();
+                loop {
+                    if let Some(h) = s.workers.pop() {
+                        break Some(h);
+                    }
+                    // (a worker is counted before its thread is kept; failed clips may come back)
+                    if s.live_workers == 0 && s.requeueing == 0 {
+                        s.consuming = false;
+                        break None;
+                    }
+                    s = rt.cv.wait_timeout(s, Duration::from_millis(50)).unwrap_or_else(|p| p.into_inner()).0;
+                }
+            };
             let Some(h) = h else { break };
             match h.join() {
                 Ok(Ok(())) => {}
@@ -1127,7 +1140,6 @@ impl Service {
                 Err(_) => first_err = first_err.or(Some(service_error("WORKER_PANICKED"))),
             }
         }
-        rt.lock().consuming = false;
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),

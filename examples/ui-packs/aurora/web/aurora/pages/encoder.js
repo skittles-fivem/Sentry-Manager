@@ -136,7 +136,7 @@ export default {
           ${active && !paused ? `<button class="btn" type="button" data-act="pause">${icon('pause')} Pause</button>` : ''}
           ${paused || (snap.state === 'failed' && snap.error?.code === 'RECOVERY_REQUIRED') ? `<button class="btn primary" type="button" data-act="resume">${icon('play')} Resume</button>` : ''}
           ${active ? `<button class="btn danger" type="button" data-act="cancel">${icon('stop')} Cancel</button>` : ''}
-          ${['completed', 'failed'].includes(snap.state) && c.failed && snap.error?.code !== 'RECOVERY_REQUIRED' ? `<button class="btn" type="button" data-act="retryFailed">${icon('refresh')} Retry failed</button>` : ''}
+          ${(active || ['completed', 'failed'].includes(snap.state)) && c.failed && snap.error?.code !== 'RECOVERY_REQUIRED' ? `<button class="btn" type="button" data-act="retryFailed">${icon('refresh')} Retry failed${active ? ' now' : ''}</button>` : ''}
           ${snap.state === 'completed' ? `<button class="btn" type="button" data-act="dismissSummary">${icon('check')} Dismiss</button>` : ''}
           <button class="btn${active || snap.state === 'completed' ? ' ghost' : ''}" type="button" data-act="discard" title="${active ? 'For a job that can’t be cancelled: set it aside' : 'Clear this job from the Encoder'}">${active ? 'Set aside' : `${icon('x')} Clear`}</button>
         </div>

@@ -186,7 +186,7 @@ export default {
       if (s && RUNNING.has(s.state)) a.push(`<button class="btn" type="button" data-job="pause">${ico('pause')}Pause</button>`);
       if (s && (s.state === 'paused' || s.state === 'paused_network')) a.push(`<button class="btn go" type="button" data-job="resume">${ico('play')}Resume</button>`);
       if (s && ACTIVE.has(s.state)) a.push(`<button class="btn danger" type="button" data-job="cancel">${ico('stop')}Cancel</button>`);
-      if (s && !RUNNING.has(s.state) && c?.failed) a.push(`<button class="btn" type="button" data-job="retryFailed">${ico('refresh')}Retry failed</button>`);
+      if (s && c?.failed) a.push(`<button class="btn" type="button" data-job="retryFailed"${ACTIVE.has(s.state) ? ' title="Puts the failed clips back at the front of this job’s queue"' : ''}>${ico('refresh')}Retry ${c.failed.toLocaleString()} failed${ACTIVE.has(s.state) ? ' now' : ''}</button>`);
       if (s && s.state === 'completed') a.push(`<button class="btn" type="button" data-job="dismissSummary">${ico('check')}Dismiss</button>`);
       // (one stopped while an original was being replaced is never cleared away)
       const midSwap = s?.recovery || /^recovery.required$/i.test(s?.failure?.code || s?.error?.code || '');

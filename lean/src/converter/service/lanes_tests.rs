@@ -1281,3 +1281,38 @@ fn a_broken_encode_is_not_taken_for_a_broken_original() {
 fn walk(dir: &Path) -> Vec<String> {
     fs::read_dir(dir).into_iter().flatten().flatten().flat_map(|e| if e.path().is_dir() { walk(&e.path()) } else { vec![e.path().to_string_lossy().into_owned()] }).collect()
 }
+
+/// Retry failed while the job still runs: its failed clips go next, also once the workers that had
+/// nothing left to do have ended, and the job ends with none failed.
+#[test]
+fn failed_clips_go_back_into_the_queue_of_a_running_job() {
+    let bad = |src: &str| src.contains(&clip_name(0)) || src.contains(&clip_name(1));
+    let outcome: Outcome = Arc::new(move |src: &str, n: usize| (bad(src) && n == 0).then_some(("decode-failed", 10)));
+    for clips in [3, 6] {
+        let h = Harness::new(HarnessOptions { clips, hold: true, verify_ok: true, outcome: Some(outcome.clone()), ..Default::default() });
+        let id = h.service().start(&h.config(json!({ "concurrency": 3 }))).unwrap();
+        assert_eq!(h.service().retry_failed(&id).unwrap_err().code.as_deref(), Some("NO_FAILED_ITEMS"));
+        let of = |n: usize| h.held().into_iter().find(|s| s.args.iter().any(|a| a.contains(&clip_name(n))));
+        let state = |n: usize| h.service().get(&id).unwrap()["items"][n]["state"].as_str().unwrap().to_string();
+        for n in 0..2 {
+            assert!(until(|| of(n).is_some()));
+            h.finish(&of(n).unwrap());
+        }
+        assert!(until(|| state(0) == "failed" && state(1) == "failed"));
+        // (with 3 clips the two other workers have ended by now, with 6 they have other clips)
+        std::thread::sleep(Duration::from_millis(100));
+        let job = h.service().retry_failed(&id).unwrap();
+        assert!(job["items"].as_array().unwrap().iter().all(|i| i["state"] != "failed"), "{}", job["items"]);
+        assert_ne!(job["state"], "completed");
+        if clips == 6 {
+            // the next one free takes the first of them, not the clips behind
+            assert!(until(|| h.held().len() == 3));
+            h.finish(&of(2).unwrap());
+        }
+        assert!(until(|| of(0).is_some()), "it runs again while clip 2 does or did");
+        let job = h.finish_job(&id);
+        assert_eq!(job["state"], "completed");
+        assert!(job["items"].as_array().unwrap().iter().all(|i| i["state"] == "completed"), "{}", job["items"]);
+        assert_eq!(job["items"].as_array().unwrap().len(), clips);
+    }
+}

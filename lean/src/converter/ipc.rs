@@ -1135,11 +1135,13 @@ impl Bridge {
                 let id = job_id(p)?;
                 self.not_during_a_benchmark()?;
                 let snap = self.answer("retryFailed", &id, &Value::Null, |s, id| s.retry_failed(id))?;
-                // (a Pause from before the job ended does not count for this run)
-                if let Some(auto) = self.extras().auto {
+                let out = snap.sanitized()?;
+                // (a Pause from before the job ended does not count for this run; one of the run
+                // that got its failed clips back stays)
+                if let Some(auto) = self.extras().auto.filter(|_| !out["state"].as_str().is_some_and(|s| s.starts_with("paused"))) {
                     auto.forget_pause(&id);
                 }
-                snap.sanitized()
+                Ok(out)
             }
             "dismissSummary" => self.answer("dismissSummary", &job_id(p)?, &Value::Null, |s, id| s.dismiss_summary(id))?.sanitized(),
             "getCapabilities" => {

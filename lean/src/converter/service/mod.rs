@@ -783,6 +783,8 @@ pub struct RtState {
     pub default_lane: Option<Option<String>>,
     /// consume() runs (Node: runtime.addWorker is set)
     pub consuming: bool,
+    /// failed clips are being put back in the queue: the run does not end meanwhile
+    pub requeueing: usize,
     /// a node's clips being checked here, per node (takeCheckSlot)
     pub node_checks: HashMap<String, usize>,
     /// clips whose encode has ended and that are checked or saved (live progress finishing)
@@ -853,6 +855,7 @@ impl Runtime {
                 lane_plan: None,
                 default_lane: None,
                 consuming: false,
+                requeueing: 0,
                 node_checks: HashMap::new(),
                 finishing: Default::default(),
                 memory_waits: 0,
@@ -1740,9 +1743,17 @@ impl Service {
             if recorded_from(&m) == Some(JobState::Replacing) {
                 return Err(service_error("RECOVERY_REQUIRED"));
             }
-            if rt.lock().running {
-                return Err(service_error("JOB_ACTIVE"));
+            if self.hold_the_run(&rt)? {
+                let r = self.requeue_failed(&rt);
+                {
+                    let mut s = rt.lock();
+                    s.requeueing -= 1;
+                }
+                rt.cv.notify_all();
+                return r.map(|()| Snap::of(&rt.manifest()));
             }
+            // (it may have ended just now)
+            let m = rt.manifest();
             if !matches!(m.state(), JobState::Completed | JobState::Failed) {
                 return Err(service_error("JOB_NOT_RETRYABLE"));
             }
@@ -1781,6 +1792,82 @@ impl Service {
             self.launch(&rt, false, ids);
             Ok(Snap::of(&rt.manifest()))
         })
+    }
+
+    /// Whether the job runs, so that its failed clips go back into its queue: it does not end until
+    /// `requeueing` is given back. A run that is just ending is waited for (false: it ended).
+    fn hold_the_run(&self, rt: &Runtime) -> SResult<bool> {
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut s = rt.lock();
+        loop {
+            if !s.running {
+                return Ok(false);
+            }
+            if s.stopped() || s.recovery_required || s.run_kind == Some("recovery") || Instant::now() >= until {
+                return Err(service_error("JOB_ACTIVE"));
+            }
+            if s.consuming {
+                s.requeueing += 1;
+                return Ok(true);
+            }
+            s = rt.cv.wait_timeout(s, Duration::from_millis(50)).unwrap_or_else(|p| p.into_inner()).0;
+        }
+    }
+
+    /// The failed clips of a running job go back to the front of its queue, as new. One whose worker
+    /// is not done with it yet, or whose files could not be cleaned up, stays failed.
+    fn requeue_failed(&self, rt: &Arc<Runtime>) -> SResult<()> {
+        let m = rt.manifest();
+        let failed: Vec<_> = m.items.iter().filter(|i| i.state() == ItemState::Failed).cloned().collect();
+        if failed.is_empty() {
+            return Err(service_error("NO_FAILED_ITEMS"));
+        }
+        let mut again = std::collections::HashSet::new();
+        let mut kept = 0;
+        for item in &failed {
+            if rt.lock().in_flight.iter().any(|x| x == item.id()) {
+                continue;
+            }
+            let own = Some(ownership_of(&item.value())).filter(|o| !o.paths.is_empty());
+            let clean = match own {
+                None => true,
+                some => {
+                    let r = self.reconcile_item_ownership(rt, item.id(), some, true);
+                    rt.lock().ownerships.remove(item.id());
+                    r?
+                }
+            };
+            if clean {
+                again.insert(item.id().to_string());
+            } else {
+                kept += 1;
+            }
+        }
+        if kept > 0 {
+            super::say::warn(format!("[CONVERTER] Retry failed left {kept} clips of job {} as they are: the files of their failed run could not be cleaned up", m.id()));
+            if again.is_empty() {
+                return Err(service_error("RECOVERY_REQUIRED"));
+            }
+        }
+        self.update(rt, |s| {
+            let items = s.manifest.items.iter().map(|i| if i.state() == ItemState::Failed && again.contains(i.id()) {
+                ItemIn::Raw(merge(&i.value(), &vec![("state", Some(ItemState::Queued.into())), ("attempts", Some(json!(0))), ("failure", None), ("resultCode", None)]))
+            } else {
+                ItemIn::Trusted(i.clone())
+            }).collect();
+            Some(Patch::new().items(items))
+        })?;
+        {
+            let mut s = rt.lock();
+            for item in failed.iter().rev().filter(|i| again.contains(i.id())) {
+                s.queue.push_front(item.id().to_string());
+            }
+        }
+        rt.cv.notify_all();
+        // (the workers without a clip left have ended)
+        self.start_missing_workers(rt);
+        self.queue_snapshot(rt, true);
+        Ok(())
     }
 
     /// dismissSummary(id)

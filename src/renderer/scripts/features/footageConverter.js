@@ -1696,7 +1696,7 @@ function createFootageConverterController(options = {}) {
         setDisabled(elements.pauseButton, !active || paused || snapshot?.state === 'paused_network');
         setDisabled(elements.resumeButton, !paused);
         setDisabled(elements.cancelButton, !active);
-        setDisabled(elements.retryButton, failedItems.length === 0 || !['completed', 'failed'].includes(snapshot?.state));
+        setDisabled(elements.retryButton, failedItems.length === 0 || !(active || ['completed', 'failed'].includes(snapshot?.state)));
         renderGroupOrder(false);
         renderPipeline();
         renderSummary(items);

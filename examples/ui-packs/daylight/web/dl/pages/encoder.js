@@ -204,7 +204,7 @@ async function overview(ctx) {
       ${active ? liveParallel(snap) : ''}
       <div class="row">
         ${active ? (paused ? `<button class="btn btn-primary" type="button" data-cmd="resume">${icon('play')} Resume</button>` : `<button class="btn btn-primary" type="button" data-cmd="pause">${icon('pause')} Pause</button>`)
-          + `<button class="btn" type="button" data-cmd="cancel">${icon('close')} Stop</button>`
+          + `<button class="btn" type="button" data-cmd="cancel">${icon('close')} Stop</button>${c.failed ? `<button class="btn" type="button" data-cmd="retryFailed">${icon('refresh')} Try the failed clips again now</button>` : ''}`
           : `${c.failed ? `<button class="btn" type="button" data-cmd="retryFailed">${icon('refresh')} Try the failed clips again</button>` : ''}<button class="btn btn-primary" type="button" data-cmd="dismissSummary">${icon('check')} Done</button><a class="btn" href="#/encoder/new">Convert more</a>`}
       </div>
       ${details('More details', `${kv([
