@@ -485,7 +485,7 @@ impl Service {
         if pending_work == 0 {
             return false;
         }
-        let short = s.queue.len() < s.concurrency() * 2;
+        let short = s.queue.len() < s.number() as usize * 2;
         short && (self.0.o.now)() - last_flush >= self.0.o.discovery_flush_ms
     }
 

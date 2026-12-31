@@ -199,6 +199,11 @@ pub fn lanes_total(lanes: &serde_json::Value) -> i64 {
     lanes.as_array().map(|a| a.iter().map(|l| l.get("concurrency").and_then(|c| c.as_f64()).unwrap_or(0.0) as i64).sum()).unwrap_or(0)
 }
 
+/// lanes_total of this server's own devices
+pub fn lanes_total_here(lanes: &serde_json::Value) -> i64 {
+    lanes.as_array().map(|a| a.iter().filter(|l| !l["device"].as_str().unwrap_or("").starts_with("node:")).filter_map(|l| l["concurrency"].as_i64()).sum()).unwrap_or(0)
+}
+
 /// `lanes` with `n` clips at once on the lanes named in `ids` (each CONCURRENCY_MAX at most, and
 /// no more than fit LANES_MAX_TOTAL in all); None when nothing changes. A device without a lane
 /// gets none: it is Off there.

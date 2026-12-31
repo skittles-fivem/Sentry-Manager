@@ -1004,13 +1004,24 @@ impl RtState {
     pub fn item(&self, id: &str) -> Option<Value> {
         self.manifest.item(id).map(|i| i.value())
     }
+    /// The job's number at once, over all its lanes.
+    pub fn number(&self) -> i64 {
+        let c = &self.manifest.config()["concurrency"];
+        if contracts::is_valid_concurrency(c) { c.as_i64().unwrap() } else { contracts::CONCURRENCY_FALLBACK }
+    }
+    /// How many at once on this server's own default device: the job's number, or for a job with
+    /// lanes of which none is found, what they gave this server's own devices (its number is the sum
+    /// over all nodes, and as many encodes would start here).
     pub fn concurrency(&self) -> usize {
-        let c = self.manifest.config().get("concurrency").cloned().unwrap_or(Value::Null);
-        if contracts::is_valid_concurrency(&c) {
-            c.as_i64().unwrap() as usize
-        } else {
-            contracts::CONCURRENCY_FALLBACK as usize
-        }
+        let n = self.number();
+        let n = match lanes::lanes_of(&self.manifest) {
+            Some(l) => match contracts::lanes_total_here(&l) {
+                0 => n.min(contracts::CONCURRENCY_RECOMMENDED),
+                here => here,
+            },
+            None => n,
+        };
+        n.min(contracts::CONCURRENCY_MAX) as usize
     }
     pub fn stopped(&self) -> bool {
         self.cancel_requested || self.stop_requested
