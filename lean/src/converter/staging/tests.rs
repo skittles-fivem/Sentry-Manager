@@ -778,6 +778,53 @@ fn the_original_takes_its_name_back_in_one_step() {
     }
 }
 
+/// The step that ends a put-back takes only the original for it. The copy is at the clip's name (it
+/// could not be read when the state was looked at) and the original under the name of its removal: the
+/// original goes back. Found nowhere: refused, with every record kept.
+#[test]
+fn a_put_back_does_not_end_while_the_original_has_its_removal_name() {
+    for lost in [false, true] {
+        let env = setup("rollback-complete");
+        let rec = env.recorder();
+        let (at, op) = stopped(&env, &rec, "quarantined");
+        let away = env.root.join("elsewhere.mp4");
+        if lost {
+            fs::rename(&at, &away).unwrap();
+        }
+        let r = env.tx.recover_replacement(&Op { action: Some("rollback-complete".into()), ..op });
+        let last = env.writes.lock().unwrap().last().unwrap().clone();
+        if lost {
+            assert_eq!(r.err().expect("refused").code, "ROLLBACK_FAILED");
+            assert_eq!(fs::read(&env.source).unwrap(), env.conversion, "the copy stays");
+            assert!(last["ownedPaths"].get("replacementBackup").is_some() && last["ownedPaths"].get("replacementCandidate").is_some(), "{last}");
+        } else {
+            let r = r.unwrap_or_else(|e| panic!("{e} {:?}", e.detail));
+            assert!(r.phase == Some(ReplacementPhase::BackupRestored) && r.owned_paths.is_empty());
+            assert_eq!(fs::read(&env.source).unwrap(), env.original);
+            assert_eq!(env.names().len(), 1, "{:?}", env.names());
+        }
+    }
+}
+
+/// The original at its name again, with the copy that stepped aside for it still there: the copy
+/// goes. The original is known by its bytes too, on a share whose files have other numbers since.
+#[test]
+fn a_put_back_with_the_original_at_its_name_ends() {
+    for renumbered in [false, true] {
+        let env = setup("rollback-aside");
+        let rec = env.recorder();
+        let (backup, mut op) = stopped(&env, &rec, "aside");
+        fs::rename(&backup, &env.source).unwrap();
+        if renumbered {
+            op.owned_artifacts.get_mut("replacementBackup").unwrap().device = Some("1".into());
+        }
+        let r = env.tx.recover_replacement(&Op { action: Some("rollback-complete".into()), ..op }).unwrap_or_else(|e| panic!("{e} {:?}", e.detail));
+        assert!(r.phase == Some(ReplacementPhase::BackupRestored) && r.owned_paths.is_empty() && r.cleanup_pending.is_empty());
+        assert_eq!(fs::read(&env.source).unwrap(), env.original);
+        assert_eq!(env.names().len(), 1, "{:?}", env.names());
+    }
+}
+
 /// A replace that fails after its swap (the final check), with a backup damaged meanwhile: said as
 /// that, both files kept.
 #[test]

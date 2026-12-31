@@ -990,7 +990,7 @@ impl Tx {
 /// The file at the original's name after a rollback with no backup name left is the original:
 /// the backup's own file when the backup was made (a rename or a link keeps it), otherwise
 /// anything but the copy.
-fn is_original_at(st: &fs::Metadata, backup: Option<&Meta>, candidate: Option<&Meta>) -> bool {
+pub(super) fn is_original_at(st: &fs::Metadata, backup: Option<&Meta>, candidate: Option<&Meta>) -> bool {
     if backup_made(backup) {
         return matches_identity(backup, st);
     }

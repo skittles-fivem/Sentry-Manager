@@ -272,8 +272,22 @@ impl Tx {
                 Ok(Recovered { phase: None, action: Some("restart-replacement"), final_path: None, owned_paths: paths, owned_artifacts: arts, cleanup_pending: pending, publication_artifact: keep })
             }
             "rollback-complete" => {
-                if lstat_or_none(&source)?.is_none() || lstat_or_none(&backup)?.is_some() {
+                let (Some(at_name), None) = (lstat_or_none(&source)?, lstat_or_none(&backup)?) else {
                     return Err(txe("MANUAL_INTERVENTION"));
+                };
+                // (a copy that could not be read a moment ago was taken for the original, which may
+                // still be under the name of its removal: it is put back from there, or every record stays)
+                if !ops::is_original_at(&at_name, arts.get("replacementBackup"), arts.get("replacementCandidate")) {
+                    // (a share mounted again gives its files other numbers: the bytes tell)
+                    let same_bytes = || at_name.size() == expected.size && self.inspect_exact_file(&source, op.cancel, "MANUAL_INTERVENTION").is_ok_and(|o| o.sha256 == expected.sha256);
+                    if !self.find_quarantined(&backup, arts.get("replacementBackup"))?.is_empty() || !same_bytes() {
+                        if !paths.contains_key("replacementBackup") || !paths.contains_key("replacementCandidate") {
+                            return Err(txe("MANUAL_INTERVENTION"));
+                        }
+                        let rop = self.rollback_op(op, &source, &source_root, &paths, &arts, &artifact);
+                        let r = self.rollback_replacement(&rop)?;
+                        return Ok(Recovered::phase(ReplacementPhase::BackupRestored, r.owned_paths, r.owned_artifacts, r.cleanup_pending));
+                    }
                 }
                 persist(op, Snap::new(&paths, &arts).step("rollback-complete-cleanup-intent").artifact(pa))?;
                 paths.shift_remove("replacementBackup");

@@ -598,6 +598,9 @@ fn crash_child_entry() {
             ("before-final", "promote-before" | "replace-before") if final_move => die(),
             ("after-final", "promote-after" | "replace-after") if final_move => die(),
             ("put-back", "promote-after" | "link-after" | "replace-after") if final_move && f.starts_with("BACKUP-") => die(),
+            // (a share that refuses a rename over a file: the copy steps aside to its TEMP- name first)
+            ("put-back-aside", "replace-before") if final_move && f.starts_with("BACKUP-") => Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+            ("put-back-aside", "promote-after" | "link-after") if final_move && f.starts_with("BACKUP-") => die(),
             ("quarantined", "quarantined") if f.starts_with("BACKUP-") && t.starts_with(".sentry-owned-remove-") => die(),
             ("rolled-back", "promote-before" | "replace-before") if f.starts_with("TEMP-") && t.ends_with("front.mp4") => Err(std::io::Error::from_raw_os_error(libc::EPERM)),
             _ => Ok(()),
@@ -732,6 +735,7 @@ fn an_interrupted_save_keeps_the_original_of_a_clip_protected_since() {
         ("quarantined", false, Some("put-back-begun")),
         ("final-recorded", false, Some("put-back-begun")),
         ("final-recorded", false, Some("put-back")),
+        ("final-recorded", false, Some("put-back-aside")),
         ("backup-renamed", true, Some("put-back-begun")),
     ];
     for (point, no_links, again) in cases {
