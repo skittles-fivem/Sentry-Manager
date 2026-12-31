@@ -422,8 +422,14 @@ pub type FreeSpaceFn = Box<dyn Fn(&Path) -> io::Result<u64> + Send + Sync>;
 /// fails, so it is far above any of that.
 pub const MAX_LEASES: usize = 4096;
 
+/// What is read and written at a time where nothing is recorded in between: as fast as with more (and
+/// faster than with 16 MB, each new buffer's memory taken page by page), and a job with many nodes has
+/// hundreds of clips copied and checked at once. Less makes the reads of a hard disk smaller.
+const BUFFER: usize = 1024 * 1024;
+
 pub struct Options {
     pub temp_root: PathBuf,
+    /// how much of a file is copied between two steps that are recorded
     pub chunk_size: usize,
     pub max_active_leases: usize,
     pub before_replace_original: Option<BeforeReplaceFn>,
@@ -1022,7 +1028,7 @@ impl Tx {
         use std::io::{Seek, SeekFrom};
         f.seek(SeekFrom::Start(0))?;
         let mut h = Sha256::new();
-        let mut buf = vec![0u8; self.chunk_size];
+        let mut buf = vec![0u8; self.chunk_size.min(BUFFER)];
         let mut size = 0u64;
         loop {
             abort_if(cancel)?;
@@ -1188,7 +1194,8 @@ impl Tx {
             };
             let target_before = tf.metadata()?;
             let mut h = Sha256::new();
-            let mut buf = vec![0u8; self.chunk_size];
+            let journaled = a.hooks.pending || a.hooks.committed;
+            let mut buf = vec![0u8; self.chunk_size.min(if journaled { source_before.size().max(1) as usize } else { BUFFER })];
             let mut size = 0u64;
             if let Some((meta, journal)) = a.resume {
                 if !matches_identity(Some(meta), &target_before) || !target_before.is_file() {
@@ -1241,7 +1248,6 @@ impl Tx {
             } else if a.hooks.created {
                 cb(Event::Created, 0, &empty_sha(), &target_before)?;
             }
-            let journaled = a.hooks.pending || a.hooks.committed;
             loop {
                 abort_if(a.cancel)?;
                 let n = sf.read(&mut buf)?;
@@ -1719,7 +1725,7 @@ impl Tx {
     fn hash_file_prefix(&self, file: &str, size: u64) -> io::Result<String> {
         let f = File::open(file)?;
         let mut h = Sha256::new();
-        let mut buf = vec![0u8; self.chunk_size.min(size.max(1) as usize)];
+        let mut buf = vec![0u8; self.chunk_size.min(BUFFER).min(size.max(1) as usize)];
         let mut off = 0u64;
         while off < size {
             let req = (buf.len() as u64).min(size - off) as usize;

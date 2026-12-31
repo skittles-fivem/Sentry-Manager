@@ -20,7 +20,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
-const HASH_CHUNK: usize = 4 * 1024 * 1024;
+const HASH_CHUNK: usize = 1024 * 1024;
 
 /// What the converter recorded of a file it owns.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
