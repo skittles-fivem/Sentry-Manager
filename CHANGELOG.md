@@ -6,20 +6,34 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
-## Next build (waiting): Windows that stay open, a quick dyno run, and clips with odd timing
+## Next build (waiting): Protected clips stay as recorded, windows that stay open, and a quick dyno run
 
 _On `release/next-update`, not published yet. It gets its build number when it is._
+
+### New
+
+- A conversion that replaces originals leaves the recordings you protected in Footage as they are, also ones you protect while it runs, and says so under Skipped. Take the protection away and automatic conversion converts them next time.
 
 ### Improved
 
 - The Nodes page says when a node is being benchmarked. It showed 0 clips converting.
 - Clips in which the car stalled for a moment and wrote two frames with the same time, with frames lost around them, convert now. The server looks at which frames are really shown, keeps each at its own time and compares the pictures before the original is replaced. A clip whose shown picture could get lost is left as it is.
+- Watch-only accounts can read the cleanup rules but not change them, and see far fewer buttons that the server would refuse. The Encoder says that it is for administrators. Names for screen readers and text that fits on phones came with it. Thanks to ChadR23.
+- The original interface's Encoder saves changes to the automatic schedule when you press Save schedule, and asks before converting around the clock. Errors there say what went wrong.
+- Sentry's Overview is drawn without waiting for the Health checks, and opening Updates looks for a new version again when the last check is over an hour old.
+- Exporting in the browser reads the car's data from H.265 clips that other programs converted.
 
 ### Fixed
 
 - Text can be selected with the mouse out of a window without closing it. Renaming a node in Horizon, letting go of the button outside the box closed the window; the CAN data panel, Flux's search and the classic interface's windows did the same.
 - A node's benchmark (dyno run) starts in seconds. It opened thousands of converted clips one after another to find sample clips, did not look in folders of one day each, and Stop was not heard meanwhile.
 - Aurora on a phone: the Encoder fits the screen while something converts. Before, the lights circling the progress ring made the page wider than the screen, so the phone zoomed it out.
+- A clip with sound, or another track besides the picture, is left as recorded when originals are replaced. The sound would have been lost.
+- Putting an original back after a save that was cut short, by a restart or a NAS that went away, checks the original first and then puts it in place in one step. The converted copy is no longer removed before that.
+- A restore from the Recycle Bin never replaces a file that just came to the same name.
+- Viewer in the Sentry and Original interfaces: the hour buttons follow the 24-hour clock (09:00 instead of 9 AM), also when you change it while the Viewer is open. Thanks to ChadR23.
+- Footage in Horizon and Flux opens faster with a category or Protected filter on: it no longer reads far more days than it needs to reach an old day. Thanks to ChadR23.
+- A lost connection no longer makes an administrator look like a watch-only account until the page is loaded again.
 
 ## Build 198: Clips no longer fail with "staging busy"
 
