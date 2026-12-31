@@ -253,13 +253,14 @@ pub struct HarnessOptions {
     pub free_space: Option<u64>,
     pub clip_limit: Option<usize>,
     pub known_codecs: Option<super::KnownCodecs>,
-    /// how long each header read of the search takes, and the most that ran at once
+    pub footage_list: Option<super::FootageList>,
+    /// how long each header read of the search takes
     pub header_takes: Duration,
 }
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, untested: None, away: Default::default(), free_space: None, clip_limit: None, known_codecs: None, header_takes: Duration::ZERO }
+        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, untested: None, away: Default::default(), free_space: None, clip_limit: None, known_codecs: None, header_takes: Duration::ZERO, footage_list: None }
     }
 }
 
@@ -304,6 +305,7 @@ impl Harness {
         ro.encoders = Some(planner);
         ro.hold_discovered = o.hold_discovered.clone();
         ro.known_codecs = o.known_codecs.clone();
+        ro.footage_list = o.footage_list.clone();
         let mut disc = Discovery::new(None);
         let dev3 = devices.clone();
         disc.fixed = Some(Arc::new(move || dev3.clone()));
@@ -1211,4 +1213,31 @@ fn the_headers_of_a_search_are_read_several_at_once_and_the_clips_kept_in_order(
     assert_eq!(job["state"], "cancelled");
     assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
     assert!(h.header_reads.lock().unwrap().len() < 150);
+}
+
+/// An in-place job begins with the clips the footage list has, and the disk is searched after it for
+/// the others: each clip is listed once, and none the list alone has is left out of the search's sight.
+#[test]
+fn an_in_place_job_begins_with_the_footage_list_and_the_search_adds_what_it_lacks() {
+    if !ok_ffmpeg() {
+        return;
+    }
+    let files: Arc<Mutex<Vec<crate::converter::scanner::ListedFile>>> = Default::default();
+    let f2 = files.clone();
+    let list: super::FootageList = Arc::new(move |_: &Value| Some(f2.lock().unwrap().clone()));
+    let h = Harness::new(HarnessOptions { clips: 6, hold: false, verify_ok: false, footage_list: Some(list), ..Default::default() });
+    let root = fs::canonicalize(h.dir.path().join("footage")).unwrap();
+    // the list lacks the first two, and has the fourth twice as big as it is now
+    *files.lock().unwrap() = (2..6).map(|i| {
+        let rel = format!("RecentClips/{}", clip_name(i));
+        let st = fs::metadata(root.join(&rel)).unwrap();
+        crate::converter::scanner::ListedFile { size: if i == 3 { 8000 } else { st.len() }, mtime_ms: crate::converter::jobstore::mtime_ms(&st), rel }
+    }).collect();
+    let config = h.config(json!({ "sourceRoot": root, "outputMode": "replace", "destinationRoot": null, "replacementConfirmed": true }));
+    let id = h.service().start(&config).unwrap();
+    let job = h.finish_job(&id);
+    let names: Vec<&str> = job["items"].as_array().unwrap().iter().map(|i| i["relativePath"].as_str().unwrap().rsplit('/').next().unwrap()).collect();
+    assert_eq!(names, [2, 3, 4, 5, 0, 1].map(clip_name), "the list's first, then what the search found");
+    assert_eq!(job["discoveryComplete"], true);
+    assert_eq!(job["items"][1]["sourceBytes"], 4000, "its size as it is now");
 }

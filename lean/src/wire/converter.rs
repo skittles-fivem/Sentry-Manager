@@ -354,6 +354,15 @@ fn known_codecs(catalog: &crate::catalog::Catalog, vehicle: &str, root: &std::pa
     }))
 }
 
+/// The files of a vehicle's list below a job's folder (a real path, as the vehicle's own may not be).
+fn listed_below(files: &crate::scanner::FileList, root: &std::path::Path, source: &std::path::Path) -> Option<Vec<crate::converter::scanner::ListedFile>> {
+    let real = std::fs::canonicalize(root).ok()?;
+    // (the job's folder is the vehicle's, or one below it)
+    let below = source.strip_prefix(&real).ok()?.to_string_lossy().into_owned();
+    let below = if below.is_empty() { below } else { format!("{below}/") };
+    Some(files.iter().filter_map(|f| Some(crate::converter::scanner::ListedFile { rel: f.rel.as_str().strip_prefix(below.as_str())?.to_string(), size: f.size, mtime_ms: f.mtime_ms })).collect())
+}
+
 /// The Recycle Bin, for an original a replace left beside its converted copy
 /// (converter/leftovers.rs case c, footage/bin.rs adopt_original).
 struct OriginalsBin {
@@ -1058,6 +1067,20 @@ pub fn spawn(srv: &Arc<Server>) {
                     let srv = w.upgrade()?;
                     let v = vehicle_of(&srv, config["sourceRoot"].as_str()?)?;
                     known_codecs(&srv.app().catalog, &v.id, &v.root)
+                }));
+                // and the files it has: a job begins with them while the disk is searched
+                let w = Arc::downgrade(&s);
+                o.footage_list = Some(Arc::new(move |config: &Value| {
+                    let srv = w.upgrade()?;
+                    let source = config["sourceRoot"].as_str()?;
+                    let v = vehicle_of(&srv, source)?;
+                    let app = srv.app();
+                    // (before the first scan since the start: what the last one before it saw)
+                    let files = match app.state_of(&v.id).filter(|s| s.scanned) {
+                        Some(s) => s.file_list,
+                        None => app.catalog.resume(&v.id, &v.root.to_string_lossy()).ok()??.files,
+                    };
+                    listed_below(&files, &v.root, std::path::Path::new(source))
                 }));
                 // a helper server being benchmarked: no automatic conversion starts or resumes meanwhile
                 let w = Arc::downgrade(&s);

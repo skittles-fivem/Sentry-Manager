@@ -49,8 +49,8 @@ pub const UNDER_SOURCE_SHARES: [f64; 2] = [0.85, 0.6];
 pub const QUICK_RETRY_LIMIT: u32 = 2;
 pub const SOURCE_READS_AT_ONCE: usize = 2;
 /// While a job finds its clips: the headers read at once (each a few small reads, most of it
-/// waiting for the disk), and how many clips the search may be ahead of what is done with them
-pub const HEADER_READS_AT_ONCE: usize = 12;
+/// waiting for the disk; more at once make a hard disk slower, not faster), and how many clips the search may be ahead of what is done with them
+pub const HEADER_READS_AT_ONCE: usize = 4;
 pub const SEARCH_AHEAD: usize = 64;
 /// tidy_old_jobs: how long a finished job's record is kept, and how many are kept whatever their age
 pub const KEEP_JOBS_MS: i64 = 90 * 86_400_000;
@@ -517,6 +517,8 @@ pub struct Options {
     pub converted_index: Option<Arc<super::converted_index::ConvertedIndex>>,
     /// the codecs the footage list already knows of the clips (only the real service has it)
     pub known_codecs: Option<KnownCodecs>,
+    /// the clips an in-place job begins with, before the disk is searched (only the real service has it)
+    pub footage_list: Option<FootageList>,
     /// how long one MP4 header check may take before the clip takes the normal path
     pub header_check_timeout_ms: u64,
     /// resolveDevice(id): a lane's device from the devices the container has
@@ -564,6 +566,7 @@ impl Options {
             on_spawn: None,
             converted_index: None,
             known_codecs: None,
+            footage_list: None,
             header_check_timeout_ms: 20_000,
             resolve_device: None,
             default_device: None,
@@ -941,6 +944,8 @@ pub type KnownCodec = Arc<dyn Fn(&Value) -> Option<&'static str> + Send + Sync>;
 /// The lookup for a job's config, made once as its clips are searched for; None: every clip not in
 /// the converted index has its header read.
 pub type KnownCodecs = Arc<dyn Fn(&Value) -> Option<KnownCodec> + Send + Sync>;
+/// The files of a job's folder as the footage list has them now (None: it has no list).
+pub type FootageList = Arc<dyn Fn(&Value) -> Option<Vec<super::scanner::ListedFile>> + Send + Sync>;
 
 /// createConverterJobService
 #[derive(Clone)]

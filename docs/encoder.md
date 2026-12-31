@@ -167,9 +167,14 @@ the vehicles, with *Remove*.
   was stopped while a clip was being saved. An automatic one that could not go
   on is tried again by itself, at first after half a minute, then less often. Only a replacement cut off half way that
   the server cannot finish or undo by itself waits for Resume.
-- **Finding the clips.** For a job that replaces originals, a clip whose codec
-  the footage list has, unchanged since, is not opened to find out whether it is
-  converted already. The others have their headers read, up to 12 at a time.
+- **Finding the clips.** A job that replaces originals begins with the clips the
+  footage list has, without looking at the disk, so even tens of thousands are
+  there within seconds. A clip whose codec the list has, unchanged since, is not
+  opened to find out whether it is converted already; the others have their
+  headers read, up to 4 at a time. The disk is searched after that for what the
+  list does not have yet, and for folders with leftovers of an interrupted
+  replace, which are put right first. A share that goes away meanwhile is
+  waited for.
 - **Many clips under way share their writes.** Each step of a clip is written
   to the job's record and is on the disk before the next step; the steps of all
   clips that wait at the same moment go there with one write. At most 6 clips

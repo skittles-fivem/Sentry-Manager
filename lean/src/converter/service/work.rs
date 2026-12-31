@@ -513,13 +513,16 @@ impl Service {
         let mut told = Instant::now();
         // (what is known when the search begins is not read ahead)
         let begun_with = known.clone();
-        let mut look = |d: super::super::scanner::Discovered, read: Option<Reading>| -> bool {
+        // the last clip in the search's order that the job has (the footage list's come before it)
+        let mut searched: Option<String> = None;
+        let mut look = |d: super::super::scanner::Discovered, read: Option<Reading>, from: From| -> bool {
+            let again = from == From::DiskAgain;
             if stopped(rt) {
                 return false;
             }
             // (a folder of clips that need nothing adds none to the list for minutes: the pages are
             // told each second how far it has looked, so the job does not seem stuck)
-            if d.value["kind"] == "video" {
+            if d.value["kind"] == "video" && !again {
                 rt.lock().clips_checked += 1;
             }
             if told.elapsed() >= Duration::from_secs(1) {
@@ -588,7 +591,7 @@ impl Service {
         // looked at one by one in their order: on hard disks each header waits for the disk, and
         // one after another a thousand clips took minutes.
         let over = AtomicBool::new(false);
-        let (send, found) = std::sync::mpsc::sync_channel::<(super::super::scanner::Discovered, Option<Reading>)>(SEARCH_AHEAD);
+        let (send, found) = std::sync::mpsc::sync_channel::<(super::super::scanner::Discovered, Option<Reading>, From)>(SEARCH_AHEAD);
         let (ask, asked) = std::sync::mpsc::channel::<(Value, std::sync::mpsc::SyncSender<Option<String>>)>();
         let asked = Mutex::new(asked);
         let scan = std::thread::scope(|threads| {
@@ -644,15 +647,39 @@ impl Service {
                     let (answer, read) = std::sync::mpsc::sync_channel(1);
                     ask.send((clip, answer)).ok().map(|_| read)
                 };
+                // The footage list first: a job begins with nearly all its clips at once, and the disk
+                // is searched after it for what the list does not have. (A clip gone or changed since
+                // is found out when its turn comes, as one that goes while it waits.)
+                let mut listed = std::collections::HashSet::new();
+                if let Some(files) = self.0.o.footage_list.as_ref().filter(|_| replace).and_then(|f| f(&config)) {
+                    let clips = super::super::scanner::listed_clips(&config, &files);
+                    drop(files);
+                    // (more than a job takes: only the search knows where the next one goes on)
+                    if clips.len() + begun_with.len() <= self.0.o.job_clip_limit {
+                        for d in clips {
+                            listed.insert(identity(&d.value));
+                            let read = ahead(&d);
+                            if send.send((d, read, From::List)).is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
                 super::super::scanner::scan_tidy(&config, Some(&signal), Some(&retry), tidy_ref, &mut |d| {
+                    let from = if listed.contains(&identity(&d.value)) { From::DiskAgain } else { From::Disk };
                     let read = ahead(&d);
-                    send.send((d, read)).is_ok()
+                    send.send((d, read, from)).is_ok()
                 })
             });
             // (let go of when no more is to be looked at: the search then ends)
             let found = found;
-            for (d, read) in found.iter() {
-                if !look(d, read) {
+            for (d, read, from) in found.iter() {
+                let rel = d.value["relativePath"].as_str().map(str::to_string);
+                if look(d, read, from) {
+                    if from != From::List {
+                        searched = rel;
+                    }
+                } else {
                     over.store(true, Ordering::SeqCst);
                     break;
                 }
@@ -662,13 +689,15 @@ impl Service {
         });
         let outcome = match (scan, failure) {
             (_, Some(f)) => Err(f),
+            // (the search was ahead of the last clip this job takes: what it met there is the next one's)
+            _ if full => Ok(()),
             (Err(e), None) => Err(Fail::from(e)),
             (Ok(()), None) => Ok(()),
         };
         let outcome = outcome.and_then(|_| {
             if !stopped(rt) {
                 flush(&mut pending, &mut pending_work, &mut last_flush)?;
-                let last = if full { rt.manifest().items.last().and_then(|i| i.str("relativePath")) } else { None };
+                let last = if full { searched.or_else(|| rt.manifest().items.last().and_then(|i| i.str("relativePath"))) } else { None };
                 self.update(rt, |_| {
                     let p = Patch::new().set("discoveryComplete", json!(true));
                     Some(match &last {
@@ -1131,7 +1160,14 @@ impl Service {
             let producer = if discover {
                 let me2 = me.clone();
                 let rt3 = rt2.clone();
-                Some(std::thread::spawn(move || me2.produce(&rt3)))
+                Some(std::thread::spawn(move || {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| me2.produce(&rt3))).unwrap_or_else(|_| {
+                        // (the workers end instead of waiting for more clips)
+                        rt3.lock().producer_done = true;
+                        Self::close_queue(&rt3);
+                        Err(service_error("PRODUCER_PANICKED"))
+                    })
+                }))
             } else {
                 None
             };
@@ -2364,6 +2400,14 @@ impl Service {
 fn lost_source(e: &std::io::Error, source: &str) -> Option<Fail> {
     let code = super::super::owned::code_of(e);
     tools::is_retryable(code).then(|| Fail { path: Some(source.into()), path_role: Some("source".into()), ..Fail::code(code) })
+}
+
+/// Where a clip of a search comes from: the footage list, or the disk (again: the list had it too).
+#[derive(Clone, Copy, PartialEq)]
+enum From {
+    List,
+    Disk,
+    DiskAgain,
 }
 
 /// A clip's header being read ahead (header_codec's answer).

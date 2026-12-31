@@ -43,6 +43,8 @@ pub struct RuntimeOptions {
     /// clips the footage list already knows as H.264, whose headers are not read again when an
     /// in-place conversion searches for its clips (service::Options::known_codecs)
     pub known_codecs: Option<super::service::KnownCodecs>,
+    /// the footage list, for the same (service::Options::footage_list)
+    pub footage_list: Option<super::service::FootageList>,
     /// energy per benchmark level (the stats engine's RAPL reading)
     pub power_meter: Option<Arc<dyn super::benchmark::PowerMeter>>,
     /// the cheapest electricity rate is in force now (automatic conversion's off-peak window)
@@ -69,7 +71,7 @@ pub struct RuntimeOptions {
 
 impl RuntimeOptions {
     pub fn new(data_path: PathBuf, temp_path: PathBuf, ffmpeg: &str, ffprobe: &str) -> RuntimeOptions {
-        RuntimeOptions { data_path, temp_path, ffmpeg: ffmpeg.into(), ffprobe: ffprobe.into(), before_replace_original: None, tools: None, tune: None, hooks: None, encoders: None, discovery: None, gpu_decode: true, hold_discovered: None, known_codecs: None, power_meter: None, is_cheap_now: None, auto_timer: true, nodes: None, originals_bin: None, read_only: None, moved_folders: None, replacement_free_space: None, node_benchmark: None, on_paused: None }
+        RuntimeOptions { data_path, temp_path, ffmpeg: ffmpeg.into(), ffprobe: ffprobe.into(), before_replace_original: None, tools: None, tune: None, hooks: None, encoders: None, discovery: None, gpu_decode: true, hold_discovered: None, known_codecs: None, footage_list: None, power_meter: None, is_cheap_now: None, auto_timer: true, nodes: None, originals_bin: None, read_only: None, moved_folders: None, replacement_free_space: None, node_benchmark: None, on_paused: None }
     }
 }
 
@@ -170,6 +172,7 @@ impl Converter {
         let mut so = Options::new(store.clone(), staging.clone(), tools);
         so.converted_index = Some(converted_index.clone());
         so.known_codecs = o.known_codecs.clone();
+        so.footage_list = o.footage_list.clone();
         so.originals_bin = o.originals_bin.clone();
         let d2 = devices.clone();
         so.resolve_device = Some(Arc::new(move |id: &str| d2.resolve_device(id)));
@@ -697,6 +700,7 @@ impl Converter {
         // (the benchmark converts temporary copies: never in the index)
         so.converted_index = None;
         so.known_codecs = None;
+        so.footage_list = None;
         so.skip_discovered = None;
         if let Some(d) = device.cloned() {
             // the GPU under test and no other

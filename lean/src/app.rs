@@ -893,7 +893,14 @@ impl App {
                 most_codec_checks(),
                 &slots,
                 crate::catalog::BATCH,
-                |f| mp4::video_codec(&v.root.join(&f.rel)).ok().map(|c| (f.rel.to_string(), f.size, f.mtime_ms, c)),
+                |f| {
+                    let path = v.root.join(&f.rel);
+                    let codec = mp4::video_codec(&path).ok()?;
+                    // (of another file than the list has, one converted since: kept for this one's size
+                    // and time, it would be taken for the original's if that came back)
+                    let now = std::fs::metadata(&path).ok()?;
+                    (now.len() == f.size && crate::converter::jobstore::mtime_ms(&now) == f.mtime_ms).then(|| (f.rel.to_string(), f.size, f.mtime_ms, codec))
+                },
                 |rows| save(rows, &[]),
             );
             let (codecs, known) = if n_read == 0 && gone.is_empty() {

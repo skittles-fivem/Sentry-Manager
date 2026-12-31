@@ -220,7 +220,7 @@ struct Looked<'a> {
 
 impl Looked<'_> {
     const AHEAD: usize = 128;
-    const AT_ONCE: usize = 8;
+    const AT_ONCE: usize = 4;
 
     /// fs::symlink_metadata of a file of the folder, asked for in the folder's order.
     fn at(&mut self, name: &str) -> std::io::Result<fs::Metadata> {
@@ -253,6 +253,25 @@ impl<'a> Walk<'a> {
         match self.retry {
             Some(r) => r(dir, &mut op),
             None => op(),
+        }
+    }
+    /// What was asked of `child`, an entry of `dir`, once more when its share did not answer: waited
+    /// for as a listing waits (`first`: the answer it had). One that is gone while its folder is
+    /// there, or that may not be read, is that.
+    fn waited<T>(&self, dir: &Path, child: &Path, first: std::io::Result<T>, again: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
+        let Err(e) = first else { return first };
+        if self.retry.is_none() || e.kind() == std::io::ErrorKind::PermissionDenied {
+            return Err(e);
+        }
+        // (a share taken off leaves its empty mount point: the job's folder then lists nothing)
+        let top = dir == self.source_root;
+        let empty = || fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
+        if vanished(&e) && fs::symlink_metadata(dir).is_ok() && !(top && empty()) {
+            return Err(e);
+        }
+        match self.list(if top { child } else { dir }) {
+            Err(e) if vanished(&e) => Err(e),
+            _ => again(),
         }
     }
     fn entry_order(&self, a: &str, b: &str) -> Ordering {
@@ -349,7 +368,7 @@ impl<'a> Walk<'a> {
                 if child_group.is_some_and(|g| !self.included.contains(&g)) {
                     continue;
                 }
-                let real = match fs::canonicalize(&child) {
+                let real = match self.waited(dir, &child, fs::canonicalize(&child), || fs::canonicalize(&child)) {
                     Ok(r) => r,
                     Err(e) if vanished(&e) || denied(&e, &child) => continue,
                     Err(e) => return Err(io_err(e)),
@@ -389,7 +408,12 @@ impl<'a> Walk<'a> {
                 None => {
                     // (the folder's real path was checked before it was listed, and a link put in the
                     // clip's place is not followed: the clip is in that folder)
-                    let st = match looked.at(&name) {
+                    let first = looked.at(&name);
+                    if first.is_err() {
+                        // (the others looked at with it may say the same of a share that was away)
+                        looked.found.clear();
+                    }
+                    let st = match self.waited(dir, &child, first, || fs::symlink_metadata(&child)) {
                         Ok(st) => st,
                         Err(e) if vanished(&e) || (dir != self.source_root && denied(&e, dir)) => continue,
                         Err(e) => return Err(io_err(e)),
@@ -400,30 +424,88 @@ impl<'a> Walk<'a> {
                     (json!(st.len()), super::jobstore::normalize::num(super::jobstore::mtime_ms(&st)), st.ino())
                 }
             };
-            let event_id = match group {
-                Some("SavedClips") | Some("SentryClips") if !group_rel.is_empty() => Value::from(group_rel[0].clone()),
-                _ => Value::Null,
-            };
-            let mut item = Map::new();
-            item.insert("kind".into(), json!(if parsed.is_some() { "video" } else { "asset" }));
-            item.insert("group".into(), group.map(Value::from).unwrap_or(Value::Null));
-            item.insert("eventId".into(), event_id);
-            item.insert("relativePath".into(), json!(rel_path));
-            item.insert("sourcePath".into(), json!(child.to_string_lossy()));
-            item.insert("sourceBytes".into(), size);
-            item.insert("mtimeMs".into(), mtime);
-            if let Some((ts, camera)) = parsed {
-                item.insert("timestampKey".into(), json!(ts));
-                item.insert("camera".into(), json!(camera));
-            } else {
-                item.insert("assetType".into(), json!(asset.unwrap()));
-            }
-            if !out(Discovered { value: Value::Object(item), ino }) {
+            let item = item_of(group, group_rel, &rel_path, &child, size, mtime, parsed, asset);
+            if !out(Discovered { value: item, ino }) {
                 return Ok(false);
             }
         }
         Ok(true)
     }
+}
+
+/// A clip or event file as the scan answers it.
+#[allow(clippy::too_many_arguments)]
+fn item_of(group: Option<&'static str>, group_rel: &[String], rel: &str, path: &Path, size: Value, mtime: Value, parsed: Option<(String, String)>, asset: Option<&'static str>) -> Value {
+    let event_id = match group {
+        Some("SavedClips") | Some("SentryClips") if !group_rel.is_empty() => Value::from(group_rel[0].clone()),
+        _ => Value::Null,
+    };
+    let mut item = Map::new();
+    item.insert("kind".into(), json!(if parsed.is_some() { "video" } else { "asset" }));
+    item.insert("group".into(), group.map(Value::from).unwrap_or(Value::Null));
+    item.insert("eventId".into(), event_id);
+    item.insert("relativePath".into(), json!(rel));
+    item.insert("sourcePath".into(), json!(path.to_string_lossy()));
+    item.insert("sourceBytes".into(), size);
+    item.insert("mtimeMs".into(), mtime);
+    if let Some((ts, camera)) = parsed {
+        item.insert("timestampKey".into(), json!(ts));
+        item.insert("camera".into(), json!(camera));
+    } else {
+        item.insert("assetType".into(), json!(asset.unwrap_or("")));
+    }
+    Value::Object(item)
+}
+
+/// A file as the footage list has it: its path below the job's folder, its size and time.
+#[derive(Debug, Clone)]
+pub struct ListedFile {
+    pub rel: String,
+    pub size: u64,
+    pub mtime_ms: f64,
+}
+
+/// The clips of an in-place job among `files`, as the scan would answer them and in its order,
+/// without looking at the disk. Left out, for the scan to find: the clips of a folder with
+/// leftovers of an earlier replace, which are settled first.
+pub fn listed_clips(config: &Value, files: &[ListedFile]) -> Vec<Discovered> {
+    let Some(root) = config["sourceRoot"].as_str().filter(|s| !s.is_empty()) else { return vec![] };
+    let included: Vec<&str> = match config["includedGroups"].as_array() {
+        Some(a) => a.iter().filter_map(|g| canonical_group(g.as_str().unwrap_or(""))).collect(),
+        None => GROUPS.to_vec(),
+    };
+    let Ok(order) = group_order(config.get("groupOrder")) else { return vec![] };
+    let root = resolve(Path::new(root));
+    let root_group = root.file_name().and_then(|n| canonical_group(&n.to_string_lossy()));
+    let split = |rel: &str| rel.rsplit_once('/').map_or((String::new(), rel.to_string()), |(d, n)| (d.to_string(), n.to_string()));
+    let unsettled: std::collections::HashSet<String> = files.iter().map(|f| split(&f.rel)).filter(|(_, n)| super::leftovers::is_leftover_name(n)).map(|(d, _)| d).collect();
+    let mut out: Vec<Discovered> = files
+        .iter()
+        .filter_map(|f| {
+            let (dir, name) = split(&f.rel);
+            if name.starts_with('.') || is_replacement_artifact(&name) || unsettled.contains(&dir) {
+                return None;
+            }
+            let parsed = parse_tesla_filename(&name)?;
+            let (mut group, mut group_rel) = (root_group, vec![]);
+            for d in dir.split('/').filter(|d| !d.is_empty()) {
+                if d.starts_with('.') || crate::footage::should_skip_dir(d) {
+                    return None;
+                }
+                match group {
+                    Some(_) => group_rel.push(d.to_string()),
+                    None => group = canonical_group(d),
+                }
+            }
+            if group.is_some_and(|g| !included.contains(&g)) {
+                return None;
+            }
+            let value = item_of(group, &group_rel, &f.rel, &root.join(&f.rel), json!(f.size), super::jobstore::normalize::num(f.mtime_ms), Some(parsed), None);
+            Some(Discovered { value, ino: 0 })
+        })
+        .collect();
+    out.sort_by(|a, b| compare_scan_paths(a.value["relativePath"].as_str().unwrap_or(""), b.value["relativePath"].as_str().unwrap_or(""), &order));
+    out
 }
 
 /// resolveDestinationRoot: its path, and its real path (the missing part
@@ -646,6 +728,102 @@ mod tests {
             assert_eq!(Value::Array(compared), theirs["compared"], "config {n}");
         }
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A share that goes away in the middle of a search is waited for, and no clip is left out; one
+    /// clip deleted meanwhile is.
+    #[test]
+    fn a_share_that_goes_away_during_the_search_leaves_no_clip_out() {
+        for flat in [true, false] {
+            let d = crate::converter::testutil::tempdir().unwrap();
+            let base = fs::canonicalize(d.path()).unwrap();
+            let (root, away) = (base.join("TeslaCam"), base.join("away"));
+            // (a flat folder with more files than are looked at together)
+            let (n, gone) = if flat { (Looked::AHEAD + 72, Looked::AHEAD + 22) } else { (40, 20) };
+            let name = |i: usize| format!("SentryClips/{}/2026-10-20_{:02}-{:02}-00-front.mp4", if flat { "a".into() } else { format!("e{i:02}") }, i / 60, i % 60);
+            for i in 0..n {
+                fs::create_dir_all(root.join(name(i)).parent().unwrap()).unwrap();
+                fs::write(root.join(name(i)), "x").unwrap();
+            }
+            let waits = std::cell::Cell::new(0);
+            let retry = |_d: &Path, op: &mut dyn FnMut() -> std::io::Result<Vec<fs::DirEntry>>| match op() {
+                Err(_) if away.exists() => {
+                    waits.set(waits.get() + 1);
+                    fs::remove_dir(&root).unwrap();
+                    fs::rename(&away, &root).unwrap();
+                    op()
+                }
+                r => r,
+            };
+            let mut found = vec![];
+            scan(&json!({ "sourceRoot": root }), None, Some(&retry), &mut |c| {
+                found.push(c.value["relativePath"].as_str().unwrap().to_string());
+                if found.len() == 5 {
+                    // (its mount point stays, empty)
+                    fs::rename(&root, &away).unwrap();
+                    fs::create_dir(&root).unwrap();
+                    fs::remove_file(away.join(name(gone))).unwrap();
+                }
+                true
+            }).unwrap();
+            assert_eq!(waits.get(), 1);
+            let want: Vec<String> = (0..n).filter(|i| *i != gone).map(name).collect();
+            assert_eq!(found, want, "flat: {flat}");
+        }
+    }
+
+    /// What the footage list has of a folder gives the clips the scan finds there, as it finds them.
+    #[test]
+    fn the_listed_clips_are_those_of_the_scan_in_its_order() {
+        let d = crate::converter::testutil::tempdir().unwrap();
+        let root = fs::canonicalize(d.path()).unwrap().join("car");
+        let clip = |t: &str, c: &str| format!("2026-10-20_07-{t}-00-{c}.mp4");
+        let files = [
+            format!("TeslaCam/RecentClips/2026-10-20/{}", clip("44", "front")),
+            format!("TeslaCam/RecentClips/2026-10-20/{}", clip("44", "LEFT")),
+            format!("TeslaCam/RecentClips/{}", clip("43", "back")),
+            format!("TeslaCam/SentryClips/2026-10-20_07-50-00/{}", clip("49", "front")),
+            format!("TeslaCam/SentryClips/2026-10-20_07-50-00/deep/{}", clip("48", "front")),
+            format!("TeslaCam/SavedClips/2026-10-20_07-55-00/{}", clip("54", "right")),
+            format!("TeslaCam/SavedClips/@Recycle/{}", clip("54", "right")),
+            format!("TeslaCam/SavedClips/.hidden/{}", clip("54", "right")),
+            format!("TeslaCam/TeslaTrackMode/{}", clip("30", "front")),
+            format!("TeslaCam/RecentClips/2026-10-21/{}", clip("10", "front")),
+            "TeslaCam/RecentClips/2026-10-21/notes.mp4".to_string(),
+            format!("Other/{}", clip("20", "front")),
+        ];
+        for f in &files {
+            fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+            fs::write(root.join(f), f).unwrap();
+        }
+        let listed = |below: &Path| -> Vec<ListedFile> {
+            files.iter().rev().filter_map(|f| {
+                let p = root.join(f);
+                let st = fs::metadata(&p).unwrap();
+                Some(ListedFile { rel: p.strip_prefix(below).ok()?.to_string_lossy().into_owned(), size: st.len(), mtime_ms: super::super::jobstore::mtime_ms(&st) })
+            }).collect()
+        };
+        for (at, over) in [("", json!({})), ("TeslaCam", json!({ "groupOrder": ["RecentClips", "SentryClips", "SavedClips"] })), ("TeslaCam", json!({ "includedGroups": ["SentryClips"] })), ("TeslaCam/RecentClips", json!({}))] {
+            let below = root.join(at);
+            let below = resolve(&below);
+            let mut c = json!({ "sourceRoot": below });
+            for (k, v) in over.as_object().unwrap() {
+                c[k] = v.clone();
+            }
+            let mut found = vec![];
+            scan(&c, None, None, &mut |d| {
+                found.push(d.value);
+                true
+            }).unwrap();
+            let list: Vec<Value> = listed_clips(&c, &listed(&below)).into_iter().map(|d| d.value).collect();
+            assert!(!found.is_empty());
+            assert_eq!(list, found, "{c}");
+        }
+        // a folder with a leftover of an earlier replace is for the scan
+        let mut with = listed(&root);
+        with.push(ListedFile { rel: format!("TeslaCam/RecentClips/2026-10-20/BACKUP-{}", clip("44", "front")), size: 1, mtime_ms: 1.0 });
+        let list = listed_clips(&json!({ "sourceRoot": root }), &with);
+        assert!(!list.is_empty() && list.iter().all(|d| !d.value["relativePath"].as_str().unwrap().contains("RecentClips/2026-10-20/")));
     }
 
     #[test]
