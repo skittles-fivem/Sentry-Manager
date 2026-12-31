@@ -5,7 +5,7 @@
 //! newer requests. They need openssl; without it they say "skipped".
 
 use super::client::{kept, Options, Target};
-use super::main_side::{EncodeRequest, Nodes, LOST_LINE, UNREACHABLE_LINE};
+use super::main_side::{EncodeRequest, Nodes, FORGOT_LINE, LOST_LINE, UNREACHABLE_LINE};
 use super::pin::Pin;
 use super::serve::{serve, Handler, Server};
 use super::tests::{certs, Material, MemCtx};
@@ -285,6 +285,7 @@ fn one_request_asks_for_all_the_clips_of_a_node_and_each_gets_its_own_end() {
     assert_eq!(ends.iter().filter(|e| e.0 == Some(0)).count(), 19);
     let lost = ends.iter().find(|e| e.0 != Some(0)).unwrap();
     assert!(lost.1.contains("why=No such job."), "{forgotten}: {}", lost.1);
+    assert!(lost.1.contains(FORGOT_LINE) && !lost.1.contains(LOST_LINE), "the node is there: {}", lost.1);
     assert!(ends.iter().filter(|e| e.0 == Some(0)).all(|e| e.1.contains("queued=1\n") && e.1.contains("encoder=hevc_nvenc\n") && e.1.contains("progress=end")), "each heard of its own clip");
     assert_eq!(std::fs::read_dir(&dir).unwrap().flatten().filter(|f| std::fs::read(f.path()).is_ok_and(|b| b == RESULT)).count(), 19);
     until("the thread that asks ends with the last clip", || node.count("delete") >= 19);
@@ -504,4 +505,130 @@ fn a_node_tells_its_main_only_of_the_clips_it_names_and_keeps_those() {
     assert_eq!(ids(&list('x', &format!("{mine},{forgotten}")).1), vec![mine]);
     w.close();
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_node_that_restarts_in_a_moment_says_so_of_each_of_its_clips() {
+    if !openssl() {
+        return;
+    }
+    let dir = tmp("restart");
+    let m = certs(&dir, "a");
+    let node = Arc::new(Pretend::default());
+    let server = listen(&m, 0, &node);
+    let port = server.port;
+    let (nodes, _) = main_with(&dir, vec![row("aaaaaaaaaaaa", port, &m)]);
+    // (one is encoded already, and only waits to be brought back)
+    node.drops.store(1, Ordering::SeqCst);
+    let ends = send(&nodes, &dir, "aaaaaaaaaaaa", 8);
+    until("all of them are there", || node.jobs.lock().unwrap().len() == 8);
+    std::thread::sleep(Duration::from_millis(200));
+    drop(server);
+    let node = Arc::new(Pretend::default());
+    let _server = listen(&m, port, &node);
+    let t = Instant::now();
+    for h in ends {
+        let (code, said, _) = h.join().unwrap();
+        assert!(code == Some(1) && said.contains(FORGOT_LINE) && said.contains("why=No such job."), "{said}");
+    }
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    // it takes them again at once
+    assert!(nodes.refresh("aaaaaaaaaaaa").unwrap().online);
+    node.done.store(1, Ordering::SeqCst);
+    assert_eq!(send(&nodes, &dir, "aaaaaaaaaaaa", 1).pop().unwrap().join().unwrap().0, Some(0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_lost_nodes_transfers_end_at_once_and_leave_their_places() {
+    if !openssl() {
+        return;
+    }
+    let dir = tmp("cut");
+    let m = certs(&dir, "a");
+    std::fs::write(dir.join("clip.mp4"), vec![7u8; 24 << 20]).unwrap();
+    // it takes a clip's head, and then reads nothing more (as one whose cable was pulled)
+    let (began, lets_go) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+    let (b2, l2) = (began.clone(), lets_go.clone());
+    let server = serve(&m.cert, &m.key, 0, Arc::new(move |r| {
+        if r.method == "POST" {
+            b2.fetch_add(1, Ordering::SeqCst);
+            while !l2.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        WorkerReply::json(200, &json!({ "name": "gone", "slots": 8, "busy": 0 }))
+    })).unwrap();
+    let gone = row("aaaaaaaaaaaa", server.port, &m);
+    let (nodes, _) = main_with(&dir, vec![gone.clone()]);
+    let ends = send(&nodes, &dir, "aaaaaaaaaaaa", 2);
+    until("both are on their way", || began.load(Ordering::SeqCst) == 2);
+    std::thread::sleep(Duration::from_millis(3500));
+    assert!(ends.iter().all(|h| !h.is_finished()));
+    let t = Instant::now();
+    nodes.lost(&gone, &NodeError::new("gone", 502, "NODE_UNREACHABLE"));
+    for h in ends {
+        let (code, said, _) = h.join().unwrap();
+        // (it never had them: as a node that is away, not one lost with the clip)
+        assert!(code == Some(1) && said.contains(UNREACHABLE_LINE), "{said}");
+    }
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    lets_go.store(true, Ordering::SeqCst);
+    // and without anybody finding the node gone: once a write waited its time out, whatever comes
+    // after it on that connection does not wait again
+    lets_go.store(false, Ordering::SeqCst);
+    let pin = Pin { fingerprint: cert_fingerprint(&super::pin::der_of(&m.cert).unwrap()), authority: None };
+    let mut c = super::client::connect_pinned("127.0.0.1", server.port, Some(&pin), 5000).unwrap();
+    c.limit(Duration::from_millis(1000), Instant::now() + Duration::from_secs(60));
+    use std::io::Write;
+    c.write_all(b"POST /node/v1/jobs HTTP/1.1\r\nContent-Length: 1000000000\r\n\r\n").unwrap();
+    let e = loop {
+        if let Err(e) = c.write_all(&[7u8; 64 * 1024]) {
+            break e;
+        }
+    };
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+    let t = Instant::now();
+    assert!(c.write_all(b"more").is_err() && c.flush().is_err());
+    assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+    lets_go.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_refresh_that_no_thread_can_run_answers_and_the_next_one_works() {
+    if !openssl() {
+        return;
+    }
+    let dir = tmp("threadless");
+    let m = certs(&dir, "a");
+    let node = Arc::new(Pretend::default());
+    let server = listen(&m, 0, &node);
+    let (nodes, ctx) = main_with(&dir, vec![row("aaaaaaaaaaaa", server.port, &m)]);
+    *ctx.clock.lock().unwrap() = Some(1_000_000_000);
+    nodes.without_threads(true);
+    // nothing is known of it: listed as off, and asked again for the next listing
+    let t = Instant::now();
+    assert_eq!(nodes.list()[0]["online"], json!(false));
+    assert!(t.elapsed() < Duration::from_secs(2));
+    nodes.without_threads(false);
+    assert_eq!(nodes.list()[0]["online"], json!(true));
+    // known: it stays as it was last
+    *ctx.clock.lock().unwrap() = Some(1_000_000_000 + 60_000);
+    nodes.without_threads(true);
+    assert_eq!(nodes.list()[0]["online"], json!(true));
+    let asked = node.count("info");
+    // a clip whose node went meanwhile ends, though nobody can find out for it
+    drop(server);
+    let (code, said, _) = send(&nodes, &dir, "aaaaaaaaaaaa", 1).pop().unwrap().join().unwrap();
+    assert!(code == Some(1) && said.contains(UNREACHABLE_LINE), "{said}");
+    let _server = listen(&m, row_port(&nodes), &node);
+    nodes.without_threads(false);
+    nodes.list();
+    until("it is asked again", || node.count("info") > asked);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn row_port(nodes: &Nodes) -> u16 {
+    nodes.stored().unwrap()[0]["port"].as_u64().unwrap() as u16
 }

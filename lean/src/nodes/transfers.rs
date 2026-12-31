@@ -6,12 +6,22 @@
 //! total therefore finds its own size (`Flow`), from the bytes that move.
 //!
 //! A place that is free goes to one clip, and only that clip is woken.
+//!
+//! A clip of which no byte moves any more (its node vanished, or its link
+//! stalls) holds nobody else up: after a while its place in the total goes to
+//! another, and once its node is known to be lost it is cut off.
 
 use super::cancel::Cancel;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
+
+/// After this long without a byte a clip's place in the total is another's (its own node's number
+/// still counts it): a node that vanished would keep it until the connection's time is up.
+const STILL: Duration = Duration::from_secs(15);
+/// A lost node's clip is cut off only when none of its bytes moved for this long
+const NOT_MOVING: Duration = Duration::from_secs(3);
 
 /// Clips sent to one node at once
 pub const UPLOADS_AT_ONCE: usize = 2;
@@ -182,13 +192,29 @@ struct OfNode {
 
 struct State {
     nodes: HashMap<String, OfNode>,
+    /// the places taken, without those that stand still
     busy: usize,
     next: u64,
     flow: Flow,
+    going: Vec<Arc<Going>>,
+    /// a thread looks for those that stand still (there is none while nobody waits)
+    watched: bool,
+}
+
+/// A clip on its way.
+struct Going {
+    node: String,
+    /// when a byte of it last moved (ms since `epoch`)
+    last: AtomicU64,
+    /// it stands still: not counted in the total (changed under the line's lock)
+    still: AtomicBool,
+    stop: Cancel,
+    cut: AtomicBool,
 }
 
 pub struct Line {
     per_node: usize,
+    still: Duration,
     m: Mutex<State>,
     /// bytes moved and not told to the flow yet, and when it is next told (ms since `epoch`)
     moved: AtomicU64,
@@ -211,19 +237,60 @@ pub fn downloads() -> &'static Line {
 /// A place taken; dropped, the next in line has it.
 pub struct Place {
     line: &'static Line,
-    node: String,
+    going: Arc<Going>,
+}
+
+impl Place {
+    /// Ends the transfer this place is for: raised when its node is lost (`Line::cut`), or by the
+    /// one that has the place.
+    pub fn stop(&self) -> &Cancel {
+        &self.going.stop
+    }
+
+    /// It was ended because its node is lost.
+    pub fn was_cut(&self) -> bool {
+        self.going.cut.load(Ordering::SeqCst)
+    }
+
+    /// What tells the line of the bytes that move.
+    pub fn moves(&self) -> Moves {
+        Moves { line: self.line, going: self.going.clone() }
+    }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
         let mut g = self.line.state();
-        g.busy -= 1;
+        g.going.retain(|x| !Arc::ptr_eq(x, &self.going));
+        if !self.going.still.load(Ordering::SeqCst) {
+            g.busy -= 1;
+        }
         g.flow.ended += 1;
-        if let Some(n) = g.nodes.get_mut(&self.node) {
+        if let Some(n) = g.nodes.get_mut(&self.going.node) {
             n.busy -= 1;
         }
         self.line.give(&mut g);
-        Line::tidy(&mut g, &self.node);
+        Line::tidy(&mut g, &self.going.node);
+    }
+}
+
+pub struct Moves {
+    line: &'static Line,
+    going: Arc<Going>,
+}
+
+impl Moves {
+    /// Bytes of the clip moved.
+    pub fn moved(&self, bytes: u64) {
+        self.going.last.store(self.line.ms(), Ordering::Relaxed);
+        if self.going.still.load(Ordering::SeqCst) {
+            // (it goes on after all: one more than the total for a while)
+            let mut g = self.line.state();
+            if self.going.still.swap(false, Ordering::SeqCst) {
+                g.busy += 1;
+            }
+        }
+        self.line.moved(bytes);
     }
 }
 
@@ -256,11 +323,44 @@ pub enum Turn {
 impl Line {
     pub fn new(per_node: usize) -> Line {
         let now = Instant::now();
-        Line { per_node, m: Mutex::new(State { nodes: HashMap::new(), busy: 0, next: 0, flow: Flow::new(now) }), moved: AtomicU64::new(0), due: AtomicU64::new(0), epoch: now }
+        Line { per_node, still: STILL, m: Mutex::new(State { nodes: HashMap::new(), busy: 0, next: 0, flow: Flow::new(now), going: vec![], watched: false }), moved: AtomicU64::new(0), due: AtomicU64::new(0), epoch: now }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.m.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    /// The thread that looks for clips that stand still, for as long as others wait in line.
+    fn watch(&'static self) {
+        loop {
+            std::thread::sleep(self.still / 3);
+            let mut g = self.state();
+            if g.nodes.values().all(|n| n.line.is_empty()) {
+                g.watched = false;
+                return;
+            }
+            let (now, g) = (self.ms(), &mut *g);
+            for x in &g.going {
+                if now.saturating_sub(x.last.load(Ordering::Relaxed)) >= self.still.as_millis() as u64 && !x.still.swap(true, Ordering::SeqCst) {
+                    g.busy -= 1;
+                }
+            }
+            self.give(g);
+        }
+    }
+
+    /// The node is lost: its clips of which nothing moves any more are ended.
+    pub fn cut(&self, node: &str) {
+        let now = self.ms();
+        let gone: Vec<Arc<Going>> = self.state().going.iter().filter(|x| x.node == node && now.saturating_sub(x.last.load(Ordering::Relaxed)) >= NOT_MOVING.as_millis() as u64).cloned().collect();
+        for x in gone {
+            x.cut.store(true, Ordering::SeqCst);
+            x.stop.abort();
+        }
     }
 
     /// Waits for a place. `waiting` runs on every wake (at least every `beat`) while it is in
@@ -276,6 +376,9 @@ impl Line {
             let n = g.next;
             g.nodes.entry(node.to_string()).or_default().line.push_back(Waiter { n, given: given.clone(), wake: wake.clone() });
             self.give(&mut g);
+            if !given.load(Ordering::SeqCst) && !g.watched {
+                g.watched = std::thread::Builder::new().name("node transfers".into()).stack_size(128 * 1024).spawn(move || self.watch()).is_ok();
+            }
             n
         };
         let until = most.map(|d| Instant::now() + d);
@@ -312,7 +415,11 @@ impl Line {
             }
         };
         let turn = match end {
-            None => Turn::Go(Place { line: self, node: node.to_string() }),
+            None => {
+                let going = Arc::new(Going { node: node.to_string(), last: AtomicU64::new(self.ms()), still: AtomicBool::new(false), stop: Cancel::new(), cut: AtomicBool::new(false) });
+                g.going.push(going.clone());
+                Turn::Go(Place { line: self, going })
+            }
             Some(t) => {
                 if let Some(n) = g.nodes.get_mut(node) {
                     n.line.retain(|w| w.n != me);
@@ -450,6 +557,56 @@ mod tests {
         }
     }
 
+    /// A place kept by `go`.
+    fn place_of(l: &'static Line, node: &str) -> Place {
+        let going = l.state().going.iter().find(|x| x.node == node).unwrap().clone();
+        Place { line: l, going }
+    }
+
+    #[test]
+    fn a_clip_that_stands_still_gives_its_place_to_another_and_a_lost_nodes_clips_are_cut_off() {
+        let l: &'static Line = Box::leak(Box::new(Line { still: Duration::from_millis(300), ..Line::new(2) }));
+        assert!(go(l, "gone") && go(l, "gone") && go(l, "slow") && go(l, "slow"));
+        let places = |node: &str| -> Vec<Arc<Going>> { l.state().going.iter().filter(|x| x.node == node).cloned().collect() };
+        // one of them goes on moving bytes all along
+        let slow = places("slow");
+        let ends = Arc::new(AtomicBool::new(false));
+        let (e2, moves) = (ends.clone(), slow.iter().map(|g| Moves { line: l, going: g.clone() }).collect::<Vec<_>>());
+        let mover = std::thread::spawn(move || while !e2.load(Ordering::SeqCst) {
+            moves.iter().for_each(|m| m.moved(1000));
+            std::thread::sleep(Duration::from_millis(20));
+        });
+        let t = Instant::now();
+        let turn = |node: &'static str| std::thread::spawn(move || match l.take(node, &Cancel::new(), Duration::from_secs(30), Some(Duration::from_secs(10)), &mut || true) {
+            Turn::Go(p) => {
+                std::mem::forget(p);
+                true
+            }
+            _ => false,
+        });
+        assert!(turn("other").join().unwrap() && turn("other").join().unwrap());
+        assert!(t.elapsed() >= Duration::from_millis(250) && t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        assert!(places("gone").iter().all(|g| g.still.load(Ordering::SeqCst)) && slow.iter().all(|g| !g.still.load(Ordering::SeqCst)));
+        assert_eq!(l.state().nodes["gone"].busy, 2, "its own node's number still counts them");
+        // one whose bytes move again counts again
+        let one = places("gone").remove(0);
+        Moves { line: l, going: one.clone() }.moved(5);
+        assert_eq!(l.state().busy, 5);
+        // its node is lost: only what stands still is ended
+        std::thread::sleep(NOT_MOVING);
+        l.cut("gone");
+        l.cut("slow");
+        assert!(places("gone").iter().all(|g| g.cut.load(Ordering::SeqCst) && g.stop.aborted()));
+        assert!(slow.iter().all(|g| !g.cut.load(Ordering::SeqCst) && !g.stop.aborted()));
+        ends.store(true, Ordering::SeqCst);
+        mover.join().unwrap();
+        for node in ["gone", "gone", "slow", "slow", "other", "other"] {
+            drop(place_of(l, node));
+        }
+        let g = l.state();
+        assert!(g.busy == 0 && g.nodes.is_empty() && g.going.is_empty());
+    }
+
     #[test]
     fn the_total_and_each_nodes_own_number_both_hold_and_the_node_with_the_fewest_clips_is_first() {
         let l: &'static Line = Box::leak(Box::new(Line::new(2)));
@@ -469,10 +626,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        drop(Place { line: l, node: "a".into() });
+        drop(place_of(l, "a"));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("e"));
         assert!(rx.try_recv().is_err());
-        drop(Place { line: l, node: "a".into() });
+        drop(place_of(l, "a"));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("d"));
     }
 

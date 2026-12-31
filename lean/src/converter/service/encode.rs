@@ -660,6 +660,7 @@ impl Service {
                         match line.as_str() {
                             crate::nodes::main_side::UNREACHABLE_LINE => gone = Some("node-unreachable"),
                             crate::nodes::main_side::LOST_LINE => gone = Some("node-lost"),
+                            crate::nodes::main_side::FORGOT_LINE => gone = Some("node-forgot"),
                             crate::nodes::main_side::WAITED_LINE => gone = Some("node-waited"),
                             _ => {}
                         }

@@ -138,15 +138,27 @@ pub struct Connection {
     until: Instant,
     /// the timeout the socket has now
     set: Duration,
+    /// a write that waited its time out (true: past `until`)
+    stuck: Option<bool>,
 }
 
 impl Connection {
-    fn limit(&mut self, idle: Duration, until: Instant) {
-        (self.idle, self.until) = (idle, until);
+    pub(super) fn limit(&mut self, idle: Duration, until: Instant) {
+        (self.idle, self.until, self.stuck) = (idle, until, None);
+    }
+
+    /// The TLS library keeps a write that fails for the next one: with a node that stopped reading,
+    /// each write after it, and the answer, waited their time out again.
+    fn told<T>(&self, r: io::Result<T>) -> io::Result<T> {
+        match self.stuck {
+            Some(true) => Err(past_deadline()),
+            Some(false) => Err(io::Error::from(io::ErrorKind::TimedOut)),
+            None => r,
+        }
     }
 
     fn parts(&mut self) -> (&mut ClientConnection, Deadlined<'_>) {
-        (&mut self.tls, Deadlined { sock: &self.tcp, idle: self.idle, until: self.until, set: &mut self.set })
+        (&mut self.tls, Deadlined { sock: &self.tcp, idle: self.idle, until: self.until, set: &mut self.set, stuck: &mut self.stuck })
     }
 
     /// Whether it can take another request: the node has not closed it, or sent anything unasked.
@@ -179,12 +191,16 @@ impl Read for Connection {
 
 impl Write for Connection {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.told(Ok(()))?;
         let (tls, mut sock) = self.parts();
-        rustls::Stream::new(tls, &mut sock).write(buf)
+        let r = rustls::Stream::new(tls, &mut sock).write(buf);
+        self.told(r)
     }
     fn flush(&mut self) -> io::Result<()> {
+        self.told(Ok(()))?;
         let (tls, mut sock) = self.parts();
-        rustls::Stream::new(tls, &mut sock).flush()
+        let r = rustls::Stream::new(tls, &mut sock).flush();
+        self.told(r)
     }
 }
 
@@ -202,6 +218,7 @@ struct Deadlined<'a> {
     idle: Duration,
     until: Instant,
     set: &'a mut Duration,
+    stuck: &'a mut Option<bool>,
 }
 
 impl Deadlined<'_> {
@@ -232,9 +249,12 @@ impl Read for Deadlined<'_> {
 
 impl Write for Deadlined<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.ready()?;
-        let r = (&mut &*self.sock).write(buf);
-        self.why(r)
+        let r = self.ready().and_then(|_| (&mut &*self.sock).write(buf));
+        let r = self.why(r);
+        if r.as_ref().is_err_and(is_timeout) {
+            *self.stuck = Some(Instant::now() >= self.until);
+        }
+        r
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -271,7 +291,7 @@ pub fn connect_pinned(host: &str, port: u16, pin: Option<&Pin>, timeout_ms: u64)
     };
     let tls = ClientConnection::new(config(), name).map_err(|e| NodeError::new(format!("Could not reach the node ({e})."), 502, "NODE_UNREACHABLE"))?;
     // the whole handshake has a deadline too, so a peer that trickles it can't hold us
-    let mut c = Connection { tls, tcp: Arc::new(tcp), fingerprint: String::new(), raw: vec![], idle: t, until: Instant::now() + t * 2, set: Duration::ZERO };
+    let mut c = Connection { tls, tcp: Arc::new(tcp), fingerprint: String::new(), raw: vec![], idle: t, until: Instant::now() + t * 2, set: Duration::ZERO, stuck: None };
     while c.tls.is_handshaking() {
         let (tls, mut sock) = c.parts();
         if let Err(e) = tls.complete_io(&mut sock) {
@@ -719,12 +739,16 @@ fn exchange(stream: &mut Connection, head: &str, body: &mut Body, on_response: &
             write_err = Some(e);
         }
     }
+    // (it takes nothing more: no answer can be asked for either)
+    if let Some(e) = write_err.take_if(|e| is_timeout(e)) {
+        return Err(failed(e));
+    }
     let mut r = BufReader::with_capacity(16 * 1024, stream);
     // the status line; closed before it answered: the node closed the connection
     let status_line = match read_line(&mut r, MAX_HEADER) {
         Ok(l) => l,
         Err(e) => {
-            left.unanswered = !is_timeout(&e) && !write_err.as_ref().is_some_and(is_timeout);
+            left.unanswered = !is_timeout(&e);
             if e.kind() == io::ErrorKind::ConnectionReset && e.to_string() == "aborted" {
                 if let Some(w) = write_err {
                     return Err(failed(w));

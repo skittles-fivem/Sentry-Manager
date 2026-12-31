@@ -10,7 +10,7 @@ Blocking code (threads), like the converter: call it from `spawn_blocking`.
 | --- | --- |
 | `client.rs` | connectPinned, request (TLS 1.2+, ALPN http/1.1, idle timeout, deadline, cancel, 64 KiB answers); connections kept between requests (`kept`) |
 | `follow.rs` | new: one thread per node asks how all of its clips are doing, and finds out for all of them that it is gone |
-| `transfers.rs` | takeUploadSlot; the limit over all nodes, and the same for downloads |
+| `transfers.rs` | takeUploadSlot; the limit over all nodes, and the same for downloads; clips that stand still or whose node is lost give their places back |
 | `pin.rs` | pinMatches, the authority kept at pairing (X509 checkIssued + signature + validity) |
 | `main_side.rs` | createNodes: list, overview, power, hardware, add, rename, setCars, forgetCar, setTrusted, trusted, carLists, remove, encode, setSlots, refresh |
 | `worker.rs` | createNodeWorker: settings, status, setEnabled, startPairing, cancelPairing, revoke, handle, attempts, devices, the sweeper |
@@ -81,4 +81,5 @@ minutes, the main after 45 seconds), which every version allows.
   `set_slots(device, n | { lane: n })`, `priorities()`. jobService uses
   them as Node does: a node lane's clip is encoded there, then telemetry,
   verify and save happen here; the clips of a node that is lost go back to the
-  queue for another node; a failed encode goes to this server's own GPU first; `picture::compare_pictures` runs on it unless `trusted`.
+  queue for another node, and those a restarted node no longer knows
+  (`FORGOT_LINE`) for any node; a failed encode goes to this server's own GPU first; `picture::compare_pictures` runs on it unless `trusted`.

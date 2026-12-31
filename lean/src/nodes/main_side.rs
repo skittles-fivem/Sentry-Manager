@@ -13,7 +13,7 @@ use super::ctx::{Level, NodesCtx};
 use super::follow::{Follow, Followed};
 use super::pin::{accept_authority, Pin};
 use super::probe::mark;
-use super::transfers::{downloads, uploads, Turn};
+use super::transfers::{downloads, uploads, Moves, Turn};
 use super::{base64url, hmac_hex, is_local_device, jnum, normalize_code, pair_text, peer_str, peer_text, random_bytes, safe_int, same_hex, NodeError};
 use crate::converter::contracts::{node_device_of, node_key_of};
 use crate::ops::node_power::{clean_report, last_known, NodeRow};
@@ -40,6 +40,10 @@ const BUSY_WAIT_MS: i64 = 5 * 60_000;
 const BUSY_POLL_MS: u64 = 3000;
 /// Requests for a clip that may fail in a row while the node answers another's
 const ASKED_IN_VAIN: u32 = 3;
+/// A node just started may list no devices yet: it is asked again for this long
+const STARTS_MS: i64 = 60_000;
+/// The longest a clip waits for the answer to a question asked for all the clips of a node
+const ASKED_FOR_ALL: Duration = Duration::from_secs(60);
 /// A node found off this lately is not asked again for the next clip
 const OFF_FOR_MS: i64 = 5_000;
 /// An encoded clip that did not arrive is asked for again after these: the node still has it, and
@@ -59,6 +63,8 @@ const BENCHMARK_BUSY_WAIT_MS: i64 = 30_000;
 pub const UNREACHABLE_LINE: &str = "unreachable=1";
 /// it answered and was then lost with the clip,
 pub const LOST_LINE: &str = "lost=1";
+/// it is there and does not have the clip any more (it was restarted, or updated),
+pub const FORGOT_LINE: &str = "forgot=1";
 /// or it stayed busy with other clips.
 pub const BUSY_LINE: &str = "busy=1";
 /// the clip only waited at the node, for longer than QUEUE_WAIT_MS
@@ -348,6 +354,12 @@ impl EncodeShared {
         let path = format!("/node/v1/jobs/{id}");
         let _ = request(&self.target, Options { method: "DELETE", ..Options::get(&path, 10_000) });
     }
+    /// forget, not waited for. (Without a thread for it the node drops the clip by itself, once
+    /// nobody has asked for it for a while.)
+    fn forget_soon(self: &Arc<Self>) {
+        let me = self.clone();
+        let _ = std::thread::Builder::new().spawn(move || me.forget());
+    }
 }
 
 /// The encode's handle: its events, and kill.
@@ -370,8 +382,7 @@ impl RemoteKill {
                 c.abort();
             }
         }
-        let f = s.clone();
-        std::thread::spawn(move || f.forget());
+        s.forget_soon();
         s.close(None, Some(signal));
         true
     }
@@ -401,6 +412,35 @@ struct Pending {
     cv: Condvar,
 }
 
+/// A refresh under way: however it ends (its thread cannot start, or panics), those that wait for
+/// it get an answer, and the next one can begin.
+struct Refreshing {
+    nodes: Nodes,
+    node: Value,
+    pending: Arc<Pending>,
+    info: Option<Info>,
+}
+
+impl Refreshing {
+    fn ask(&mut self) {
+        self.info = Some(self.nodes.refresh_now(&self.node));
+    }
+}
+
+impl Drop for Refreshing {
+    fn drop(&mut self) {
+        let id = self.node["id"].as_str().unwrap_or("");
+        // (not asked: what is known of it, else that nothing is)
+        let info = self.info.take().or_else(|| self.nodes.0.info.lock().unwrap_or_else(|p| p.into_inner()).get(id).cloned()).unwrap_or_else(|| Info {
+            at: self.nodes.now(), online: false, error: Some("This server could not ask the node.".into()), name: None, encoders: json!({}), slots: None, busy: None, encoding: None,
+            devices: stored_devices(&self.node), hardware: Value::Null, cpu_fallback: false,
+        });
+        self.nodes.0.refreshing.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+        *self.pending.done.lock().unwrap_or_else(|p| p.into_inner()) = Some(info);
+        self.pending.cv.notify_all();
+    }
+}
+
 struct NInner {
     ctx: Arc<dyn NodesCtx>,
     name: String,
@@ -417,6 +457,9 @@ struct NInner {
     lost_at: Mutex<HashMap<String, std::time::Instant>>,
     /// clips at once a job wanted of a node that could not be told: it is told when it is back
     owed: Mutex<HashMap<String, (String, Value)>>,
+    /// (the tests') no thread can be started for a refresh
+    #[cfg(test)]
+    no_threads: AtomicBool,
 }
 
 /// createNodes({ db, log, audit, name, pollMs, onPower })
@@ -450,12 +493,13 @@ impl Beat {
 struct BeatReader<R> {
     inner: R,
     beat: Beat,
+    moves: Moves,
 }
 
 impl<R: std::io::Read> std::io::Read for BeatReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
-        uploads().moved(n as u64);
+        self.moves.moved(n as u64);
         self.beat.tick();
         Ok(n)
     }
@@ -483,7 +527,14 @@ impl Nodes {
             followed: Mutex::new(HashMap::new()),
             lost_at: Mutex::new(HashMap::new()),
             owed: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            no_threads: AtomicBool::new(false),
         }))
+    }
+
+    #[cfg(test)]
+    pub fn without_threads(&self, yes: bool) {
+        self.0.no_threads.store(yes, Ordering::SeqCst);
     }
 
     fn now(&self) -> i64 {
@@ -700,6 +751,10 @@ impl Nodes {
         let id = super::js_text(&node["id"]);
         self.0.lost_at.lock().unwrap().insert(id.clone(), std::time::Instant::now());
         uploads().wake(&id);
+        // (those on their way to it and back would wait for their connections' time to run out, and
+        // the other nodes' clips for their places)
+        uploads().cut(&id);
+        downloads().cut(&id);
         // (its other connections lead nowhere either)
         let t = Nodes::target(node);
         client::kept::forget(&t.host, t.port);
@@ -717,7 +772,7 @@ impl Nodes {
         if (self.now() - at).abs() < OFF_FOR_MS {
             return true;
         }
-        Nodes::wait(&self.start_refresh(node), None).is_some_and(|i| !i.online)
+        Nodes::wait(&self.start_refresh(node), Some(ASKED_FOR_ALL)).is_some_and(|i| !i.online)
     }
 
     /// The node has clips of this server's conversions: it is asked for its info (its power, for
@@ -751,15 +806,12 @@ impl Nodes {
         let p = Arc::new(Pending { done: Mutex::new(None), cv: Condvar::new() });
         r.insert(id.clone(), p.clone());
         drop(r);
-        let me = self.clone();
-        let node = node.clone();
-        let pending = p.clone();
-        std::thread::spawn(move || {
-            let info = me.refresh_now(&node);
-            me.0.refreshing.lock().unwrap().remove(&id);
-            *pending.done.lock().unwrap() = Some(info);
-            pending.cv.notify_all();
-        });
+        let mut asks = Refreshing { nodes: self.clone(), node: node.clone(), pending: p.clone(), info: None };
+        let thread = std::thread::Builder::new();
+        #[cfg(test)]
+        let thread = if self.0.no_threads.load(Ordering::SeqCst) { thread.stack_size(1 << 60) } else { thread };
+        // (a thread that does not start drops what it was to run, and that answers)
+        let _ = thread.spawn(move || asks.ask());
         p
     }
 
@@ -1180,7 +1232,7 @@ impl Nodes {
         let me = self.clone();
         let s = shared.clone();
         let node_name = crate::ops::js::to_string(&node["name"]);
-        std::thread::spawn(move || {
+        let started = std::thread::Builder::new().spawn(move || {
             match me.run_encode(&s, &node, &req, on_device) {
                 Ok(true) => {
                     s.forget();
@@ -1188,10 +1240,7 @@ impl Nodes {
                 }
                 // (cancelled: a job the node accepted just as the kill came is deleted there too;
                 // forget sends it once at most)
-                Ok(false) => {
-                    let f = s.clone();
-                    std::thread::spawn(move || f.forget());
-                }
+                Ok(false) => s.forget_soon(),
                 Err(e) => {
                     if s.closed.load(Ordering::SeqCst) {
                         return;
@@ -1199,11 +1248,11 @@ impl Nodes {
                     if e.code != "CANCELLED" {
                         me.0.ctx.log(Level::Warn, &format!("Node {node_name}: {}", e.message));
                     }
-                    let f = s.clone();
-                    std::thread::spawn(move || f.forget());
+                    s.forget_soon();
                     let why = match e.code {
                         "NODE_BUSY" => Some(BUSY_LINE),
                         "NODE_WAITED" => Some(WAITED_LINE),
+                        "NODE_FORGOT" => Some(FORGOT_LINE),
                         "NODE_UNREACHABLE" | "NODE_TIMEOUT" => Some(if s.reached.load(Ordering::SeqCst) { LOST_LINE } else { UNREACHABLE_LINE }),
                         _ => None,
                     };
@@ -1217,6 +1266,10 @@ impl Nodes {
                 }
             }
         });
+        if let Err(e) = started {
+            shared.close(None, None);
+            return Err(NodeError::new(format!("This server could not start sending the clip ({}).", client::errno_name(&e)), 500, "NODE_ERROR"));
+        }
         Ok(RemoteChild { events: rx, killer: RemoteKill(shared) })
     }
 
@@ -1258,6 +1311,7 @@ impl Nodes {
         // (a node with fewer clips is sent one before a node with more)
         let _there;
         let mut silent = 0;
+        let mut starts: Option<i64> = None;
         loop {
             let free = match request(target, Options { cancel: Some(controller), ..info_request(10_000) }) {
                 Ok(a) => a,
@@ -1265,7 +1319,7 @@ impl Nodes {
                 // asked once more, for all the clips that wait for it; unreachable: fail over at
                 // once (only a node that answers "busy" is waited for)
                 Err(e) => {
-                    let again = Nodes::wait(&self.start_refresh(node), None);
+                    let again = Nodes::wait(&self.start_refresh(node), Some(ASKED_FOR_ALL));
                     if !matches!(e.code, "NODE_UNREACHABLE" | "NODE_TIMEOUT") || again.is_none_or(|i| !i.online) {
                         self.lost(node, &e);
                         return Err(gone(String::new()));
@@ -1292,6 +1346,13 @@ impl Nodes {
             let mut state = if crate::ops::js::truthy(&free.json) { free.json.clone() } else { json!({}) };
             if let Some(dev) = &on_device {
                 let Some(list) = state["devices"].as_array() else {
+                    if !req.benchmark && self.now() - *starts.get_or_insert(self.now()) < STARTS_MS {
+                        if controller.wait(Duration::from_millis(BUSY_POLL_MS)) {
+                            return Ok(false);
+                        }
+                        beat.tick();
+                        continue;
+                    }
                     return Err(NodeError::new("The node did not list its devices: it may still be starting.", 502, "NODE_DEVICE_GONE"));
                 };
                 let listed = list.iter().find(|d| d["id"].as_str() == Some(dev)).cloned();
@@ -1324,7 +1385,7 @@ impl Nodes {
                 // (the line is this server's: the node was not busy meanwhile)
                 wait_until += self.now() - began;
                 let there = uploads().has(node_id);
-                let upload = Cancel::new();
+                let upload = slot.stop().clone();
                 let done = Arc::new(AtomicBool::new(false));
                 *s.upload.lock().unwrap() = Some((upload.clone(), done.clone()));
                 let t = mark();
@@ -1341,17 +1402,23 @@ impl Nodes {
                     Ok(f) => {
                         let d = done.clone();
                         // (as long as it was said to be, also when it has grown since)
-                        let f = BeatReader { inner: std::io::Read::take(f, size), beat: Beat::new(s) };
+                        let f = BeatReader { inner: std::io::Read::take(f, size), beat: Beat::new(s), moves: slot.moves() };
                         request(target, Options {
                             method: "POST", path: "/node/v1/jobs", headers, cancel: Some(&upload), timeout_ms: 60_000, deadline_ms: Some(30 * 60_000), pin: None, on_response: None,
                             body: Body::Reader { reader: Box::new(f), on_end: Some(Box::new(move || d.store(true, Ordering::SeqCst))) },
                         })
                     }
                 };
+                let cut = slot.was_cut();
                 drop(slot);
                 t.add("node 2 sent");
                 *s.upload.lock().unwrap() = None;
                 let answer = match result {
+                    // (the node was lost before it had the clip)
+                    Err(e) if e.code == "CANCELLED" && cut && !controller.aborted() => {
+                        s.reached.store(false, Ordering::SeqCst);
+                        return Err(gone(String::new()));
+                    }
                     Err(e) if e.code == "CANCELLED" => return Err(e),
                     other => other,
                 };
@@ -1405,6 +1472,11 @@ impl Nodes {
         let job_path = format!("/node/v1/jobs/{job_id}");
         let followed = self.follow(node, target, &job_id, on_device)?;
         let clip = &followed.clip;
+        // (it took the clip, and does not know it any more: the clip is no worse for it)
+        let forgot = |a: &Answer| {
+            let e = peer_text(&a.json["error"], 160);
+            NodeError::new(if e.is_empty() { "The node lost the clip (404).".into() } else { e }, 502, "NODE_FORGOT")
+        };
         let woken = {
             let clip = clip.clone();
             controller.on_abort(move || clip.wake())
@@ -1431,6 +1503,9 @@ impl Nodes {
                 continue;
             };
             let st = st?;
+            if st.status == 404 {
+                return Err(forgot(&st));
+            }
             if st.status != 200 || !crate::ops::js::truthy(&st.json) {
                 let e = peer_text(&st.json["error"], 160);
                 return Err(NodeError::new(if e.is_empty() { format!("The node lost the clip ({}).", st.status) } else { e }, 502, "NODE_ERROR"));
@@ -1495,7 +1570,18 @@ impl Nodes {
             };
             t.add("node 4 wait to be brought back");
             let t = mark();
-            let got = self.bring_back(s, req, size, &job_path);
+            // (ended by a kill, or with its node)
+            let stop = place.as_ref().map_or_else(Cancel::new, |p| p.stop().clone());
+            let killed = {
+                let stop = stop.clone();
+                controller.on_abort(move || stop.abort())
+            };
+            let got = self.bring_back(s, req, size, &job_path, &stop, place.as_ref().map(|p| p.moves()));
+            controller.remove(killed);
+            let got = match got {
+                Err(e) if e.code == "CANCELLED" && !controller.aborted() => Err(gone(String::new())),
+                other => other,
+            };
             drop(place);
             t.add("node 5 brought back");
             let failed = match &got {
@@ -1507,10 +1593,16 @@ impl Nodes {
                     if controller.wait(Duration::from_millis(*ms)) {
                         return Ok(false);
                     }
+                    if let Some(e) = clip.lost() {
+                        return Err(e);
+                    }
                 }
                 _ => break got?,
             }
         };
+        if got.status == 404 {
+            return Err(forgot(&got));
+        }
         // anything but the file (the job gone, stopped or not done there): not encoded
         if got.status != 200 || got.value.is_none() {
             let e = peer_text(&got.json["error"], 160);
@@ -1521,13 +1613,13 @@ impl Nodes {
 
     /// Fetches the encoded file into the target, written new (never over an existing file); what
     /// did not arrive whole is removed.
-    fn bring_back(&self, s: &Arc<EncodeShared>, req: &EncodeRequest, size: u64, job_path: &str) -> Result<Answer, NodeError> {
+    fn bring_back(&self, s: &Arc<EncodeShared>, req: &EncodeRequest, size: u64, job_path: &str, stop: &Cancel, moves: Option<Moves>) -> Result<Answer, NodeError> {
         let not_saved = |e: &std::io::Error| NodeError::new(format!("This server could not save the clip the node sent back ({}).", client::errno_name(e)), 500, "NODE_ERROR");
         let out_path = req.target.clone();
         let mut beat = Beat::new(s);
-        let watch = s.controller.clone();
+        let watch = stop.clone();
         request(&s.target, Options {
-            cancel: Some(&s.controller), deadline_ms: Some(30 * 60_000),
+            cancel: Some(stop), deadline_ms: Some(30 * 60_000),
             on_response: Some(Box::new(move |head, body| {
                 let expected = head.header("content-length").and_then(|v| v.parse::<u64>().ok());
                 // a node cannot fill this server's disk: never past twice the original
@@ -1554,7 +1646,10 @@ impl Nodes {
                             break;
                         }
                         written += n as u64;
-                        downloads().moved(n as u64);
+                        match &moves {
+                            Some(m) => m.moved(n as u64),
+                            None => downloads().moved(n as u64),
+                        }
                         if written > limit {
                             return Err(large());
                         }

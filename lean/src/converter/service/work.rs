@@ -1923,10 +1923,15 @@ impl Service {
                 // for it, then goes there again (not a new attempt)
                 // (or it only waited there, for long: the same, but the node is not away)
                 let waited = code == "node-waited";
-                if let Some(l) = lane.filter(|_| selected.remote && (code == "node-unreachable" || code == "node-lost" || waited)) {
+                // (or it was restarted and does not know the clip any more, but it is there: any node
+                // of the job takes the clip, this one too)
+                let forgot = code == "node-forgot";
+                if let Some(l) = lane.filter(|_| selected.remote && (code == "node-unreachable" || code == "node-lost" || forgot || waited)) {
                     let losses = {
                         let mut s = rt.lock();
-                        s.nodes_left.insert(contracts::node_key_of(&l.id).unwrap_or(&l.id).to_string(), Instant::now());
+                        if !forgot {
+                            s.nodes_left.insert(contracts::node_key_of(&l.id).unwrap_or(&l.id).to_string(), Instant::now());
+                        }
                         let n = s.node_losses.entry(id.clone()).or_insert(0);
                         *n += u32::from(code != "node-unreachable");
                         *n
@@ -1934,7 +1939,7 @@ impl Service {
                     // another node of the job can take it: back to the queue, whether or not this
                     // server converts too. (Counted for the clip: one that brings nodes down
                     // does not go round them all)
-                    if losses <= NODE_LOST_RETRIES && self.another_node_converts(rt, l) {
+                    if losses <= NODE_LOST_RETRIES && (forgot || self.another_node_converts(rt, l)) {
                         return Err(service_error("NODE_WITHDRAWN"));
                     }
                     if losses <= NODE_LOST_RETRIES && rt.lock().own_lanes_off() {

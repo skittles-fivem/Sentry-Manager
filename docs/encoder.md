@@ -439,7 +439,9 @@ with every one of this server's own rows Off it fails, and the Encoder says
 why. If a node goes away or stops converting for 30 minutes, its clips go back
 to the queue for the other nodes of the conversion; with no other node there,
 they are encoded here instead. So is a clip a node fails, or one whose node was
-lost more than three times. Such clips are encoded here two at a time (a node's
+lost more than three times. A node that was only restarted (an update) is there,
+but has none of its clips any more: they go back to the queue and to any node,
+that one too. Clips a node could not take are encoded here two at a time (a node's
 whole queue failing over never swamps this server), on this server's GPU when it
 has one (the CPU otherwise). A node that is off when a conversion starts does
 not hold it up, and is told how many to convert at once when it is back.
@@ -452,7 +454,9 @@ server begins with four and tries more, or fewer, now and then, and stays with
 the fewest that move as much. So a share on hard disks is not read from
 everywhere at once, and a fast one feeds many nodes. The encoded files come back
 the same way, at most four at once from each node; one that breaks off is
-fetched again before its encode is given up.
+fetched again before its encode is given up. A clip of which nothing arrives for
+15 seconds does not count against the other nodes, and the clips on their way to
+or from a node that is found to be gone are ended at once.
 
 Security:
 

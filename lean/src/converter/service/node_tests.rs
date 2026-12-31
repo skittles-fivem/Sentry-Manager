@@ -78,6 +78,12 @@ impl NodeLanes for Arc<FakeNode> {
                 let _ = tx.send(ChildEvent::Close { code: Some(1), signal: None });
                 return;
             }
+            if b == "forgot" {
+                // (it was restarted: it has none of the clips it took before)
+                let _ = tx.send(ChildEvent::Stdout(format!("{}\n{}No such job.\n", crate::nodes::main_side::FORGOT_LINE, crate::nodes::main_side::WHY_LINE)));
+                let _ = tx.send(ChildEvent::Close { code: Some(1), signal: None });
+                return;
+            }
             if b == "waited" {
                 // (it waited there for long, and nothing moved)
                 let _ = tx.send(ChildEvent::Stdout(format!("{}\n{}The node stopped converting the clips waiting on it.\n", crate::nodes::main_side::WAITED_LINE, crate::nodes::main_side::WHY_LINE)));
@@ -515,6 +521,45 @@ fn a_clip_whose_nodes_are_always_lost_ends_at_this_servers_own_encoder() {
     let job = h.finish_job(&id);
     assert_eq!(states(&job), vec!["completed:converted"]);
     assert!(node.sent.lock().unwrap().len() <= 4, "{}", node.sent.lock().unwrap().len());
+}
+
+/// A node that was restarted has none of its clips, but it is there: they go back to the queue and to
+/// it again, also when it is the only one, and with this server set to Off or not.
+#[test]
+fn the_clips_a_restarted_node_forgot_are_converted_by_the_nodes_again() {
+    if !ffmpeg_on() {
+        return;
+    }
+    let node_only = json!([{ "device": NODE, "concurrency": 1 }]);
+    let both = json!([{ "device": NODE, "concurrency": 1 }, { "device": super::lanes_tests::arc()["id"], "concurrency": 1 }]);
+    // (this server's own GPU holds the one clip it takes)
+    for (lanes, own, clips, there) in [(node_only.clone(), false, 6, 6), (both.clone(), true, 20, 16)] {
+        let node = Arc::new(FakeNode::default());
+        node.trusted.store(true, Ordering::SeqCst);
+        node.hold.store(true, Ordering::SeqCst);
+        let nodes: Arc<dyn NodeLanes> = Arc::new(node.clone());
+        let h = Harness::new(HarnessOptions { clips, devices: vec![node_device(8), super::lanes_tests::arc(), cpu()], hold: true, verify_ok: true, nodes: Some(nodes), ..Default::default() });
+        let id = h.service().start(&h.config(json!({ "lanes": lanes }))).unwrap();
+        assert!(until(|| node.running.load(Ordering::SeqCst) == there && h.held().len() == usize::from(own)));
+        *node.behaviour.lock().unwrap() = "forgot".into();
+        node.release.store(true, Ordering::SeqCst);
+        assert!(until(|| node.sent.lock().unwrap().len() >= there + 1));
+        node.behaviour.lock().unwrap().clear();
+        let done = || states(&h.service().get(&id).unwrap()).iter().filter(|s| *s == "completed:converted").count();
+        assert!(until(|| done() == clips - usize::from(own)), "{:?}", states(&h.service().get(&id).unwrap()));
+        assert_eq!(h.spawned().len(), usize::from(own), "none of them was encoded here");
+        let job = h.finish_job(&id);
+        assert!(states(&job).iter().all(|s| s == "completed:converted"), "{:?}", states(&job));
+        assert!(job["items"].as_array().unwrap().iter().all(|i| i["attempts"].as_i64().unwrap_or(0) <= 1), "not an attempt");
+    }
+    // a node that goes down each time with the same clip does not get it for ever
+    for (lanes, end) in [(node_only, "failed:node-encode-failed"), (both, "completed:converted")] {
+        let r = rig(1, vec![node_device(8), uhd(), cpu()], true);
+        *r.node.behaviour.lock().unwrap() = "forgot".into();
+        let id = r.h.service().start(&r.h.config(json!({ "lanes": lanes }))).unwrap();
+        assert_eq!(states(&r.h.finish_job(&id)), vec![end]);
+        assert!(r.node.sent.lock().unwrap().len() <= 4, "{}", r.node.sent.lock().unwrap().len());
+    }
 }
 
 /// A job tells its nodes how many clips at once all at the same time, and knows which did not take it.
