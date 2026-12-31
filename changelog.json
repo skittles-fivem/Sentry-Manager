@@ -11,7 +11,8 @@
         { "type": "new", "text": "Retry failed works while a conversion still runs or is paused, in every interface with an Encoder: the failed clips go to the front of its queue at once. Before, you had to wait for the job to end." },
         { "type": "fixed", "text": "Horizon's list of clips can be read in a narrow panel: the clip's name was squeezed to a few letters a line." },
         { "type": "improved", "text": "Horizon's Encoder shows the running job's size setting, counts failed clips beside the laps, and says when Save automatic would replace a vehicle's saved settings with a different tune-up sheet. The timing sheet of Horizon and Flux says that its totals are added up over clips that run side by side." },
-        { "type": "fixed", "text": "The log no longer shows UNSAFE_OWNED_PATH warnings for clips that were stopped before anything was written, as when a job is cancelled." }
+        { "type": "fixed", "text": "The log no longer shows UNSAFE_OWNED_PATH warnings for clips that were stopped before anything was written, as when a job is cancelled." },
+        { "type": "fixed", "text": "Aurora on a phone: the Encoder fits the screen while something converts. Before, the lights circling the progress ring made the page wider than the screen, so the phone zoomed it out." }
       ]
     },
     {

@@ -25,6 +25,7 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 - An original that is cut off or damaged is left as it is and listed under Skipped with the reason, before any encode. It counted as a failure, was encoded for nothing and was tried again by the next jobs.
 - Horizon's list of clips can be read in a narrow panel: the clip's name was squeezed to a few letters a line.
 - The log no longer shows UNSAFE_OWNED_PATH warnings for clips that were stopped before anything was written, as when a job is cancelled.
+- Aurora on a phone: the Encoder fits the screen while something converts. Before, the lights circling the progress ring made the page wider than the screen, so the phone zoomed it out.
 
 ## Build 197: Conversions go on after an update, and nodes stay busy
 
