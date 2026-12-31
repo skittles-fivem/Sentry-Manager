@@ -13,6 +13,7 @@ pub mod benchmark;
 pub mod cancel;
 pub mod client;
 pub mod ctx;
+pub mod follow;
 pub mod lanes;
 pub mod main_side;
 pub mod picture;
@@ -20,8 +21,11 @@ pub mod pin;
 pub mod probe;
 pub mod routes;
 pub mod serve;
+pub mod transfers;
 pub mod worker;
 
+#[cfg(test)]
+mod fleet_tests;
 #[cfg(test)]
 mod scale_tests;
 #[cfg(test)]

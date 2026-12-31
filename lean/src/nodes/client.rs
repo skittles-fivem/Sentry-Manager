@@ -1,25 +1,36 @@
 //! nodes.js connectPinned and request: a TLS connection used only when the
-//! node presents its pinned certificate, then one HTTP/1.1 request over it
-//! (never a new connection) that always settles: an idle timeout, an
-//! overall deadline, a cancel, and at most 64 KiB of an answer read into
-//! memory.
+//! node presents its pinned certificate, then HTTP/1.1 requests over it, one
+//! after the other. A request always settles: an idle timeout, an overall
+//! deadline, a cancel, and at most 64 KiB of an answer read into memory.
+//!
+//! A connection to a paired node is kept open for a while after its request
+//! (`kept`), so the next one needs no new TCP and TLS connection. It is kept
+//! under the pin it was checked against: a changed pin or address never uses it.
 
 use super::cancel::Cancel;
 use super::pin::{pin_matches, Pin};
 use super::{cert_fingerprint, NodeError};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::Resumption;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const REQUEST_TIMEOUT_MS: u64 = 30_000;
 const MAX_ANSWER: usize = 64 * 1024;
 /// Node's maxHeaderSize
 const MAX_HEADER: usize = 16 * 1024;
+/// The longest a connection is waited for, and its TLS handshake's next bytes: an upload may
+/// pause for a minute, but a node that is off must not hold its clip that long.
+const CONNECT_MS: u64 = 10_000;
+const HANDSHAKE_MS: u64 = 15_000;
+/// TLS sessions are remembered for this many nodes, so a new connection to any of them is a short
+/// handshake (the library remembers 32 and forgets the oldest: with more nodes, nearly each one)
+const SESSIONS: usize = 1024;
 
 /// Accepts whatever is presented (the pin is checked after the handshake,
 /// as Node's rejectUnauthorized: false + getPeerCertificate), but still
@@ -53,6 +64,8 @@ fn config() -> Arc<ClientConfig> {
             .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
             .with_no_client_auth();
         c.alpn_protocols = vec![b"http/1.1".to_vec()];
+        // (it keeps 8 of each server)
+        c.resumption = Resumption::in_memory_sessions(8 * SESSIONS);
         Arc::new(c)
     })
     .clone()
@@ -93,17 +106,86 @@ fn timeout() -> NodeError {
     NodeError::new("The node did not answer.", 504, "NODE_TIMEOUT")
 }
 
+/// The request's overall deadline passed.
+const PAST_DEADLINE: &str = "past the deadline";
+
+fn past_deadline() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, PAST_DEADLINE)
+}
+
+/// What a timed out read or write says: the node was silent, or it trickled past the deadline.
+fn timed_out(e: &io::Error) -> NodeError {
+    if e.to_string() == PAST_DEADLINE {
+        NodeError::new("The node took too long.", 504, "NODE_TIMEOUT")
+    } else {
+        timeout()
+    }
+}
+
 fn is_timeout(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
 }
 
-pub type Tls = StreamOwned<ClientConnection, TcpStream>;
-
+/// One TLS connection to a node, with the limits of the request it is used for now.
 pub struct Connection {
-    pub stream: Tls,
-    pub tcp: TcpStream,
+    tls: ClientConnection,
+    pub tcp: Arc<TcpStream>,
     pub fingerprint: String,
     pub raw: Vec<u8>,
+    /// a read or write waits no longer than this
+    idle: Duration,
+    /// and never past this
+    until: Instant,
+    /// the timeout the socket has now
+    set: Duration,
+}
+
+impl Connection {
+    fn limit(&mut self, idle: Duration, until: Instant) {
+        (self.idle, self.until) = (idle, until);
+    }
+
+    fn parts(&mut self) -> (&mut ClientConnection, Deadlined<'_>) {
+        (&mut self.tls, Deadlined { sock: &self.tcp, idle: self.idle, until: self.until, set: &mut self.set })
+    }
+
+    /// Whether it can take another request: the node has not closed it, or sent anything unasked.
+    fn alive(&mut self) -> bool {
+        if self.tcp.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let alive = loop {
+            match self.tls.read_tls(&mut &*self.tcp) {
+                Ok(0) => break false,
+                Ok(_) => match self.tls.process_new_packets() {
+                    Ok(s) if !s.peer_has_closed() && s.plaintext_bytes_to_read() == 0 => {}
+                    _ => break false,
+                },
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break true,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break false,
+            }
+        };
+        self.tcp.set_nonblocking(false).is_ok() && alive
+    }
+}
+
+impl Read for Connection {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let (tls, mut sock) = self.parts();
+        rustls::Stream::new(tls, &mut sock).read(buf)
+    }
+}
+
+impl Write for Connection {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let (tls, mut sock) = self.parts();
+        rustls::Stream::new(tls, &mut sock).write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        let (tls, mut sock) = self.parts();
+        rustls::Stream::new(tls, &mut sock).flush()
+    }
 }
 
 fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
@@ -114,34 +196,45 @@ fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
 }
 
 /// A socket whose every read and write waits no longer than the idle timeout and
-/// never past `until`: the TLS handshake as a whole stays bounded.
+/// never past `until`: the TLS handshake, and each request, as a whole stay bounded.
 struct Deadlined<'a> {
     sock: &'a TcpStream,
     idle: Duration,
-    until: std::time::Instant,
+    until: Instant,
+    set: &'a mut Duration,
 }
 
 impl Deadlined<'_> {
-    fn left(&self) -> io::Result<Duration> {
-        let left = self.until.saturating_duration_since(std::time::Instant::now()).min(self.idle);
+    fn ready(&mut self) -> io::Result<()> {
+        let left = self.until.saturating_duration_since(Instant::now()).min(self.idle);
         if left.is_zero() {
-            return Err(io::Error::from(io::ErrorKind::TimedOut));
+            return Err(past_deadline());
         }
-        Ok(left)
+        if *self.set != left {
+            self.sock.set_read_timeout(Some(left))?;
+            self.sock.set_write_timeout(Some(left))?;
+            *self.set = left;
+        }
+        Ok(())
+    }
+    fn why<T>(&self, r: io::Result<T>) -> io::Result<T> {
+        r.map_err(|e| if is_timeout(&e) && Instant::now() >= self.until { past_deadline() } else { e })
     }
 }
 
 impl Read for Deadlined<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.sock.set_read_timeout(Some(self.left()?))?;
-        (&mut &*self.sock).read(buf)
+        self.ready()?;
+        let r = (&mut &*self.sock).read(buf);
+        self.why(r)
     }
 }
 
 impl Write for Deadlined<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.sock.set_write_timeout(Some(self.left()?))?;
-        (&mut &*self.sock).write(buf)
+        self.ready()?;
+        let r = (&mut &*self.sock).write(buf);
+        self.why(r)
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -152,7 +245,7 @@ impl Write for Deadlined<'_> {
 /// whatever is presented and reports it.
 pub fn connect_pinned(host: &str, port: u16, pin: Option<&Pin>, timeout_ms: u64) -> Result<Connection, NodeError> {
     let unreachable = |e: &io::Error| NodeError::new(format!("Could not reach the node ({}).", errno_name(e)), 502, "NODE_UNREACHABLE");
-    let t = Duration::from_millis(timeout_ms.max(1));
+    let t = Duration::from_millis(timeout_ms.clamp(1, CONNECT_MS));
     let addrs = resolve(host, port).map_err(|e| unreachable(&e))?;
     let mut last = io::Error::other("ENOTFOUND");
     let mut tcp = None;
@@ -171,40 +264,124 @@ pub fn connect_pinned(host: &str, port: u16, pin: Option<&Pin>, timeout_ms: u64)
         None => return Err(unreachable(&last)),
     };
     let _ = tcp.set_nodelay(true);
-    let _ = tcp.set_read_timeout(Some(t));
-    let _ = tcp.set_write_timeout(Some(t));
+    let t = Duration::from_millis(timeout_ms.clamp(1, HANDSHAKE_MS));
     let name = match host.parse::<IpAddr>() {
         Ok(ip) => ServerName::IpAddress(ip.into()),
         Err(_) => ServerName::try_from(host.to_string()).map_err(|_| NodeError::new("Could not reach the node (ERR_INVALID_ARG_VALUE).", 502, "NODE_UNREACHABLE"))?,
     };
-    let conn = ClientConnection::new(config(), name).map_err(|e| NodeError::new(format!("Could not reach the node ({e})."), 502, "NODE_UNREACHABLE"))?;
-    let other = tcp.try_clone().map_err(|e| unreachable(&e))?;
-    let mut stream = StreamOwned::new(conn, tcp);
+    let tls = ClientConnection::new(config(), name).map_err(|e| NodeError::new(format!("Could not reach the node ({e})."), 502, "NODE_UNREACHABLE"))?;
     // the whole handshake has a deadline too, so a peer that trickles it can't hold us
-    let until = std::time::Instant::now() + t * 2;
-    while stream.conn.is_handshaking() {
-        let mut sock = Deadlined { sock: &stream.sock, idle: t, until };
-        if let Err(e) = stream.conn.complete_io(&mut sock) {
+    let mut c = Connection { tls, tcp: Arc::new(tcp), fingerprint: String::new(), raw: vec![], idle: t, until: Instant::now() + t * 2, set: Duration::ZERO };
+    while c.tls.is_handshaking() {
+        let (tls, mut sock) = c.parts();
+        if let Err(e) = tls.complete_io(&mut sock) {
             if is_timeout(&e) {
                 return Err(timeout());
             }
             return Err(unreachable(&e));
         }
     }
-    let _ = stream.sock.set_read_timeout(Some(t));
-    let _ = stream.sock.set_write_timeout(Some(t));
-    let raw = stream.conn.peer_certificates().and_then(|c| c.first()).map(|c| c.as_ref().to_vec()).unwrap_or_default();
-    let Some(fingerprint) = cert_fingerprint(&raw) else {
-        let _ = other.shutdown(Shutdown::Both);
+    c.raw = c.tls.peer_certificates().and_then(|c| c.first()).map(|c| c.as_ref().to_vec()).unwrap_or_default();
+    let Some(fingerprint) = cert_fingerprint(&c.raw) else {
+        let _ = c.tcp.shutdown(Shutdown::Both);
         return Err(NodeError::new("The node presented no certificate.", 502, "NODE_CERT"));
     };
+    c.fingerprint = fingerprint;
     if let Some(p) = pin {
-        if !pin_matches(p, &raw, &fingerprint, super::now_ms()) {
-            let _ = other.shutdown(Shutdown::Both);
+        if !pin_matches(p, &c.raw, &c.fingerprint, super::now_ms()) {
+            let _ = c.tcp.shutdown(Shutdown::Both);
             return Err(NodeError::new("The node presented a different certificate than when it was paired. If you reset it, remove and pair it again.", 502, "NODE_CERT_CHANGED"));
         }
     }
-    Ok(Connection { stream, tcp: other, fingerprint, raw })
+    Ok(c)
+}
+
+/// Connections to the paired nodes, open and in use by no request.
+pub mod kept {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// Kept no longer than this (a node closes one that is silent for 2 minutes)
+    pub const KEPT_FOR: Duration = Duration::from_secs(45);
+    /// A request that cannot be sent again (a clip) uses only one that was in use this lately
+    pub(super) const LATELY: Duration = Duration::from_secs(5);
+    /// and no more than this many of each node
+    pub const PER_NODE: usize = 4;
+
+    struct Kept {
+        pin: Pin,
+        since: Instant,
+        c: Connection,
+    }
+
+    #[derive(Default)]
+    struct All {
+        of: HashMap<(String, u16), Vec<Kept>>,
+        /// a thread closes the old ones (there is none while nothing is kept)
+        swept: bool,
+    }
+
+    fn all() -> std::sync::MutexGuard<'static, All> {
+        static A: OnceLock<Mutex<All>> = OnceLock::new();
+        A.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The one used last that is still good for this pin.
+    pub(super) fn take(host: &str, port: u16, pin: &Pin, age: Duration) -> Option<Connection> {
+        loop {
+            let mut k = {
+                let mut g = all();
+                let l = g.of.get_mut(&(host.to_string(), port))?;
+                // (one checked against another pin is of no use to anybody any more)
+                l.retain(|k| k.pin == *pin && k.since.elapsed() < KEPT_FOR);
+                if l.last()?.since.elapsed() >= age {
+                    return None;
+                }
+                l.pop()?
+            };
+            // (the certificate it presented is checked again: one that has expired since is refused)
+            if k.c.alive() && pin_matches(pin, &k.c.raw, &k.c.fingerprint, crate::nodes::now_ms()) {
+                return Some(k.c);
+            }
+        }
+    }
+
+    pub(super) fn put(host: &str, port: u16, pin: &Pin, c: Connection) {
+        let mut g = all();
+        let l = g.of.entry((host.to_string(), port)).or_default();
+        if l.len() >= PER_NODE {
+            l.remove(0);
+        }
+        l.push(Kept { pin: pin.clone(), since: Instant::now(), c });
+        if !g.swept {
+            g.swept = std::thread::Builder::new().name("node connections".into()).stack_size(128 * 1024).spawn(sweep).is_ok();
+        }
+    }
+
+    fn sweep() {
+        loop {
+            std::thread::sleep(KEPT_FOR / 3);
+            let mut g = all();
+            for l in g.of.values_mut() {
+                l.retain(|k| k.since.elapsed() < KEPT_FOR);
+            }
+            g.of.retain(|_, l| !l.is_empty());
+            if g.of.is_empty() {
+                g.swept = false;
+                return;
+            }
+        }
+    }
+
+    /// The node is unpaired or has moved: its connections are closed.
+    pub fn forget(host: &str, port: u16) {
+        all().of.remove(&(host.to_string(), port));
+    }
+
+    #[cfg(test)]
+    pub fn count(host: &str, port: u16) -> usize {
+        all().of.get(&(host.to_string(), port)).map_or(0, Vec::len)
+    }
 }
 
 /// Where a request goes.
@@ -266,6 +443,13 @@ pub struct Answer {
     pub fingerprint: String,
 }
 
+impl Answer {
+    /// The answer without what it says (one that says something of several clips is shared out).
+    pub fn clone_head(&self) -> Answer {
+        Answer { status: self.status, json: Value::Null, value: None, fingerprint: self.fingerprint.clone() }
+    }
+}
+
 /// Reads an answer's body: by Content-Length, chunked, or up to the close.
 enum Framing {
     Length(u64),
@@ -276,6 +460,13 @@ enum Framing {
 struct BodyReader<'r, R: BufRead> {
     inner: &'r mut R,
     framing: Framing,
+}
+
+impl<R: BufRead> BodyReader<'_, R> {
+    /// All of it was read, and the connection is where the next answer begins.
+    fn ended(&self) -> bool {
+        matches!(self.framing, Framing::Length(0) | Framing::Chunked { done: true, .. })
+    }
 }
 
 fn premature() -> io::Error {
@@ -368,86 +559,118 @@ impl<R: BufRead> Read for BodyReader<'_, R> {
     }
 }
 
-/// A Write over the TLS stream that maps a shut socket to the reason it was shut.
-fn failed(reason: &Mutex<Option<NodeError>>, e: io::Error) -> NodeError {
-    if let Some(r) = reason.lock().unwrap().clone() {
-        return r;
-    }
+fn failed(e: io::Error) -> NodeError {
     if is_timeout(&e) {
-        return timeout();
+        return timed_out(&e);
     }
     NodeError::new(format!("The node connection failed ({}).", errno_name(&e)), 502, "NODE_UNREACHABLE")
 }
 
+/// The connection a request is using, for its cancel: shut at once, and only while it is that
+/// request's (afterwards the connection may be another's).
+#[derive(Default)]
+struct InUse {
+    tcp: Option<Arc<TcpStream>>,
+    cancelled: bool,
+}
+
+/// How an exchange left its connection.
+#[derive(Default)]
+struct Left {
+    /// it ended before a byte of the answer came
+    unanswered: bool,
+    /// everything was sent and read, and the node keeps it open
+    reusable: bool,
+}
+
 /// request(node, { method, path, headers, body, pin, timeoutMs, deadlineMs, onResponse, signal })
 pub fn request(node: &Target, o: Options) -> Result<Answer, NodeError> {
-    if o.cancel.is_some_and(|c| c.aborted()) {
+    let Options { method, path, headers, mut body, pin, timeout_ms, deadline_ms, mut on_response, cancel } = o;
+    if cancel.is_some_and(|c| c.aborted()) {
         return Err(NodeError::cancelled());
     }
-    let pin = o.pin.clone().or_else(|| node.pin.clone());
-    let Connection { mut stream, tcp, fingerprint, .. } = connect_pinned(&node.host, node.port, pin.as_ref(), o.timeout_ms)?;
-    let reason: Arc<Mutex<Option<NodeError>>> = Arc::new(Mutex::new(None));
-    let shut = {
-        let reason = reason.clone();
-        let tcp = Arc::new(tcp.try_clone().ok());
-        move |why: NodeError| {
-            let mut g = reason.lock().unwrap();
-            if g.is_none() {
-                *g = Some(why);
-            }
-            if let Some(t) = tcp.as_ref() {
-                let _ = t.shutdown(Shutdown::Both);
+    // (pairing brings a pin of its own, and has a connection of its own)
+    let keep = pin.is_none() && node.pin.is_some();
+    let pin = pin.or_else(|| node.pin.clone());
+    let head = head_of(node, method, path, &headers, &body, keep);
+    // (a clip is never sent twice: a connection that turns out to be closed fails the request)
+    let once = matches!(body, Body::Reader { .. });
+    let mut old = pin.as_ref().filter(|_| keep).and_then(|p| kept::take(&node.host, node.port, p, if once { kept::LATELY } else { kept::KEPT_FOR }));
+    loop {
+        let was_kept = old.is_some();
+        let mut c = match old.take() {
+            Some(c) => c,
+            None => connect_pinned(&node.host, node.port, pin.as_ref(), timeout_ms)?,
+        };
+        // the overall deadline (twice the idle timeout unless given)
+        c.limit(Duration::from_millis(timeout_ms.max(1)), Instant::now() + Duration::from_millis(deadline_ms.unwrap_or(timeout_ms * 2)));
+        let in_use = Arc::new(Mutex::new(InUse { tcp: Some(c.tcp.clone()), cancelled: false }));
+        let listener = cancel.map(|c| {
+            let in_use = in_use.clone();
+            c.on_abort(move || {
+                let mut g = in_use.lock().unwrap();
+                if let Some(t) = g.tcp.take() {
+                    g.cancelled = true;
+                    let _ = t.shutdown(Shutdown::Both);
+                }
+            })
+        });
+        let mut left = Left::default();
+        let result = exchange(&mut c, &head, &mut body, &mut on_response, &mut left);
+        if let (Some(c), Some(id)) = (cancel, listener) {
+            c.remove(id);
+        }
+        let cancelled = {
+            let mut g = in_use.lock().unwrap();
+            g.tcp = None;
+            g.cancelled
+        };
+        match (&pin, left.reusable && keep && !cancelled) {
+            (Some(p), true) => kept::put(&node.host, node.port, p, c),
+            _ => {
+                let _ = c.tcp.shutdown(Shutdown::Both);
             }
         }
-    };
-    // the overall deadline (twice the idle timeout unless given)
-    let deadline = Duration::from_millis(o.deadline_ms.unwrap_or(o.timeout_ms * 2));
-    let (done_tx, done_rx) = mpsc::channel::<()>();
-    {
-        let shut = shut.clone();
-        std::thread::spawn(move || {
-            if let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(deadline) {
-                shut(NodeError::new("The node took too long.", 504, "NODE_TIMEOUT"));
-            }
-        });
-    }
-    let listener = o.cancel.map(|c| {
-        let shut = shut.clone();
-        c.on_abort(move || shut(NodeError::cancelled()))
-    });
-    let result = exchange(&mut stream, node, o.method, o.path, o.headers, o.body, o.on_response, &reason, &fingerprint);
-    drop(done_tx);
-    if let (Some(c), Some(id)) = (o.cancel, listener) {
-        c.remove(id);
-    }
-    let _ = tcp.shutdown(Shutdown::Both);
-    // a reason set while it ran wins (Node settles once, with the first)
-    match result {
-        Err(e) => Err(reason.lock().unwrap().clone().unwrap_or(e)),
-        Ok(a) => Ok(a),
+        return match result {
+            Ok(a) => Ok(a),
+            // (a cancel while it ran is the reason, whatever the connection said)
+            Err(_) if cancelled => Err(NodeError::cancelled()),
+            // (the node had closed the one kept: once more, on a new one)
+            Err(_) if was_kept && left.unanswered && !once => continue,
+            Err(e) => Err(e),
+        };
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn exchange(stream: &mut Tls, node: &Target, method: &str, path: &str, headers: Vec<(String, String)>, body: Body, on_response: Option<OnResponse>, reason: &Mutex<Option<NodeError>>, fingerprint: &str) -> Result<Answer, NodeError> {
+fn head_of(node: &Target, method: &str, path: &str, headers: &[(String, String)], body: &Body, keep: bool) -> String {
     let host = if node.host.parse::<std::net::Ipv6Addr>().is_ok() { format!("[{}]:{}", node.host, node.port) } else { format!("{}:{}", node.host, node.port) };
-    let mut head = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\nHost: {host}\r\n");
+    // (HTTP/1.1: without "close" the connection stays open)
+    let mut head = format!("{method} {path} HTTP/1.1\r\n{}Host: {host}\r\n", if keep { "" } else { "Connection: close\r\n" });
     if let Some(t) = &node.token {
         head.push_str(&format!("Authorization: Bearer {t}\r\n"));
     }
     let has_length = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
-    for (k, v) in &headers {
+    for (k, v) in headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
-    if let Body::Bytes(b) = &body {
+    if let Body::Bytes(b) = body {
         if !has_length {
             head.push_str(&format!("Content-Length: {}\r\n", b.len()));
         }
     }
     head.push_str("\r\n");
+    head
+}
+
+fn exchange(stream: &mut Connection, head: &str, body: &mut Body, on_response: &mut Option<OnResponse>, left: &mut Left) -> Result<Answer, NodeError> {
+    let fingerprint = stream.fingerprint.clone();
+    // a clip that grew or shrank since its length was told: what follows on the connection is not
+    // the next request to the node
+    let said = head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))?.1.trim().parse::<u64>().ok());
+    let (mut sent, mut as_said) = (0u64, !matches!(body, Body::Reader { .. }));
     // a write that fails (the node answered early and closed) still lets its answer be read
     let mut write_err: Option<io::Error> = None;
-    let mut send = |s: &mut Tls, data: &[u8]| -> bool {
+    let mut send = |s: &mut Connection, data: &[u8]| -> bool {
         if write_err.is_some() {
             return false;
         }
@@ -463,20 +686,21 @@ fn exchange(stream: &mut Tls, node: &Target, method: &str, path: &str, headers: 
         match body {
             Body::None => {}
             Body::Bytes(b) => {
-                send(stream, &b);
+                send(stream, b);
             }
-            Body::Reader { mut reader, on_end } => {
+            Body::Reader { reader, on_end } => {
                 let mut buf = vec![0u8; 64 * 1024];
-                let mut on_end = on_end;
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => {
+                            as_said = said == Some(sent);
                             if let Some(f) = on_end.take() {
                                 f();
                             }
                             break;
                         }
                         Ok(n) => {
+                            sent += n as u64;
                             if !send(stream, &buf[..n]) {
                                 break;
                             }
@@ -495,20 +719,20 @@ fn exchange(stream: &mut Tls, node: &Target, method: &str, path: &str, headers: 
             write_err = Some(e);
         }
     }
-    let mut r = BufReader::with_capacity(64 * 1024, stream);
+    let mut r = BufReader::with_capacity(16 * 1024, stream);
     // the status line; closed before it answered: the node closed the connection
     let status_line = match read_line(&mut r, MAX_HEADER) {
         Ok(l) => l,
-        Err(e) if e.kind() == io::ErrorKind::ConnectionReset && e.to_string() == "aborted" => {
-            if let Some(w) = write_err {
-                return Err(failed(reason, w));
+        Err(e) => {
+            left.unanswered = !is_timeout(&e) && !write_err.as_ref().is_some_and(is_timeout);
+            if e.kind() == io::ErrorKind::ConnectionReset && e.to_string() == "aborted" {
+                if let Some(w) = write_err {
+                    return Err(failed(w));
+                }
+                return Err(NodeError::new("The node closed the connection.", 502, "NODE_UNREACHABLE"));
             }
-            if let Some(x) = reason.lock().unwrap().clone() {
-                return Err(x);
-            }
-            return Err(NodeError::new("The node closed the connection.", 502, "NODE_UNREACHABLE"));
+            return Err(failed(e));
         }
-        Err(e) => return Err(failed(reason, e)),
     };
     let mut parts = status_line.splitn(3, ' ');
     let (proto, code) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
@@ -519,7 +743,7 @@ fn exchange(stream: &mut Tls, node: &Target, method: &str, path: &str, headers: 
     let mut hdrs = Vec::new();
     let mut total = status_line.len();
     loop {
-        let line = read_line(&mut r, MAX_HEADER).map_err(|e| failed(reason, e))?;
+        let line = read_line(&mut r, MAX_HEADER).map_err(failed)?;
         total += line.len() + 2;
         if total > MAX_HEADER {
             return Err(NodeError::new("The node connection failed (HPE_HEADER_OVERFLOW).", 502, "NODE_UNREACHABLE"));
@@ -540,11 +764,13 @@ fn exchange(stream: &mut Tls, node: &Target, method: &str, path: &str, headers: 
     } else {
         Framing::Close
     };
+    let stays_open = write_err.is_none() && as_said && proto == "HTTP/1.1" && !h.header("connection").is_some_and(|v| v.to_ascii_lowercase().contains("close"));
     let mut body = BodyReader { inner: &mut r, framing };
     if status == 200 {
-        if let Some(f) = on_response {
+        if let Some(f) = on_response.take() {
             let value = f(&h, &mut body)?;
-            return Ok(Answer { status, json: Value::Null, value: Some(value), fingerprint: fingerprint.to_string() });
+            left.reusable = stays_open && body.ended() && r.buffer().is_empty();
+            return Ok(Answer { status, json: Value::Null, value: Some(value), fingerprint });
         }
     }
     let mut data = Vec::new();
@@ -558,11 +784,12 @@ fn exchange(stream: &mut Tls, node: &Target, method: &str, path: &str, headers: 
                 }
                 data.extend_from_slice(&buf[..n]);
             }
-            Err(e) => return Err(failed(reason, e)),
+            Err(e) => return Err(failed(e)),
         }
     }
+    left.reusable = stays_open && body.ended() && r.buffer().is_empty();
     let json = serde_json::from_str(&String::from_utf8_lossy(&data)).unwrap_or(Value::Null);
-    Ok(Answer { status, json, value: None, fingerprint: fingerprint.to_string() })
+    Ok(Answer { status, json, value: None, fingerprint })
 }
 
 /// An io error inside on_response, as Node's pipeline reports it.
@@ -570,8 +797,5 @@ pub fn stream_error(e: io::Error) -> NodeError {
     if e.kind() == io::ErrorKind::ConnectionReset && e.to_string() == "aborted" {
         return NodeError::new("The node connection failed (ECONNRESET).", 502, "NODE_UNREACHABLE");
     }
-    if is_timeout(&e) {
-        return timeout();
-    }
-    NodeError::new(format!("The node connection failed ({}).", errno_name(&e)), 502, "NODE_UNREACHABLE")
+    failed(e)
 }

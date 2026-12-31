@@ -7,7 +7,8 @@ use super::benchmark::{pick_samples, suggest, NodeBenchmark, Pick};
 use super::cancel::Cancel;
 use super::client::{request, Body, Options, Target};
 use super::ctx::{Level, ListedClip, NodesCtx, Vehicle, WorkerRuntime};
-use super::main_side::{parse_address, take_upload_slot, EncodeRequest, Nodes};
+use super::main_side::{parse_address, EncodeRequest, Nodes};
+use super::transfers::{uploads, Place, Turn};
 use super::picture::{compare_pictures, ffmpeg_decoder, judge_frames, DecodeOptions, RunDecode, Shifts, H, W};
 use super::routes::{ApiOptions, NodesApi, Request};
 use super::serve::{serve, Handler, Server};
@@ -438,6 +439,14 @@ fn paired_nodes_that_cannot_be_read_are_never_written_over_and_changes_answer_50
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A place to send a clip to the node, or None when the signal was aborted first.
+fn take_upload_slot(node: &str, signal: &Cancel) -> Option<Place> {
+    match uploads().take(node, signal, Duration::from_secs(30), None, &mut || true) {
+        Turn::Go(p) => Some(p),
+        _ => None,
+    }
+}
+
 #[test]
 fn upload_slots_a_waiter_that_gives_up_leaves_the_line() {
     let id = format!("slot-test-{}", hex(&random_bytes(4)));
@@ -454,11 +463,11 @@ fn upload_slots_a_waiter_that_gives_up_leaves_the_line() {
     assert!(gave_up.into_iter().all(|h| h.join().unwrap()));
     let waiting = {
         let id = id.clone();
-        std::thread::spawn(move || take_upload_slot(&id, &Cancel::new()).map(|s| s.release()).is_some())
+        std::thread::spawn(move || take_upload_slot(&id, &Cancel::new()).map(drop).is_some())
     };
     std::thread::sleep(Duration::from_millis(50));
     for s in hold {
-        s.release();
+        drop(s);
     }
     assert!(waiting.join().unwrap(), "the other job's clip got its upload slot");
     // and never more than two at once, however many wait
@@ -474,7 +483,7 @@ fn upload_slots_a_waiter_that_gives_up_leaves_the_line() {
             }
             std::thread::sleep(Duration::from_millis(30));
             most.lock().unwrap().0 -= 1;
-            s.release();
+            drop(s);
         })
     }).collect();
     for h in hs {

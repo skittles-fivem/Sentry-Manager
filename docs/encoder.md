@@ -436,13 +436,23 @@ server while they wait. The node takes a clip only while the disk its `/data`
 is on has three times the clip's size and 2 GB more free, besides what the
 clips it already has need. A clip it does not take is encoded here instead;
 with every one of this server's own rows Off it fails, and the Encoder says
-why. If a node stops converting for 30 minutes, the clips waiting on it are
-encoded here instead. If a node is offline or fails
-a clip, that clip is encoded here instead (two at a time, so a node's whole
-queue failing over never swamps this server), on this server's GPU when it has
-one (the CPU otherwise). With every one of this server's own rows set to
+why. If a node goes away or stops converting for 30 minutes, its clips go back
+to the queue for the other nodes of the conversion; with no other node there,
+they are encoded here instead. So is a clip a node fails, or one whose node was
+lost more than three times. Such clips are encoded here two at a time (a node's
+whole queue failing over never swamps this server), on this server's GPU when it
+has one (the CPU otherwise). A node that is off when a conversion starts does
+not hold it up, and is told how many to convert at once when it is back.
+With every one of this server's own rows set to
 **Off**, clips wait for an offline node instead, until it is back or you turn
 a row on here, pause or cancel.
+
+At most two clips are sent to each node at once, and a few over all nodes: this
+server begins with four and tries more, or fewer, now and then, and stays with
+the fewest that move as much. So a share on hard disks is not read from
+everywhere at once, and a fast one feeds many nodes. The encoded files come back
+the same way, at most four at once from each node; one that breaks off is
+fetched again before its encode is given up.
 
 Security:
 

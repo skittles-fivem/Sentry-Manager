@@ -10,17 +10,19 @@
 use super::cancel::Cancel;
 use super::client::{self, connect_pinned, request, Answer, Body, Options, Target};
 use super::ctx::{Level, NodesCtx};
+use super::follow::{Follow, Followed};
 use super::pin::{accept_authority, Pin};
+use super::transfers::{downloads, uploads, Turn};
 use super::{base64url, hmac_hex, is_local_device, jnum, normalize_code, pair_text, peer_str, peer_text, random_bytes, safe_int, same_hex, NodeError};
 use crate::converter::contracts::{node_device_of, node_key_of};
 use crate::ops::node_power::{clean_report, last_known, NodeRow};
 use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 pub const SETTINGS_KEY: &str = "nodes";
@@ -35,7 +37,16 @@ const POWER_STALE_MS: i64 = 2 * INFO_TTL_MS + 15_000;
 pub const POLL_MS: u64 = 1000;
 const BUSY_WAIT_MS: i64 = 5 * 60_000;
 const BUSY_POLL_MS: u64 = 3000;
-const UPLOADS_AT_ONCE: usize = 2;
+/// Requests for a clip that may fail in a row while the node answers another's
+const ASKED_IN_VAIN: u32 = 3;
+/// A node found off this lately is not asked again for the next clip
+const OFF_FOR_MS: i64 = 5_000;
+/// An encoded clip that did not arrive is asked for again after these: the node still has it, and
+/// its encode is worth more than the wait
+const DOWNLOAD_AGAIN_MS: [u64; 3] = [1_000, 4_000, 10_000];
+/// The longest an encoded clip waits for its turn to be brought back: the node keeps it for 10
+/// minutes (one of an older version, whether it is asked for or not)
+const DOWNLOAD_WAIT: Duration = Duration::from_secs(5 * 60);
 const QUEUE_WAIT_MS: i64 = 30 * 60_000;
 const MAX_NODE_DEVICES: usize = 16;
 const MAX_SLOTS: i64 = 8;
@@ -56,89 +67,6 @@ pub const WAITED_LINE: &str = "waited=1";
 pub const WHY_LINE: &str = "why=";
 /// and which encoder the node uses for the clip (its GPU's, or its CPU's after it)
 pub const ENCODER_LINE: &str = "encoder=";
-
-// ---- upload slots: clips uploaded to one node at once (for every Nodes of this process, as Node's module map)
-
-struct SlotLine {
-    busy: usize,
-    line: VecDeque<u64>,
-    next: u64,
-}
-
-fn upload_slots() -> &'static (Mutex<HashMap<String, SlotLine>>, Condvar) {
-    static S: OnceLock<(Mutex<HashMap<String, SlotLine>>, Condvar)> = OnceLock::new();
-    S.get_or_init(|| (Mutex::new(HashMap::new()), Condvar::new()))
-}
-
-/// A slot taken; dropped (or released) it frees the slot for the next in line.
-pub struct UploadSlot {
-    node: String,
-    released: bool,
-}
-
-impl UploadSlot {
-    pub fn release(mut self) {
-        self.free();
-    }
-    fn free(&mut self) {
-        if self.released {
-            return;
-        }
-        self.released = true;
-        let (m, cv) = upload_slots();
-        let mut g = m.lock().unwrap();
-        if let Some(s) = g.get_mut(&self.node) {
-            s.busy -= 1;
-        }
-        cv.notify_all();
-    }
-}
-
-impl Drop for UploadSlot {
-    fn drop(&mut self) {
-        self.free();
-    }
-}
-
-/// takeUploadSlot(nodeId, signal): None when the signal was aborted while it
-/// waited (a waiter that gives up leaves the line).
-pub fn take_upload_slot(node: &str, signal: &Cancel) -> Option<UploadSlot> {
-    take_upload_slot_with(node, signal, &mut || {})
-}
-
-/// take_upload_slot, calling `waiting` on every wake while it waits in line.
-fn take_upload_slot_with(node: &str, signal: &Cancel, waiting: &mut dyn FnMut()) -> Option<UploadSlot> {
-    let (m, cv) = upload_slots();
-    // (before the line's lock: on a signal already aborted the listener runs here at once,
-    // and it never takes the line's lock, so an abort can never wait on it; a wake it
-    // misses costs at most one wait_timeout)
-    let wake = signal.on_abort(|| upload_slots().1.notify_all());
-    let mut g = m.lock().unwrap();
-    let s = g.entry(node.to_string()).or_insert(SlotLine { busy: 0, line: VecDeque::new(), next: 0 });
-    s.next += 1;
-    let me = s.next;
-    s.line.push_back(me);
-    loop {
-        let s = g.get_mut(node).unwrap();
-        if signal.aborted() {
-            s.line.retain(|x| *x != me);
-            drop(g);
-            cv.notify_all();
-            signal.remove(wake);
-            return None;
-        }
-        if s.busy < UPLOADS_AT_ONCE && s.line.front() == Some(&me) {
-            s.line.pop_front();
-            s.busy += 1;
-            drop(g);
-            cv.notify_all();
-            signal.remove(wake);
-            return Some(UploadSlot { node: node.to_string(), released: false });
-        }
-        g = cv.wait_timeout(g, Duration::from_millis(500)).unwrap().0;
-        waiting();
-    }
-}
 
 // ---- addresses
 
@@ -482,6 +410,12 @@ struct NInner {
     working: Mutex<HashMap<String, i64>>,
     refreshing: Mutex<HashMap<String, Arc<Pending>>>,
     saving: Mutex<()>,
+    /// the clips each node has now (by its id and address)
+    followed: Mutex<HashMap<String, Arc<Follow>>>,
+    /// when a node was last found gone with clips waiting to be sent to it
+    lost_at: Mutex<HashMap<String, std::time::Instant>>,
+    /// clips at once a job wanted of a node that could not be told: it is told when it is back
+    owed: Mutex<HashMap<String, (String, Value)>>,
 }
 
 /// createNodes({ db, log, audit, name, pollMs, onPower })
@@ -491,10 +425,7 @@ pub struct Nodes(Arc<NInner>);
 /// How often a clip that waits or moves (a slot, a busy node, the clip sent or brought back)
 /// tells the converter it is alive: its stall watch sees no progress lines meanwhile.
 const BEAT_MS: u64 = 30_000;
-/// Status polls in a row that may fail (the node busy or the link dropping for a moment)...
-const POLL_TRIES: u32 = 5;
-/// ...and for how long, before the clip counts as lost.
-const POLL_LOST_MS: i64 = 90_000;
+const BEAT: Duration = Duration::from_millis(BEAT_MS);
 
 /// "alive=1" (a line the converter reads as nothing but resets its stall watch with), at most every BEAT_MS.
 struct Beat {
@@ -523,15 +454,9 @@ struct BeatReader<R> {
 impl<R: std::io::Read> std::io::Read for BeatReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
+        uploads().moved(n as u64);
         self.beat.tick();
         Ok(n)
-    }
-}
-
-fn sleep_or_abort(ms: u64, c: &Cancel) {
-    let end = std::time::Instant::now() + Duration::from_millis(ms);
-    while std::time::Instant::now() < end && !c.aborted() {
-        std::thread::sleep(Duration::from_millis(ms.min(20)));
     }
 }
 
@@ -554,6 +479,9 @@ impl Nodes {
             working: Mutex::new(HashMap::new()),
             refreshing: Mutex::new(HashMap::new()),
             saving: Mutex::new(()),
+            followed: Mutex::new(HashMap::new()),
+            lost_at: Mutex::new(HashMap::new()),
+            owed: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -672,10 +600,6 @@ impl Nodes {
     /// refresh(node): asks the node for /node/v1/info (8 s).
     fn refresh_now(&self, node: &Value) -> Info {
         let id = node["id"].as_str().unwrap_or("").to_string();
-        let before = self.0.info.lock().unwrap().get(&id).cloned();
-        // (kept only while the node is still listed: one removed while it was asked is not
-        // brought back; a list that cannot be read keeps it, as before)
-        let still_listed = || !matches!(self.by_id(&id), Ok(None));
         let result: Result<Info, NodeError> = (|| {
             let r = request(&Nodes::target(node), info_request(8000))?;
             if r.status != 200 || !crate::ops::js::truthy(&r.json) {
@@ -733,22 +657,87 @@ impl Nodes {
             Ok(info)
         })();
         match result {
-            Ok(info) => info,
-            Err(e) => {
-                // offline: its devices as last known, so their lanes stay
-                let known = before.as_ref().and_then(|b| b.devices.clone()).or_else(|| self.by_id(&id).ok().flatten().and_then(|n| stored_devices(&n)));
-                let stopped = before.as_ref().is_some_and(|b| b.online);
-                let info = Info { at: self.now(), online: false, error: Some(e.message), name: None, encoders: json!({}), slots: None, busy: None, encoding: None, devices: known, hardware: before.map(|b| b.hardware).unwrap_or(Value::Null), cpu_fallback: false };
-                let _g = self.0.saving.lock().unwrap();
-                if still_listed() {
-                    self.0.info.lock().unwrap().insert(id.clone(), info.clone());
-                    if stopped {
-                        self.keep_powers();
+            Ok(info) => {
+                // (a job set its number while it was away)
+                let owed = self.0.owed.lock().unwrap().remove(&id);
+                match owed {
+                    Some((lane, slots)) => {
+                        let _ = self.set_job_slots(&lane, &slots);
+                        self.0.info.lock().unwrap().get(&id).cloned().unwrap_or(info)
                     }
+                    None => info,
                 }
-                info
+            }
+            Err(e) => self.note_off(node, &e),
+        }
+    }
+
+    /// The node does not answer: offline, its devices as last known, so their lanes stay.
+    fn note_off(&self, node: &Value, e: &NodeError) -> Info {
+        let id = node["id"].as_str().unwrap_or("").to_string();
+        let before = self.0.info.lock().unwrap().get(&id).cloned();
+        let listed = self.by_id(&id);
+        let known = before.as_ref().and_then(|b| b.devices.clone()).or_else(|| listed.ok().flatten().and_then(|n| stored_devices(&n)));
+        let stopped = before.as_ref().is_some_and(|b| b.online);
+        let info = Info { at: self.now(), online: false, error: Some(e.message.clone()), name: None, encoders: json!({}), slots: None, busy: None, encoding: None, devices: known, hardware: before.map(|b| b.hardware).unwrap_or(Value::Null), cpu_fallback: false };
+        let _g = self.0.saving.lock().unwrap();
+        // (kept only while the node is still listed: one removed while it was asked is not
+        // brought back; a list that cannot be read keeps it, as before)
+        if !matches!(self.by_id(&id), Ok(None)) {
+            self.0.info.lock().unwrap().insert(id, info.clone());
+            if stopped {
+                self.keep_powers();
             }
         }
+        info
+    }
+
+    /// The node is gone, with clips here waiting for it: offline from now on, and those still in
+    /// line to be sent to it need not wait any more.
+    pub(super) fn lost(&self, node: &Value, e: &NodeError) {
+        self.note_off(node, e);
+        let id = super::js_text(&node["id"]);
+        self.0.lost_at.lock().unwrap().insert(id.clone(), std::time::Instant::now());
+        uploads().wake(&id);
+        // (its other connections lead nowhere either)
+        let t = Nodes::target(node);
+        client::kept::forget(&t.host, t.port);
+    }
+
+    fn lost_since(&self, id: &str, from: std::time::Instant) -> bool {
+        self.0.lost_at.lock().unwrap().get(id).is_some_and(|t| *t >= from)
+    }
+
+    /// Whether the node is known to be off: what it said when it was last asked, for OFF_FOR_MS;
+    /// after that it is asked again, once for all the clips that want to know.
+    fn known_off(&self, node: &Value) -> bool {
+        let id = super::js_text(&node["id"]);
+        let Some((at, false)) = self.0.info.lock().unwrap().get(&id).map(|i| (i.at, i.online)) else { return false };
+        if (self.now() - at).abs() < OFF_FOR_MS {
+            return true;
+        }
+        Nodes::wait(&self.start_refresh(node), None).is_some_and(|i| !i.online)
+    }
+
+    /// The node has clips of this server's conversions: it is asked for its info (its power, for
+    /// the job's energy) as often as when its page is open.
+    pub(super) fn note_while_converting(&self, node: &Value) {
+        let id = super::js_text(&node["id"]);
+        let at = self.0.info.lock().unwrap().get(&id).map(|i| i.at).unwrap_or(0);
+        if self.now() - at >= INFO_TTL_MS && self.converting_on(&id) {
+            let _ = self.fresh(node);
+        }
+    }
+
+    /// Follows a clip the node took (one thread per node asks for all of them).
+    fn follow(&self, node: &Value, target: &Target, job: &str, device: Option<String>) -> Result<Followed, NodeError> {
+        let key = format!("{}|{}|{}", super::js_text(&node["id"]), target.host, target.port);
+        let of = self.0.followed.lock().unwrap().entry(key).or_insert_with(|| Arc::new(Follow::new(self.clone(), node.clone(), target.clone(), self.0.poll_ms))).clone();
+        of.add(job, device)
+    }
+
+    pub(super) fn tidy_followed(&self) {
+        self.0.followed.lock().unwrap().retain(|_, f| !f.idle());
     }
 
     /// A refresh in the background (one at a time per node): its result to wait for.
@@ -795,20 +784,18 @@ impl Nodes {
         g.clone()
     }
 
-    /// fresh(node): what is known, asked again after 30 s (waited for only when nothing is known).
-    fn fresh(&self, node: &Value, wait: bool) -> Option<Info> {
+    /// fresh(node): what is known, asked again after 30 s in the background; nothing known: the
+    /// answer to wait for.
+    fn fresh(&self, node: &Value) -> Result<Info, Arc<Pending>> {
         let id = node["id"].as_str().unwrap_or("");
         let known = self.0.info.lock().unwrap().get(id).cloned();
-        if let Some(k) = &known {
-            if self.now() - k.at < k.ttl_ms() {
-                return known;
+        match known {
+            Some(k) if self.now() - k.at < k.ttl_ms() => Ok(k),
+            known => {
+                let p = self.start_refresh(node);
+                known.ok_or(p)
             }
         }
-        let p = self.start_refresh(node);
-        if known.is_some() || !wait {
-            return known;
-        }
-        Nodes::wait(&p, None)
     }
 
     /// refresh(id) as nodes.js exports it: None when there is no such node (or the nodes
@@ -831,10 +818,9 @@ impl Nodes {
     /// list(), with an error when the paired nodes cannot be read (an answer never leaves them out).
     pub fn list_checked(&self) -> Result<Vec<Value>, NodeError> {
         let nodes = self.stored()?;
-        let infos: Vec<Option<Info>> = std::thread::scope(|s| {
-            let hs: Vec<_> = nodes.iter().map(|n| s.spawn(|| self.fresh(n, true))).collect();
-            hs.into_iter().map(|h| h.join().ok().flatten()).collect()
-        });
+        // (only those nothing is known of are waited for, all at the same time)
+        let infos: Vec<Result<Info, Arc<Pending>>> = nodes.iter().map(|n| self.fresh(n)).collect();
+        let infos: Vec<Option<Info>> = infos.into_iter().map(|i| i.map_or_else(|p| Nodes::wait(&p, None), Some)).collect();
         let mut out = Vec::new();
         for (node, i) in nodes.iter().zip(infos) {
             let Some(i) = i else { continue };
@@ -883,7 +869,7 @@ impl Nodes {
     pub fn power(&self) -> Vec<Value> {
         let t = self.now();
         self.known().iter().map(|node| {
-            self.fresh(node, false);
+            let _ = self.fresh(node);
             let id = super::js_text(&node["id"]);
             let online = self.0.info.lock().unwrap().get(&id).is_some_and(|i| i.online);
             let p = self.0.powers.lock().unwrap().get(&id).cloned();
@@ -905,7 +891,7 @@ impl Nodes {
     /// Each paired node's hardware as it last named it, for the heartbeat. Never waits.
     pub fn hardware(&self) -> Vec<Value> {
         self.known().iter().map(|node| {
-            self.fresh(node, false);
+            let _ = self.fresh(node);
             let id = super::js_text(&node["id"]);
             let i = self.0.info.lock().unwrap().get(&id).cloned();
             let devices = i.as_ref().and_then(|i| i.devices.clone()).or_else(|| stored_devices(node));
@@ -1063,6 +1049,8 @@ impl Nodes {
             o.insert("host".into(), json!(host));
             o.insert("port".into(), json!(port));
         })?;
+        let was = Nodes::target(&node);
+        client::kept::forget(&was.host, was.port);
         self.refresh_now(&moved);
         Ok(Some((address_text(&node), address_text(&moved))))
     }
@@ -1153,7 +1141,11 @@ impl Nodes {
             self.0.info.lock().unwrap().remove(id);
             self.0.powers.lock().unwrap().remove(id);
             self.0.working.lock().unwrap().remove(id);
+            self.0.lost_at.lock().unwrap().remove(id);
+            self.0.owed.lock().unwrap().remove(id);
         }
+        let t = Nodes::target(&node);
+        client::kept::forget(&t.host, t.port);
         Ok(Some(node))
     }
 
@@ -1232,7 +1224,6 @@ impl Nodes {
         let controller = &s.controller;
         let node_id = &s.node_id;
         let size = std::fs::metadata(&req.source).map_err(|e| NodeError::new(format!("This server could not read the clip ({}).", client::errno_name(&e)), 500, "NODE_ERROR"))?.len();
-        let not_saved = |e: &std::io::Error| NodeError::new(format!("This server could not save the clip the node sent back ({}).", client::errno_name(e)), 500, "NODE_ERROR");
         let mut settings = Map::new();
         settings.insert("codec".into(), json!(req.codec));
         settings.insert("holdFrames".into(), json!(req.hold_frames));
@@ -1254,28 +1245,46 @@ impl Nodes {
         }
         let settings = Value::Object(settings).to_string();
         let target = &s.target;
-        let wait_until = self.now() + if req.benchmark { BENCHMARK_BUSY_WAIT_MS } else { BUSY_WAIT_MS };
+        let gone = |e: String| NodeError::new(if e.is_empty() { "Could not reach the node.".into() } else { e }, 502, "NODE_UNREACHABLE");
+        if self.known_off(node) {
+            return Err(gone(String::new()));
+        }
+        let mut wait_until = self.now() + if req.benchmark { BENCHMARK_BUSY_WAIT_MS } else { BUSY_WAIT_MS };
         let mut beat = Beat::new(s);
         // why the node did not take the clip when it last said "not now"
         let mut not_now = String::new();
         let sent: Answer;
+        // (a node with fewer clips is sent one before a node with more)
+        let _there;
+        let mut silent = 0;
         loop {
             let free = match request(target, Options { cancel: Some(controller), ..info_request(10_000) }) {
-                Ok(a) => Some(a),
+                Ok(a) => a,
                 Err(e) if e.code == "CANCELLED" => return Err(e),
-                Err(_) => None,
-            };
-            // unreachable: fail over at once (only a node that answers "busy" is waited for)
-            if free.is_some() {
-                s.reached.store(true, Ordering::SeqCst);
-            }
-            let free = match free {
-                Some(f) if f.status == 200 => f,
-                other => {
-                    let e = other.map(|f| peer_text(&f.json["error"], 160)).unwrap_or_default();
-                    return Err(NodeError::new(if e.is_empty() { "Could not reach the node.".into() } else { e }, 502, "NODE_UNREACHABLE"));
+                // asked once more, for all the clips that wait for it; unreachable: fail over at
+                // once (only a node that answers "busy" is waited for)
+                Err(e) => {
+                    let again = Nodes::wait(&self.start_refresh(node), None);
+                    if !matches!(e.code, "NODE_UNREACHABLE" | "NODE_TIMEOUT") || again.is_none_or(|i| !i.online) {
+                        self.lost(node, &e);
+                        return Err(gone(String::new()));
+                    }
+                    // (it answers that and not this, time after time: no use either)
+                    silent += 1;
+                    if silent >= ASKED_IN_VAIN {
+                        return Err(gone(String::new()));
+                    }
+                    if controller.wait(Duration::from_millis(self.0.poll_ms)) {
+                        return Ok(false);
+                    }
+                    continue;
                 }
             };
+            silent = 0;
+            s.reached.store(true, Ordering::SeqCst);
+            if free.status != 200 {
+                return Err(gone(peer_text(&free.json["error"], 160)));
+            }
             if !req.benchmark {
                 self.note_power(node_id, &free.json);
             }
@@ -1296,7 +1305,22 @@ impl Nodes {
                 if controller.aborted() {
                     return Ok(false);
                 }
-                let Some(slot) = take_upload_slot_with(node_id, controller, &mut || beat.tick()) else { return Ok(false) };
+                let (from, began) = (std::time::Instant::now(), self.now());
+                let slot = match uploads().take(node_id, controller, BEAT, None, &mut || {
+                    beat.tick();
+                    !self.lost_since(node_id, from)
+                }) {
+                    Turn::Go(p) => p,
+                    Turn::GivenUp => {
+                        // (it was never sent there: not lost with it)
+                        s.reached.store(false, Ordering::SeqCst);
+                        return Err(gone(String::new()));
+                    }
+                    Turn::Aborted | Turn::Late => return Ok(false),
+                };
+                // (the line is this server's: the node was not busy meanwhile)
+                wait_until += self.now() - began;
+                let there = uploads().has(node_id);
                 let upload = Cancel::new();
                 let done = Arc::new(AtomicBool::new(false));
                 *s.upload.lock().unwrap() = Some((upload.clone(), done.clone()));
@@ -1312,14 +1336,15 @@ impl Nodes {
                     Err(e) => Err(NodeError::new(format!("This server could not read the clip ({}).", client::errno_name(&e)), 502, "NODE_UNREACHABLE")),
                     Ok(f) => {
                         let d = done.clone();
-                        let f = BeatReader { inner: f, beat: Beat::new(s) };
+                        // (as long as it was said to be, also when it has grown since)
+                        let f = BeatReader { inner: std::io::Read::take(f, size), beat: Beat::new(s) };
                         request(target, Options {
                             method: "POST", path: "/node/v1/jobs", headers, cancel: Some(&upload), timeout_ms: 60_000, deadline_ms: Some(30 * 60_000), pin: None, on_response: None,
                             body: Body::Reader { reader: Box::new(f), on_end: Some(Box::new(move || d.store(true, Ordering::SeqCst))) },
                         })
                     }
                 };
-                slot.release();
+                drop(slot);
                 *s.upload.lock().unwrap() = None;
                 let answer = match result {
                     Err(e) if e.code == "CANCELLED" => return Err(e),
@@ -1341,6 +1366,7 @@ impl Nodes {
                 match answer {
                     Ok(a) if status != 503 => {
                         sent = a;
+                        _there = there;
                         break;
                     }
                     Err(e) if self.now() >= wait_until => return Err(e),
@@ -1353,8 +1379,7 @@ impl Nodes {
             if self.now() >= wait_until {
                 return Err(NodeError::new(if not_now.is_empty() { "All of the node's slots stayed busy.".into() } else { not_now }, 503, "NODE_BUSY"));
             }
-            sleep_or_abort(BUSY_POLL_MS, controller);
-            if controller.aborted() {
+            if controller.wait(Duration::from_millis(BUSY_POLL_MS)) {
                 return Ok(false);
             }
             beat.tick();
@@ -1371,46 +1396,36 @@ impl Nodes {
         }
         let mut last_out: i64 = -1;
         let mut encoder: Option<String> = None;
-        let mut fails: u32 = 0;
-        let mut last_ok = self.now();
         let queued_since = self.now();
         let job_path = format!("/node/v1/jobs/{job_id}");
+        let followed = self.follow(node, target, &job_id, on_device)?;
+        let clip = &followed.clip;
+        let woken = {
+            let clip = clip.clone();
+            controller.on_abort(move || clip.wake())
+        };
+        let mut waits = false;
         loop {
-            sleep_or_abort(self.0.poll_ms, controller);
+            // what the node says of it (follow.rs asks, and tries again a few times before the
+            // clip counts as lost; a clear answer counts at once)
+            let st = clip.next(controller, BEAT);
             if controller.aborted() {
                 return Ok(false);
             }
-            // its power at the usual info cadence while it converts (the job's energy)
-            if !req.benchmark {
-                let at = self.0.info.lock().unwrap().get(node_id).map(|i| i.at).unwrap_or(0);
-                if self.now() - at >= INFO_TTL_MS {
-                    self.fresh(node, false);
-                }
-            }
-            // a poll that fails for a moment (the link, or a node busy encoding) is tried again
-            // a few times before the clip counts as lost; a clear answer counts at once
-            let st = match request(target, Options { cancel: Some(controller), ..Options::get(&job_path, 15_000) }) {
-                Ok(a) if !matches!(a.status, 502..=504) => a,
-                Err(e) if e.code == "CANCELLED" || controller.aborted() => return Err(e),
-                Err(e) if !matches!(e.code, "NODE_UNREACHABLE" | "NODE_TIMEOUT") => return Err(e),
-                failed => {
-                    fails += 1;
-                    if fails >= POLL_TRIES || self.now() - last_ok > POLL_LOST_MS {
-                        return match failed {
-                            Err(e) => Err(e),
-                            Ok(a) => {
-                                let e = peer_text(&a.json["error"], 160);
-                                Err(NodeError::new(if e.is_empty() { format!("The node lost the clip ({}).", a.status) } else { e }, 502, "NODE_ERROR"))
-                            }
-                        };
-                    }
-                    beat.tick();
-                    sleep_or_abort(1000 * u64::from(fails), controller);
-                    continue;
-                }
+            let too_long = || {
+                let moved_at = self.0.last_moved.lock().unwrap().get(node_id).copied().unwrap_or(0);
+                self.now() - queued_since.max(moved_at) > QUEUE_WAIT_MS
             };
-            fails = 0;
-            last_ok = self.now();
+            let waited = || NodeError::new("The node stopped converting the clips waiting on it.", 503, if req.benchmark { "NODE_BUSY" } else { "NODE_WAITED" });
+            let Some(st) = st else {
+                // (nothing new: it still waits, or the node is asked again)
+                if waits && too_long() {
+                    return Err(waited());
+                }
+                beat.tick();
+                continue;
+            };
+            let st = st?;
             if st.status != 200 || !crate::ops::js::truthy(&st.json) {
                 let e = peer_text(&st.json["error"], 160);
                 return Err(NodeError::new(if e.is_empty() { format!("The node lost the clip ({}).", st.status) } else { e }, 502, "NODE_ERROR"));
@@ -1441,10 +1456,10 @@ impl Nodes {
                 lines.push(format!("progress={}", if state == "done" { "end" } else { "continue" }));
                 s.emit(format!("{}\n", lines.join("\n")));
             }
-            if state == "queued" {
-                let moved_at = self.0.last_moved.lock().unwrap().get(node_id).copied().unwrap_or(0);
-                if self.now() - queued_since.max(moved_at) > QUEUE_WAIT_MS {
-                    return Err(NodeError::new("The node stopped converting the clips waiting on it.", 503, if req.benchmark { "NODE_BUSY" } else { "NODE_WAITED" }));
+            waits = state == "queued";
+            if waits {
+                if too_long() {
+                    return Err(waited());
                 }
                 s.emit("queued=1\n".into());
                 continue;
@@ -1458,12 +1473,52 @@ impl Nodes {
                 break;
             }
         }
-        // the encoded file, written new (never over an existing file)
+        controller.remove(woken);
+        // the encoded file, brought back in its turn. One that did not arrive is asked for again
+        // while the node is there: it still has it
+        let mut again = DOWNLOAD_AGAIN_MS.iter();
+        let got = loop {
+            let place = match downloads().take(node_id, controller, BEAT, Some(DOWNLOAD_WAIT), &mut || {
+                beat.tick();
+                clip.lost().is_none()
+            }) {
+                Turn::Go(p) => Some(p),
+                Turn::Late => None,
+                Turn::Aborted => return Ok(false),
+                Turn::GivenUp => return Err(clip.lost().unwrap_or_else(|| gone(String::new()))),
+            };
+            let got = self.bring_back(s, req, size, &job_path);
+            drop(place);
+            let failed = match &got {
+                Ok(a) => matches!(a.status, 502..=504),
+                Err(e) => matches!(e.code, "NODE_UNREACHABLE" | "NODE_TIMEOUT"),
+            };
+            match again.next() {
+                Some(ms) if failed && clip.lost().is_none() => {
+                    if controller.wait(Duration::from_millis(*ms)) {
+                        return Ok(false);
+                    }
+                }
+                _ => break got?,
+            }
+        };
+        // anything but the file (the job gone, stopped or not done there): not encoded
+        if got.status != 200 || got.value.is_none() {
+            let e = peer_text(&got.json["error"], 160);
+            return Err(NodeError::new(if e.is_empty() { format!("The node did not send the encoded file ({}).", got.status) } else { e }, 502, "NODE_ERROR"));
+        }
+        Ok(true)
+    }
+
+    /// Fetches the encoded file into the target, written new (never over an existing file); what
+    /// did not arrive whole is removed.
+    fn bring_back(&self, s: &Arc<EncodeShared>, req: &EncodeRequest, size: u64, job_path: &str) -> Result<Answer, NodeError> {
+        let not_saved = |e: &std::io::Error| NodeError::new(format!("This server could not save the clip the node sent back ({}).", client::errno_name(e)), 500, "NODE_ERROR");
         let out_path = req.target.clone();
         let mut beat = Beat::new(s);
-        let watch = controller.clone();
-        let got = request(target, Options {
-            cancel: Some(controller), deadline_ms: Some(30 * 60_000),
+        let watch = s.controller.clone();
+        request(&s.target, Options {
+            cancel: Some(&s.controller), deadline_ms: Some(30 * 60_000),
             on_response: Some(Box::new(move |head, body| {
                 let expected = head.header("content-length").and_then(|v| v.parse::<u64>().ok());
                 // a node cannot fill this server's disk: never past twice the original
@@ -1490,6 +1545,7 @@ impl Nodes {
                             break;
                         }
                         written += n as u64;
+                        downloads().moved(n as u64);
                         if written > limit {
                             return Err(large());
                         }
@@ -1512,13 +1568,7 @@ impl Nodes {
                 result
             })),
             ..Options::get(&format!("{job_path}/output"), 60_000)
-        })?;
-        // anything but the file (the job gone, stopped or not done there): not encoded
-        if got.status != 200 || got.value.is_none() {
-            let e = peer_text(&got.json["error"], 160);
-            return Err(NodeError::new(if e.is_empty() { format!("The node did not send the encoded file ({}).", got.status) } else { e }, 502, "NODE_ERROR"));
-        }
-        Ok(true)
+        })
     }
 
     /// Sets how many clips the node converts at once: a number (its default
@@ -1551,12 +1601,25 @@ impl Nodes {
             let e = peer_text(&r.json["error"], 160);
             return Err(NodeError::new(if e.is_empty() { format!("The node refused ({}).", r.status) } else { e }, 502, "NODE_ERROR"));
         }
+        self.0.owed.lock().unwrap().remove(&super::js_text(&node["id"]));
         self.refresh_now(&node);
         Ok(self.0.info.lock().unwrap().get(&super::js_text(&node["id"])).cloned())
     }
 }
 
 impl Nodes {
+    /// set_slots for a job that starts or changes: a node known to be off is not asked (the job
+    /// does not wait for it), and one that could not be told is told once it answers again.
+    pub fn set_job_slots(&self, id: &str, slots: &Value) -> Result<(), NodeError> {
+        let nid = Nodes::node_id_of(id);
+        let off = self.0.info.lock().unwrap().get(&nid).is_some_and(|i| !i.online);
+        let r = if off { Err(NodeError::new("Could not reach the node.", 502, "NODE_UNREACHABLE")) } else { self.set_slots(id, slots).map(|_| ()) };
+        if r.as_ref().is_err_and(|e| matches!(e.code, "NODE_UNREACHABLE" | "NODE_TIMEOUT")) {
+            self.0.owed.lock().unwrap().insert(nid, (id.to_string(), slots.clone()));
+        }
+        r
+    }
+
     /// set_slots by the owner (the benchmark's "Use N at once"): remembered with its time, for
     /// the pages' own rows. The lane ids that mean that device: its own, and the whole node's for
     /// its default one.

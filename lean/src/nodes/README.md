@@ -2,14 +2,17 @@
 
 Port of `server/nodes.js` (main side), `server/nodeWorker.js` (worker side),
 `server/nodeBenchmark.js`, `src/main/converter/pictureCheck.js`, the 12
-`/api/nodes*` routes and the 7 `/node/v1/*` routes of `server/index.js`.
+`/api/nodes*` routes and the 7 `/node/v1/*` routes of `server/index.js`; one
+`/node/v1/*` route (`GET /node/v1/jobs`) is new here.
 Blocking code (threads), like the converter: call it from `spawn_blocking`.
 
 | File | Node source |
 | --- | --- |
-| `client.rs` | connectPinned, request (TLS 1.2+, ALPN http/1.1, idle timeout, deadline, cancel, 64 KiB answers) |
+| `client.rs` | connectPinned, request (TLS 1.2+, ALPN http/1.1, idle timeout, deadline, cancel, 64 KiB answers); connections kept between requests (`kept`) |
+| `follow.rs` | new: one thread per node asks how all of its clips are doing, and finds out for all of them that it is gone |
+| `transfers.rs` | takeUploadSlot; the limit over all nodes, and the same for downloads |
 | `pin.rs` | pinMatches, the authority kept at pairing (X509 checkIssued + signature + validity) |
-| `main_side.rs` | createNodes: list, overview, power, hardware, add, rename, setCars, forgetCar, setTrusted, trusted, carLists, remove, encode, setSlots, refresh, takeUploadSlot |
+| `main_side.rs` | createNodes: list, overview, power, hardware, add, rename, setCars, forgetCar, setTrusted, trusted, carLists, remove, encode, setSlots, refresh |
 | `worker.rs` | createNodeWorker: settings, status, setEnabled, startPairing, cancelPairing, revoke, handle, attempts, devices, the sweeper |
 | `benchmark.rs` | createNodeBenchmark, pickSamples, suggest |
 | `picture.rs` | judgeFrames, comparePictures, ffmpegDecoder |
@@ -53,6 +56,17 @@ and `nodeWorker`, same JSON as Node), `audit`, `log` (scope `nodes`),
 `vehicles` (ids and `studioRoot`), `data_path`, ffmpeg/ffprobe paths,
 `runtime` (the converter's `WorkerRuntime`).
 
+## Between versions
+
+A main asks `GET /node/v1/jobs` with the clips' ids in `X-Node-Jobs` (a comma
+between) and gets `{ "jobs": [...] }`, each as `GET /node/v1/jobs/:id` answers
+it; one left out is not there. Being named counts as being asked for: the node
+keeps such a clip, also a finished one. A node from before this answers 404: the
+main then asks clip by clip, seldom for those that wait behind others, and tries
+the request again after 10 minutes. An older main never sends it. Connections
+stay open between requests (HTTP/1.1; core closes one that is silent for 2
+minutes, the main after 45 seconds), which every version allows.
+
 ## The converter's side
 
 - `WorkerRuntime` (`ctx.rs`): selectEncoder, cpuEncoder, localDevices,
@@ -66,5 +80,5 @@ and `nodeWorker`, same JSON as Node), `audit`, `log` (scope `nodes`),
   `Close { code, signal }`; `kill("SIGTERM")`), `trusted(device)`,
   `set_slots(device, n | { lane: n })`, `priorities()`. jobService uses
   them as Node does: a node lane's clip is encoded there, then telemetry,
-  verify and save happen here; a failed encode goes to this server's own
-  GPU first; `picture::compare_pictures` runs on it unless `trusted`.
+  verify and save happen here; the clips of a node that is lost go back to the
+  queue for another node; a failed encode goes to this server's own GPU first; `picture::compare_pictures` runs on it unless `trusted`.

@@ -419,6 +419,7 @@ mod tests {
         assert_eq!(r.status(), 503);
         assert_eq!(r.headers().get("retry-after").unwrap(), "5");
         assert_eq!(ask(call("GET", "/node/v1/info", Some(TOKEN), Body::empty())).await.status(), 200);
+        assert_eq!(ask(call("GET", "/node/v1/jobs", Some(TOKEN), Body::empty())).await.status(), 200);
         // a paired main's small request is read whole, and its place given back each time
         assert_eq!(ask(call("POST", "/node/v1/slots", Some(TOKEN), Body::from(r#"{"slots":2}"#))).await.status(), 200);
         assert_eq!(ask(call("POST", "/node/v1/slots", Some(TOKEN), Body::from(vec![b' '; 10_000]))).await.status(), 413);

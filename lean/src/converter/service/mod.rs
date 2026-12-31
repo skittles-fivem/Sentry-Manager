@@ -841,6 +841,11 @@ pub struct RtState {
     pub node_waits: usize,
     /// nodes that count as removed: their other clips do not wait for them again
     pub gone_nodes: std::collections::HashSet<String>,
+    /// nodes that just gave a clip back because they are gone, and when (the device list may
+    /// still show them for a moment)
+    pub nodes_left: HashMap<String, Instant>,
+    /// how often a clip's node was lost with it
+    pub node_losses: HashMap<String, u32>,
     /// a save beside an original was refused (no write access) in this run
     pub writes_refused: bool,
     /// saves of the job file that changed only its lanes or its number at once
@@ -912,6 +917,8 @@ impl Runtime {
                 memory_waits: 0,
                 node_waits: 0,
                 gone_nodes: Default::default(),
+                nodes_left: HashMap::new(),
+                node_losses: HashMap::new(),
                 writes_refused: false,
                 config_saves: 0,
                 recovery_try: 0,

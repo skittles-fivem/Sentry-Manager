@@ -1820,7 +1820,6 @@ impl Service {
             selected = self.local_encoder(&codec, cpu_only)?;
         }
         let mut used_cpu_fallback = !selected.hardware;
-        let mut node_losses = 0u32;
         let mut check: Option<CheckSlot> = None;
         let zero_copy = hold_frames == 0 && drop_frames.is_empty();
         let mut tiers = if seen { vec![] } else { self.encode_decode_tiers(&selected, zero_copy) };
@@ -1925,14 +1924,26 @@ impl Service {
                 // (or it only waited there, for long: the same, but the node is not away)
                 let waited = code == "node-waited";
                 if let Some(l) = lane.filter(|_| selected.remote && (code == "node-unreachable" || code == "node-lost" || waited)) {
-                    if code != "node-unreachable" {
-                        node_losses += 1;
+                    let losses = {
+                        let mut s = rt.lock();
+                        s.nodes_left.insert(contracts::node_key_of(&l.id).unwrap_or(&l.id).to_string(), Instant::now());
+                        let n = s.node_losses.entry(id.clone()).or_insert(0);
+                        *n += u32::from(code != "node-unreachable");
+                        *n
+                    };
+                    // another node of the job can take it: back to the queue, whether or not this
+                    // server converts too. (Counted for the clip: one that brings nodes down
+                    // does not go round them all)
+                    if losses <= NODE_LOST_RETRIES && self.another_node_converts(rt, l) {
+                        return Err(service_error("NODE_WITHDRAWN"));
                     }
-                    if node_losses <= NODE_LOST_RETRIES && rt.lock().own_lanes_off() {
+                    if losses <= NODE_LOST_RETRIES && rt.lock().own_lanes_off() {
                         self.wait_for_node(rt, l, &mut node_delay, !waited)?;
                         tier_retry = true;
                         continue;
                     }
+                    // (Retry failed begins again)
+                    rt.lock().node_losses.remove(&id);
                 }
                 // the same GPU encoder with a slower decode before giving up on it
                 if let Some(t) = used_tier {
@@ -2790,6 +2801,9 @@ pub const NODE_FALLBACK_AT_ONCE: usize = 2;
 pub const NODE_CHECK_EXTRA: usize = 2;
 /// times a node that answered may be lost with the same clip before the clip fails
 const NODE_LOST_RETRIES: u32 = 3;
+/// A node that gave a clip back for being gone takes no other for this long, whatever the device
+/// list says (it is up to DEVICE_LIST_TTL_MS old)
+const NODE_LEFT_FOR: Duration = Duration::from_millis(super::super::devices::DEVICE_LIST_TTL_MS + 1_000);
 /// look-ups in a row that do not list a node at all before it counts as removed
 const NODE_GONE_LOOKS: u32 = 5;
 
@@ -2843,24 +2857,28 @@ impl Service {
         result
     }
 
-    /// With every device of this server set to Off: this lane's node is away (or removed), and
-    /// another node of the job is there and has an encoder for it.
+    /// This lane's node is away (or removed), and another node of the job is there and has an
+    /// encoder for it.
     fn another_node_converts(&self, rt: &Runtime, lane: &lanes::Lane) -> bool {
         if !lane.id.starts_with("node:") {
             return false;
         }
+        let Some(find) = self.0.o.resolve_device.as_ref() else { return false };
+        let key = |id: &str| contracts::node_key_of(id).unwrap_or(id).to_string();
+        let own = key(&lane.id);
+        let left = |s: &RtState, node: &str| s.nodes_left.get(node).is_some_and(|t| t.elapsed() < NODE_LEFT_FOR);
+        let there = |id: &str| find(id).filter(|d| d["online"] != json!(false));
+        // (asked for every clip, and nearly always so: the others are looked at only when it is not)
+        if !left(&rt.lock(), &own) && there(&lane.id).is_some() {
+            return false;
+        }
         let (others, codec) = {
             let s = rt.lock();
-            if !s.own_lanes_off() {
-                return false;
-            }
-            let others: Vec<String> = s.lane_plan.iter().flat_map(|p| p.limits.iter()).filter(|(id, n)| **n > 0 && **id != lane.id).map(|(id, _)| id.clone()).collect();
+            let others: Vec<String> = s.lane_plan.iter().flat_map(|p| p.limits.iter()).filter(|(id, n)| **n > 0 && id.starts_with("node:") && key(id) != own && !left(&s, &key(id))).map(|(id, _)| id.clone()).collect();
             (others, s.manifest.config()["codec"].as_str().unwrap_or("h265").to_string())
         };
-        let Some(find) = self.0.o.resolve_device.as_ref().filter(|_| !others.is_empty()) else { return false };
-        let there = |id: &str| find(id).filter(|d| d["online"] != json!(false));
         let encodes = |d: &Value| ["encoders", "cpuFallback"].iter().any(|k| d[*k][codec.as_str()].as_str().is_some_and(|e| !e.is_empty()));
-        there(&lane.id).is_none() && others.iter().any(|id| there(id).is_some_and(|d| encodes(&d)))
+        others.iter().any(|id| there(id).is_some_and(|d| encodes(&d)))
     }
 
     /// localEncoder(codec, cpuOnly): this server's own encoder, never a node
