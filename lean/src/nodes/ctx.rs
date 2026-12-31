@@ -23,6 +23,14 @@ pub struct Vehicle {
     pub studio_root: Option<PathBuf>,
 }
 
+/// A clip as the footage list has it; None: not known of it.
+#[derive(Debug, Clone)]
+pub struct ListedClip {
+    pub path: PathBuf,
+    pub size: Option<u64>,
+    pub codec: Option<&'static str>,
+}
+
 pub trait NodesCtx: Send + Sync {
     /// db.get(key) from manager.db's settings (`nodes`, `nodeWorker`); None when unset, an
     /// error when it cannot be read.
@@ -67,6 +75,11 @@ pub trait NodesCtx: Send + Sync {
     /// vehicles.list() with each one's TeslaCam folder.
     fn vehicles(&self) -> Vec<Vehicle> {
         Vec::new()
+    }
+    /// A vehicle's clips as the footage list has them, with the codec it read of each; None when it
+    /// has not been read yet.
+    fn listed_clips(&self, _vehicle: &str) -> Option<Vec<ListedClip>> {
+        None
     }
     fn data_path(&self) -> PathBuf;
     fn ffmpeg_path(&self) -> String {

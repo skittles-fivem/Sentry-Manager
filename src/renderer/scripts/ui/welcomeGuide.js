@@ -4,6 +4,7 @@
  */
 
 import { getCurrentLanguage, setLanguage, getAvailableLanguages, onLanguageChange, translatePage } from '../lib/i18n.js';
+import { clickedAway } from '../lib/clickAway.js';
 
 const $ = id => document.getElementById(id);
 
@@ -224,7 +225,7 @@ export function initWelcomeGuide() {
     // Click outside to close (only on backdrop)
     if (modal) {
         modal.onclick = (e) => {
-            if (e.target === modal) {
+            if (clickedAway(e, modal)) {
                 closeWelcomeGuide(false);
             }
         };

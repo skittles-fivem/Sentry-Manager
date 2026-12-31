@@ -20,6 +20,7 @@ import {
 } from './overlayPreviews.js';
 import { initExportBridge, runAdvancedExport } from './exportBridge.js';
 import { createLifecycleSession } from '../../../../shared/asyncLifecycle.mjs';
+import { clickedAway } from '../../lib/clickAway.js';
 
 let deps = null;
 let modalEl = null;
@@ -83,7 +84,7 @@ export function initAdvancedEditor(injected) {
         // Collapsible section toggling lives in openAdvancedEditor() (matches the
         // simple modal's pattern exactly), so we don't intercept any other clicks here.
         modalEl.addEventListener('click', (e) => {
-            if (e.target === modalEl) closeAdvancedEditor();
+            if (clickedAway(e, modalEl)) closeAdvancedEditor();
         });
     }
 

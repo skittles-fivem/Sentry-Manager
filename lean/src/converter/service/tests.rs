@@ -1633,3 +1633,84 @@ fn failed_clips_are_retried_in_a_job_taken_up_after_a_restart() {
         fs::remove_dir_all(&base).unwrap();
     }
 }
+
+/// Two frames at one time in a clip that also lost frames, so that the frame numbers go back and the
+/// model of the decoder is not sure of it: the decoder itself says which frames it shows, and the
+/// clip is converted with every shown frame at its own time.
+#[test]
+fn a_clip_the_model_is_not_sure_of_is_converted_as_the_decoder_shows_it() {
+    use super::super::{frame_num, testutil, timeline};
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    let good = fs::read(&fixtures().clip).unwrap();
+    let nums = testutil::frame_nums(&good);
+    let n = nums.len();
+    // from sample k on the numbers are some lower than they were: frames were lost across the wrap
+    let k = (2..n - 4).rev().find(|&k| (k..n - 1).all(|j| nums[j + 1] == nums[j] + 1) && nums[k] >= 6).unwrap();
+    let odd = testutil::with_frame_nums(&good, &(k..n).map(|j| (j, nums[j] - 4)).collect::<Vec<_>>());
+    // the frames the decoder shows of it: the ones it skips begin at `from`
+    let dir = testutil::tempdir().unwrap();
+    let file = dir.path().join("odd.mp4");
+    fs::write(&file, &odd).unwrap();
+    let out = std::process::Command::new("ffprobe").args(["-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pkt_pos", "-of", "csv=p=0"]).arg(&file).output().unwrap();
+    let (offsets, real) = timeline::sample_offsets(&odd).unwrap();
+    let skipped = super::tools::not_shown(&offsets, real, &String::from_utf8_lossy(&out.stdout)).unwrap();
+    let from = skipped[0];
+    assert!(skipped.contains(&(from + 1)), "{skipped:?}");
+    let mut seen_some = false;
+    for (name, bytes, zero) in [("elsewhere", &odd, 1), ("there", &odd, k), ("after", &odd, k + 2), ("on the screen", &odd, from - 1)] {
+        let clip = testutil::with_zero_length(bytes, &[zero]);
+        assert_eq!(timeline::extract(&clip).unwrap().undecodable.reason.as_deref(), Some("frame-num"), "{name}: the model is not sure");
+        let base = make_base("odd-timing", 1);
+        let at = base.join("footage").join(EVENT).join(clip_name(0));
+        fs::write(&at, &clip).unwrap();
+        fs::File::options().write(true).open(&at).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+        // what the decoder shows, asked in another way: its pictures by their contents
+        let out = std::process::Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&at).args(["-map", "0:v:0", "-fps_mode", "passthrough", "-f", "framemd5", "-"]).output().unwrap();
+        let shown = String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.starts_with('#')).count();
+        let c = open(&base, "ffmpeg", "ffprobe", None);
+        c.start().unwrap();
+        let id = c.service.start(&config(&base, "replace", "direct", 1)).unwrap();
+        let job = c.service.when_idle(&id).unwrap();
+        c.shutdown();
+        let item = &job["items"][0];
+        // its last frame before the skipped ones lasts no time, and stays on the screen for all of
+        // theirs: left out it would be lost, so the original is kept
+        if zero == from - 1 {
+            assert_eq!((item["state"].as_str(), item["resultCode"].as_str()), (Some("skipped"), Some("source-timing-unsupported")), "{name}: {item}");
+            assert_eq!(fs::read(&at).unwrap(), clip);
+            fs::remove_dir_all(&base).unwrap();
+            continue;
+        }
+        assert_eq!((item["state"].as_str(), item["resultCode"].as_str()), (Some("completed"), Some("converted")), "{name}: {item}");
+        let probe = std::process::Command::new("ffprobe").args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts", "-of", "csv=p=0"]).arg(&at).output().unwrap();
+        let made: Vec<i64> = String::from_utf8_lossy(&probe.stdout).lines().filter_map(|l| l.trim_end_matches(',').parse().ok()).collect();
+        // (one of the shown frames may be the one that lasts no time)
+        assert!(made.len() == shown || made.len() + 1 == shown, "{name}: {} frames of {shown} shown, of {n}", made.len());
+        assert!(made.windows(2).all(|w| w[1] > w[0]), "{name}: each at a time of its own");
+        seen_some |= shown < n;
+        assert!(leftovers(&base).is_empty());
+        fs::remove_dir_all(&base).unwrap();
+    }
+    assert!(seen_some, "the decoder skips frames of it");
+    // more skipped than that: the original is kept
+    let clip = testutil::with_zero_length(&odd, &[1]);
+    let many: Vec<usize> = (2..2 + frame_num::MAX_SEEN_SKIPPED + 1).collect();
+    assert_eq!(timeline::extract_seen(&clip, Some(&many)).unwrap().undecodable.frames, None);
+    assert_eq!(timeline::extract_seen(&clip, Some(&[4, 3])).unwrap().undecodable.frames, None, "not a list the decoder can give");
+}
+
+#[test]
+fn what_the_decoder_shows_is_read_only_when_it_adds_up() {
+    use super::tools::not_shown;
+    let at = [100, 200, 300, 400, 500];
+    assert_eq!(not_shown(&at, 5, "100\n200\n400,\n500\n"), Some(vec![2]));
+    assert_eq!(not_shown(&at, 5, "200\n300\n400\n500\n"), Some(vec![]), "the ones before the first shown are the lead-in's");
+    assert_eq!(not_shown(&at, 4, "100\n200\n300\n400\n"), Some(vec![]), "the last one, of no time, is not the clip's");
+    assert_eq!(not_shown(&at, 5, "100\n200\n300\n"), Some(vec![3, 4]));
+    for bad in ["", "100\n300\n200\n", "100\n100\n", "100\n250\n", "100\nN/A\n"] {
+        assert_eq!(not_shown(&at, 5, bad), None, "{bad:?}");
+    }
+}

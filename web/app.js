@@ -2308,7 +2308,7 @@
         <td class="words"><b>${esc(n.name)}</b><br><span class="muted small mono">${esc(n.address)}</span></td>
         <td>${n.online ? '<span class="chip green"><span class="dot ok"></span>Online</span>' : `<span class="chip red"><span class="dot bad"></span>Offline</span><br><span class="muted small words">${esc(n.error || '')}</span>`}</td>
         <td class="small">${nodeEncoders(n)}</td>
-        <td class="small">${n.online && n.slots ? (n.encoding === null ? `${n.busy ?? 0} of ${n.slots} busy` : `${n.encoding} of ${n.slots} converting${n.busy > n.encoding ? ` · ${n.busy - n.encoding} waiting` : ''}`) : '—'}</td>
+        <td class="small">${benches[n.id]?.state === 'running' ? 'a benchmark is running' : n.online && n.slots ? (n.encoding === null ? `${n.busy ?? 0} of ${n.slots} busy` : `${n.encoding} of ${n.slots} converting${n.busy > n.encoding ? ` · ${n.busy - n.encoding} waiting` : ''}`) : '—'}</td>
         <td class="actions">${n.online && !benches[n.id] ? `<button class="btn sm" data-bench-start="${esc(n.id)}" data-codec="h265"${benchRunning ? ' disabled' : ''}>Benchmark</button>${n.encoders?.av1 ? `<button class="btn sm" data-bench-start="${esc(n.id)}" data-codec="av1"${benchRunning ? ' disabled' : ''}>Benchmark AV1</button>` : ''}` : ''}<button class="btn sm" data-rename-node="${esc(n.id)}">Rename</button><button class="btn sm" data-address-node="${esc(n.id)}">Change address</button><button class="btn sm" data-remove-node="${esc(n.id)}">Remove</button></td></tr>${carsPanel(n)}${trustPanel(n)}${benchPanel(n)}`).join('');
     const pairing = worker.pairing;
     const mins = pairing ? Math.max(1, Math.round((pairing.expiresAt - Date.now()) / 60000)) : 0;
@@ -3197,7 +3197,13 @@
       <div class="form-actions wn-foot"><button class="btn solid" type="button">Close</button></div>`;
     dlg.querySelectorAll('.wn-x, .wn-foot .btn').forEach((b) => { b.onclick = () => dlg.close(); });
     // a click on the dimmed page around it closes it too
-    dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
+    // (not one that ends text selected from inside it: web/clickAway.js)
+    let from = null;
+    dlg.addEventListener('pointerdown', (e) => { from = e.target; }, true);
+    dlg.addEventListener('click', (e) => {
+      if (e.target === dlg && (!from || from === dlg)) dlg.close();
+      from = null;
+    });
     // Tab goes round inside it, never out to the browser's bar
     dlg.addEventListener('keydown', (e) => {
       if (e.key !== 'Tab') return;

@@ -185,40 +185,46 @@ impl Converter {
             so.remote_nodes = Some(n.clone());
             let n2 = n.clone();
             so.set_node_slots = Some(Arc::new(move |id: &str, slots: &Value| n2.set_slots(id, slots)));
-            // the pictures of a node's encode, decoded on this server's GPU when it has one
+        }
+        // whether an encode shows the original's pictures: a node's, decoded on this server's GPU when it has
+        // one; and that of a clip whose shown frames were seen of the CPU's decoder, with that decoder
+        let compare = |gpu: bool| -> super::service::ComparePicture {
             let planner2 = planner_for_pictures.clone();
             let ffmpeg = o.ffmpeg.clone();
-            let gpu = o.gpu_decode;
-            so.compare_picture = Some(Arc::new(move |source: &str, candidate: &str, cancel: &Arc<AtomicBool>, duration: Option<f64>| {
-                let accel: Option<Arc<dyn Fn() -> Option<Vec<String>> + Send + Sync>> = if gpu {
-                    let p = planner2.clone();
-                    Some(Arc::new(move || {
-                        let e = p.select("h265", true).ok().flatten().filter(|e| e.hardware)?;
-                        let dev = e.device.as_ref().filter(|d| d.kind != "cpu");
-                        super::planner::decode_accel_args(&e.codec, "linux", None, false, dev).ok().flatten()
-                    }))
-                } else {
-                    None
-                };
-                let decode = crate::nodes::picture::ffmpeg_decoder(crate::nodes::picture::ffmpeg_runner(ffmpeg.clone(), std::time::Duration::from_secs(30 * 60)), accel);
-                let signal = crate::nodes::cancel::Cancel::new();
-                let (c2, s2, done) = (cancel.clone(), signal.clone(), Arc::new(AtomicBool::new(false)));
-                let d2 = done.clone();
-                std::thread::spawn(move || {
-                    while !d2.load(Ordering::SeqCst) {
-                        if c2.load(Ordering::SeqCst) {
-                            s2.abort();
-                            return;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                    }
-                });
-                // fresh secure randomness for each window, drawn now that the node's output is back
-                let mut random = crate::nodes::picture::unpredictable_fraction;
-                let r = crate::nodes::picture::compare_pictures(Path::new(source), Path::new(candidate), &signal, &decode, duration, &mut random);
-                done.store(true, Ordering::SeqCst);
-                r
-            }));
+            Arc::new(move |source: &str, candidate: &str, cancel: &Arc<AtomicBool>, duration: Option<f64>| {
+    let accel: Option<Arc<dyn Fn() -> Option<Vec<String>> + Send + Sync>> = if gpu {
+        let p = planner2.clone();
+        Some(Arc::new(move || {
+            let e = p.select("h265", true).ok().flatten().filter(|e| e.hardware)?;
+            let dev = e.device.as_ref().filter(|d| d.kind != "cpu");
+            super::planner::decode_accel_args(&e.codec, "linux", None, false, dev).ok().flatten()
+        }))
+    } else {
+        None
+    };
+    let decode = crate::nodes::picture::ffmpeg_decoder(crate::nodes::picture::ffmpeg_runner(ffmpeg.clone(), std::time::Duration::from_secs(30 * 60)), accel);
+    let signal = crate::nodes::cancel::Cancel::new();
+    let (c2, s2, done) = (cancel.clone(), signal.clone(), Arc::new(AtomicBool::new(false)));
+    let d2 = done.clone();
+    std::thread::spawn(move || {
+        while !d2.load(Ordering::SeqCst) {
+            if c2.load(Ordering::SeqCst) {
+                s2.abort();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    });
+    // fresh secure randomness for each window, drawn now that the node's output is back
+    let mut random = crate::nodes::picture::unpredictable_fraction;
+    let r = crate::nodes::picture::compare_pictures(Path::new(source), Path::new(candidate), &signal, &decode, duration, &mut random);
+    done.store(true, Ordering::SeqCst);
+    r
+})
+        };
+        so.compare_picture_cpu = Some(compare(false));
+        if o.nodes.is_some() {
+            so.compare_picture = Some(compare(o.gpu_decode));
         }
         // skipDiscovered: clips an earlier automatic run handled, and clips the host holds back
         let hold = o.hold_discovered.clone();

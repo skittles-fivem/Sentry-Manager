@@ -54,7 +54,7 @@ export async function render(ctx) {
       ${n.online ? chip('Online', 'good') : chip('Offline', 'bad')}</div>
     ${n.online ? '' : `<p class="small" style="color:var(--bad);margin-top:6px">${esc(n.error || 'It isn’t answering.')}</p>`}
     <div class="stat-row" style="margin-top:12px">
-      <div class="stat"><span>Converting</span><b>${n.online && n.slots ? (n.encoding === null || n.encoding === undefined ? `${n.busy ?? 0} of ${n.slots}` : `${n.encoding} of ${n.slots}`) : '—'}</b></div>
+      <div class="stat"><span>Converting</span><b>${benches[n.id]?.state === 'running' ? 'speed test' : n.online && n.slots ? (n.encoding === null || n.encoding === undefined ? `${n.busy ?? 0} of ${n.slots}` : `${n.encoding} of ${n.slots}`) : '—'}</b></div>
       ${n.online && n.busy > (n.encoding ?? n.busy) ? `<div class="stat"><span>Waiting</span><b>${n.busy - n.encoding}</b></div>` : ''}
     </div>
     <label class="check" style="margin-top:14px"><input type="checkbox" data-trust="${esc(n.id)}"${n.trusted ? ' checked' : ''}> <span><b>Trusted</b> <span class="muted small">${n.trusted ? 'Its results replace originals without the extra picture check (length, frames and driving data are still checked).' : 'Its results get an extra picture check here. Only trust a computer of your own.'}</span></span></label>

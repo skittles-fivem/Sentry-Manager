@@ -9,6 +9,7 @@ import { t } from '../lib/i18n.js';
 import { notify } from '../ui/notifications.js';
 import { collectionUsesFolder } from '../../../shared/dashcamCollections.mjs';
 import { inRecordedOrder } from './teslaCamIndex.js';
+import { clickedAway } from '../lib/clickAway.js';
 
 // Dependencies injected at init
 let getState = null;
@@ -406,7 +407,7 @@ function showDeleteConfirmModal(folderPath, collectionId, day = null) {
     
     document.getElementById('closeDeleteModal').onclick = closeModal;
     document.getElementById('cancelDeleteBtn').onclick = closeModal;
-    modal.onclick = (e) => { if (e.target === modal) closeModal(); };
+    modal.onclick = (e) => { if (clickedAway(e, modal)) closeModal(); };
     
     // First confirmation - show second confirmation modal
     document.getElementById('confirmDeleteBtn').onclick = () => {
@@ -452,7 +453,7 @@ function showFinalDeleteConfirmModal(folderPath, collectionId, day = null) {
     
     document.getElementById('closeDeleteModal').onclick = closeModal;
     document.getElementById('cancelDeleteBtn').onclick = closeModal;
-    modal.onclick = (e) => { if (e.target === modal) closeModal(); };
+    modal.onclick = (e) => { if (clickedAway(e, modal)) closeModal(); };
     
     document.getElementById('confirmDeleteBtn').onclick = async () => {
         const confirmBtn = document.getElementById('confirmDeleteBtn');

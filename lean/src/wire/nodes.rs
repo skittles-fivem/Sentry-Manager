@@ -10,7 +10,7 @@ use crate::converter::planner::Planner;
 use crate::converter::process::BoundedRunner;
 use crate::core::http::{RawReq, Res};
 use crate::core::{Ctx as CoreCtx, HttpError, Reply};
-use crate::nodes::ctx::{Level, NodesCtx, Vehicle, WorkerRuntime};
+use crate::nodes::ctx::{Level, ListedClip, NodesCtx, Vehicle, WorkerRuntime};
 use crate::nodes::routes::NodesApi;
 use crate::nodes::worker::{ReplyBody, WorkerReply, WorkerRequest};
 use axum::body::Body;
@@ -83,6 +83,23 @@ impl NodesCtx for CoreNodes {
         let Some(s) = self.srv.upgrade() else { return Vec::new() };
         let app = s.app();
         app.vehicles.list().iter().map(|v| Vehicle { id: v.id.clone(), studio_root: Some(app.studio_root(v)) }).collect()
+    }
+    fn listed_clips(&self, vehicle: &str) -> Option<Vec<ListedClip>> {
+        let s = self.srv.upgrade()?;
+        let app = s.app();
+        let root = app.vehicles.list().iter().find(|v| v.id == vehicle)?.root.clone();
+        let files = app.state_of(vehicle).filter(|s| s.scanned)?.file_list;
+        let mut codecs = std::collections::HashMap::new();
+        app.catalog
+            .each_codec(vehicle, |rel, size, mtime_ms, codec| {
+                if let Some(codec) = ["h264", "h265", "av1"].into_iter().find(|c| codec == Some(c)) {
+                    codecs.insert(rel.to_string(), (size, mtime_ms, codec));
+                }
+            })
+            .ok()?;
+        // (a codec read of another version of the file says nothing of this one)
+        let codec = |f: &crate::scanner::FileEntry| codecs.get(f.rel.as_str()).filter(|c| (c.0, c.1) == (f.size, f.mtime_ms)).map(|c| c.2);
+        Some(files.iter().filter(|f| f.rel.as_str().ends_with(".mp4")).map(|f| ListedClip { path: root.join(f.rel.as_str()), size: Some(f.size), codec: codec(f) }).collect())
     }
     fn data_path(&self) -> PathBuf {
         self.state.config.data.clone()

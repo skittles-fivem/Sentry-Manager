@@ -502,17 +502,24 @@ pub struct Undecodable {
     /// like a skipped frame, each one's time (none) goes to the frame before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub zero_length: Vec<usize>,
+    /// The samples FFmpeg's decoder was seen not to show, where the model below is not sure of a
+    /// clip with zero-length frames (`FrameNumScanner::describe_seen`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_skipped: Option<Vec<usize>>,
 }
 
 /// At most this many zero-length frames in one clip are left out (more are refused)
 pub const MAX_ZERO_LENGTH_FRAMES: usize = 600;
+/// An original whose decoder was seen to skip more frames than these (about two seconds) is kept: the
+/// encode has none of them, and another player might show some
+pub const MAX_SEEN_SKIPPED: usize = 72;
 
 impl Undecodable {
     fn none(reason: Option<&str>) -> Undecodable {
-        Undecodable { frames: Some(0), samples: vec![], reason: reason.map(String::from), timescale: None, duration_ticks: None, zero_length: vec![] }
+        Undecodable { frames: Some(0), samples: vec![], reason: reason.map(String::from), timescale: None, duration_ticks: None, zero_length: vec![], seen_skipped: None }
     }
     fn unknown(reason: &str) -> Undecodable {
-        Undecodable { frames: None, samples: vec![], reason: Some(reason.into()), timescale: None, duration_ticks: None, zero_length: vec![] }
+        Undecodable { frames: None, samples: vec![], reason: Some(reason.into()), timescale: None, duration_ticks: None, zero_length: vec![], seen_skipped: None }
     }
 }
 
@@ -613,6 +620,30 @@ impl FrameNumScanner {
                 Err(_) => return Undecodable::unknown("frame-num"),
             }
         };
+        Self::left_out(samples, timescale, lead_in, start, &found, zero)
+    }
+
+    /// `describe` for a clip with zero-length frames it answered "frame-num" of: `skipped` are the
+    /// samples from the first keyframe on that FFmpeg's decoder was seen not to show.
+    pub fn describe_seen(&self, samples: &[Sample], timescale: u32, lead_in: &super::lead_in::LeadIn, skipped: &[usize]) -> Undecodable {
+        let tail = if !samples.is_empty() && samples.last().unwrap().duration == 0 { 1 } else { 0 };
+        let real = samples.len() - tail;
+        let zero: Vec<usize> = (0..real).filter(|&i| samples[i].duration == 0).collect();
+        let unsure = Undecodable::unknown("frame-num");
+        let Some(start) = self.pictures.iter().position(|p| p.as_ref().is_some_and(|p| p.idr)) else { return unsure };
+        // (a list out of order, or of samples that are not the decoder's to show, was not seen)
+        if zero.is_empty() || zero.len() > MAX_ZERO_LENGTH_FRAMES || skipped.len() > MAX_SEEN_SKIPPED || skipped.windows(2).any(|w| w[1] <= w[0]) || skipped.iter().any(|&i| i <= start || i >= real) {
+            return unsure;
+        }
+        let u = Self::left_out(samples, timescale, lead_in, start, skipped, zero);
+        Undecodable { seen_skipped: Some(skipped.to_vec()), ..u }
+    }
+
+    /// The frames an encode has none of: those the decoder skips (`found`), and the zero-length
+    /// ones, which it leaves out itself. The decoder shows its first picture at `start`.
+    fn left_out(samples: &[Sample], timescale: u32, lead_in: &super::lead_in::LeadIn, start: usize, found: &[usize], zero: Vec<usize>) -> Undecodable {
+        let tail = if !samples.is_empty() && samples.last().unwrap().duration == 0 { 1 } else { 0 };
+        let real = samples.len() - tail;
         if lead_in.frames != Some(start) || (start > 0 && lead_in.hold != start) {
             return Undecodable::unknown("lead-in");
         }
@@ -625,6 +656,15 @@ impl FrameNumScanner {
         if zero[0] < start {
             return Undecodable::unknown("zero-length-lead-in");
         }
+        // A frame that lasts no time is left out because another one at its time is shown right after
+        // it. Where the decoder skips all of those, it is itself on the screen, until the next one
+        // shown: left out, that picture would be lost. Such an original is kept.
+        for &z in zero.iter().filter(|z| !found.contains(z)) {
+            let last = (z..real).find(|&i| samples[i].duration != 0);
+            if !last.is_some_and(|last| (z + 1..=last).any(|i| !found.contains(&i))) {
+                return Undecodable::unknown("zero-length-shown");
+            }
+        }
         let mut dropped: Vec<usize> = found.iter().chain(zero.iter()).copied().collect();
         dropped.sort_unstable();
         dropped.dedup();
@@ -632,7 +672,7 @@ impl FrameNumScanner {
             Ok(ticks) => {
                 // (one the decoder skips is not left out a second time)
                 let zero_length = zero.into_iter().filter(|z| !found.contains(z)).collect();
-                Undecodable { frames: Some(dropped.len()), samples: dropped, reason: None, timescale: Some(timescale), duration_ticks: Some(ticks), zero_length }
+                Undecodable { frames: Some(dropped.len()), samples: dropped, reason: None, timescale: Some(timescale), duration_ticks: Some(ticks), zero_length, seen_skipped: None }
             }
             Err(r) => Undecodable::unknown(r),
         }
@@ -704,7 +744,7 @@ impl FrameNumScanner {
             return Undecodable::unknown("lead-in");
         }
         match Self::merged_ticks(samples, timescale, real, &found) {
-            Ok(ticks) => Undecodable { frames: Some(found.len()), samples: found, reason: None, timescale: Some(timescale), duration_ticks: Some(ticks), zero_length: vec![] },
+            Ok(ticks) => Undecodable { frames: Some(found.len()), samples: found, reason: None, timescale: Some(timescale), duration_ticks: Some(ticks), zero_length: vec![], seen_skipped: None },
             Err(r) => Undecodable::unknown(r),
         }
     }
@@ -872,7 +912,7 @@ mod tests {
 
     #[test]
     fn undecodable_count_needs_ordered_samples() {
-        let u = Undecodable { frames: Some(2), samples: vec![3, 9], reason: None, timescale: Some(1), duration_ticks: Some(vec![]), zero_length: vec![] };
+        let u = Undecodable { frames: Some(2), samples: vec![3, 9], reason: None, timescale: Some(1), duration_ticks: Some(vec![]), zero_length: vec![], seen_skipped: None };
         assert_eq!(undecodable_frames(Some(&u)), 2);
         let v = Undecodable { samples: vec![9, 3], ..u.clone() };
         assert_eq!(undecodable_frames(Some(&v)), 0);

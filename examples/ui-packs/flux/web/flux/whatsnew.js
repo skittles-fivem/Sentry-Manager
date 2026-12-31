@@ -3,6 +3,7 @@
 // account" rule), and Settings → Updates (Changelog) and the command palette
 // open it with every build. A <dialog> of its own, in the look of the others.
 import { esc, icon } from './core.js';
+import { clickedAway } from '/web/clickAway.js';
 
 const shared = () => import('/web/changelog.js');
 let dlg = null;
@@ -18,7 +19,7 @@ function make() {
     <div class="wn-foot"><button class="btn primary" type="button" data-close>Close</button></div>`;
   document.body.append(dlg);
   dlg.addEventListener('click', (e) => {
-    if (e.target === dlg || e.target.closest('[data-close]')) dlg.close();
+    if (clickedAway(e, dlg) || e.target.closest('[data-close]')) dlg.close();
   });
   // Tab and Shift+Tab go round the window's own buttons, never out of it
   dlg.addEventListener('keydown', (e) => {

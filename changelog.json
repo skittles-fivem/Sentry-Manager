@@ -2,6 +2,17 @@
   "about": "What changed in each published build of Sentry Manager, newest first. CHANGELOG.md is made from this file (node tools/changelog/changelog.js write), the app's What's new reads it, and each GitHub Release takes its notes from it. The waiting entry is \"build\": \"next\": the Image workflow gives it its run number when it publishes from main. Types: new, improved, fixed, security. docs/updates.md says how to add an entry.",
   "builds": [
     {
+      "build": "next",
+      "title": "Windows that stay open, a quick dyno run, and clips with odd timing",
+      "changes": [
+        { "type": "fixed", "text": "Text can be selected with the mouse out of a window without closing it. Renaming a node in Horizon, letting go of the button outside the box closed the window; the CAN data panel, Flux's search and the classic interface's windows did the same." },
+        { "type": "fixed", "text": "A node's benchmark (dyno run) starts in seconds. It opened thousands of converted clips one after another to find sample clips, did not look in folders of one day each, and Stop was not heard meanwhile." },
+        { "type": "improved", "text": "The Nodes page says when a node is being benchmarked. It showed 0 clips converting." },
+        { "type": "improved", "text": "Clips in which the car stalled for a moment and wrote two frames with the same time, with frames lost around them, convert now. The server looks at which frames are really shown, keeps each at its own time and compares the pictures before the original is replaced. A clip whose shown picture could get lost is left as it is." },
+        { "type": "fixed", "text": "Aurora on a phone: the Encoder fits the screen while something converts. Before, the lights circling the progress ring made the page wider than the screen, so the phone zoomed it out." }
+      ]
+    },
+    {
       "build": 198,
       "date": "2026-12-31",
       "commit": "3397a9997ee8f98c3831edd8f18fac7e3792ffda",
@@ -13,8 +24,7 @@
         { "type": "new", "text": "Retry failed works while a conversion still runs or is paused, in every interface with an Encoder: the failed clips go to the front of its queue at once. Before, you had to wait for the job to end." },
         { "type": "fixed", "text": "Horizon's list of clips can be read in a narrow panel: the clip's name was squeezed to a few letters a line." },
         { "type": "improved", "text": "Horizon's Encoder shows the running job's size setting, counts failed clips beside the laps, and says when Save automatic would replace a vehicle's saved settings with a different tune-up sheet. The timing sheet of Horizon and Flux says that its totals are added up over clips that run side by side." },
-        { "type": "fixed", "text": "The log no longer shows UNSAFE_OWNED_PATH warnings for clips that were stopped before anything was written, as when a job is cancelled." },
-        { "type": "fixed", "text": "Aurora on a phone: the Encoder fits the screen while something converts. Before, the lights circling the progress ring made the page wider than the screen, so the phone zoomed it out." }
+        { "type": "fixed", "text": "The log no longer shows UNSAFE_OWNED_PATH warnings for clips that were stopped before anything was written, as when a job is cancelled." }
       ]
     },
     {

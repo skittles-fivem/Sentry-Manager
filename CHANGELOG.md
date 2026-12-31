@@ -6,6 +6,21 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): Windows that stay open, a quick dyno run, and clips with odd timing
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### Improved
+
+- The Nodes page says when a node is being benchmarked. It showed 0 clips converting.
+- Clips in which the car stalled for a moment and wrote two frames with the same time, with frames lost around them, convert now. The server looks at which frames are really shown, keeps each at its own time and compares the pictures before the original is replaced. A clip whose shown picture could get lost is left as it is.
+
+### Fixed
+
+- Text can be selected with the mouse out of a window without closing it. Renaming a node in Horizon, letting go of the button outside the box closed the window; the CAN data panel, Flux's search and the classic interface's windows did the same.
+- A node's benchmark (dyno run) starts in seconds. It opened thousands of converted clips one after another to find sample clips, did not look in folders of one day each, and Stop was not heard meanwhile.
+- Aurora on a phone: the Encoder fits the screen while something converts. Before, the lights circling the progress ring made the page wider than the screen, so the phone zoomed it out.
+
 ## Build 198: Clips no longer fail with "staging busy"
 
 _December 31, 2026_
@@ -25,7 +40,6 @@ _December 31, 2026_
 - An original that is cut off or damaged is left as it is and listed under Skipped with the reason, before any encode. It counted as a failure, was encoded for nothing and was tried again by the next jobs.
 - Horizon's list of clips can be read in a narrow panel: the clip's name was squeezed to a few letters a line.
 - The log no longer shows UNSAFE_OWNED_PATH warnings for clips that were stopped before anything was written, as when a job is cancelled.
-- Aurora on a phone: the Encoder fits the screen while something converts. Before, the lights circling the progress ring made the page wider than the screen, so the phone zoomed it out.
 
 ## Build 197: Conversions go on after an update, and nodes stay busy
 

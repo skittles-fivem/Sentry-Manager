@@ -191,6 +191,14 @@ cut off, damaged or has a frame timing that cannot be carried over is not a
 failure: when originals are replaced it is left as it is and listed under
 Skipped with the reason.
 
+Two frames at one time, as a car's computer writes them when it stalls for a
+moment, are converted: one of them is left out, and every other shown frame
+keeps its time. Where frames were lost around them too, the server decodes the
+original on its CPU to see which frames are shown at all, converts it here (not
+on a node), and compares the pictures before anything is replaced. A clip in
+which more than 72 frames (about two seconds) are not shown is left as it is,
+and so is one whose frame without a time of its own is the one on the screen.
+
 ## GPU
 
 The converter uses the first GPU encoder that passes a real test encode,

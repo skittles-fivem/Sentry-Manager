@@ -247,6 +247,22 @@ pub fn ticks_to_us(ticks: i128, timescale: u32) -> CResult<i64> {
 
 /// extractH264TelemetryTimeline(mp4Buffer)
 pub fn extract(buf: &[u8]) -> CResult<Timeline> {
+    extract_seen(buf, None)
+}
+
+/// Where each sample lies in the file, and how many of them last some time or are not the last
+/// (what `frame_num::FrameNumScanner::describe_seen` counts as the clip's own).
+pub fn sample_offsets(buf: &[u8]) -> CResult<(Vec<u64>, usize)> {
+    let tree = mp4w::parse(buf)?;
+    let (track, _) = mp4w::select_video_track(&tree)?;
+    let samples = mp4w::build_sample_index(&tree, track)?;
+    let tail = usize::from(samples.last().is_some_and(|s| s.duration == 0));
+    Ok((samples.iter().map(|s| s.offset as u64).collect(), samples.len() - tail))
+}
+
+/// `extract`; `skipped`: the samples FFmpeg's decoder was seen not to show, for a clip whose
+/// zero-length frames the model is not sure of (it is asked only then).
+pub fn extract_seen(buf: &[u8], skipped: Option<&[usize]>) -> CResult<Timeline> {
     let tree = mp4w::parse(buf)?;
     let (track, _) = mp4w::select_video_track(&tree)?;
     let samples = mp4w::build_sample_index(&tree, track)?;
@@ -274,7 +290,10 @@ pub fn extract(buf: &[u8]) -> CResult<Timeline> {
         out.push(TimelineSample { sample_index: s.index, pts_us: pts, duration_us: dur, has_telemetry: !seis.is_empty(), sei_nals: seis });
     }
     let lead = lead_in::describe(&tree, track, &samples, timescale);
-    let undecodable = frames.describe(&samples, timescale, &lead);
+    let mut undecodable = frames.describe(&samples, timescale, &lead);
+    if let Some(skipped) = skipped.filter(|_| undecodable.reason.as_deref() == Some("frame-num")) {
+        undecodable = frames.describe_seen(&samples, timescale, &lead, skipped);
+    }
     Ok(Timeline { timescale, length_size: ls, samples: out, events, lead_in: lead, undecodable })
 }
 
@@ -452,7 +471,7 @@ mod tests {
             samples: ss,
             events,
             lead_in: LeadIn { frames: Some(0), hold: 0, sync_sample_index: Some(0), reason: None, timescale: None, duration_ticks: None },
-            undecodable: Undecodable { frames: Some(0), samples: vec![], reason: None, timescale: None, duration_ticks: None, zero_length: vec![] },
+            undecodable: Undecodable { frames: Some(0), samples: vec![], reason: None, timescale: None, duration_ticks: None, zero_length: vec![], seen_skipped: None },
         }
     }
     fn outs(n: usize) -> Vec<OutputSample> {
@@ -470,7 +489,7 @@ mod tests {
     #[test]
     fn dropped_sample_records_go_to_the_frame_before() {
         let mut t = timeline((0..5).map(|i| (i * 33_333, 33_333, vec![rec(i as u8)])).collect());
-        t.undecodable = Undecodable { frames: Some(1), samples: vec![2], reason: None, timescale: Some(1000), duration_ticks: Some(vec![33, 67, 33, 33]), zero_length: vec![] };
+        t.undecodable = Undecodable { frames: Some(1), samples: vec![2], reason: None, timescale: Some(1000), duration_ticks: Some(vec![33, 67, 33, 33]), zero_length: vec![], seen_skipped: None };
         let m = map_to_output(&t, &outs(4)).unwrap();
         assert_eq!(m[1].sei_nals, vec![rec(1), rec(2)]);
         assert_eq!(m[2].sei_nals, vec![rec(3)]);
@@ -501,7 +520,7 @@ mod tests {
     fn a_zero_length_samples_records_go_to_the_frame_before() {
         // sample 2 lasts no time (sample 3 starts at its time): left out like a skipped frame
         let mut t = timeline(vec![(0, 33_333, vec![rec(0)]), (33_333, 33_333, vec![rec(1)]), (66_666, 0, vec![rec(2)]), (66_666, 33_333, vec![rec(3)]), (99_999, 33_333, vec![])]);
-        t.undecodable = Undecodable { frames: Some(1), samples: vec![2], reason: None, timescale: Some(1000), duration_ticks: Some(vec![33, 33, 33, 33]), zero_length: vec![2] };
+        t.undecodable = Undecodable { frames: Some(1), samples: vec![2], reason: None, timescale: Some(1000), duration_ticks: Some(vec![33, 33, 33, 33]), zero_length: vec![2], seen_skipped: None };
         let m = map_to_output(&t, &outs(4)).unwrap();
         assert_eq!(m[0].sei_nals, vec![rec(0)]);
         assert_eq!(m[1].sei_nals, vec![rec(1), rec(2)]);
@@ -509,7 +528,7 @@ mod tests {
         assert!(m[3].sei_nals.is_empty());
         // and two together, the second record of the pair after the first
         let mut t = timeline(vec![(0, 33_333, vec![rec(0)]), (33_333, 0, vec![rec(1)]), (33_333, 0, vec![rec(2)]), (33_333, 33_333, vec![rec(3)])]);
-        t.undecodable = Undecodable { frames: Some(2), samples: vec![1, 2], reason: None, timescale: Some(1000), duration_ticks: Some(vec![33, 33]), zero_length: vec![1, 2] };
+        t.undecodable = Undecodable { frames: Some(2), samples: vec![1, 2], reason: None, timescale: Some(1000), duration_ticks: Some(vec![33, 33]), zero_length: vec![1, 2], seen_skipped: None };
         let m = map_to_output(&t, &outs(2)).unwrap();
         assert_eq!(m[0].sei_nals, vec![rec(0), rec(1), rec(2)]);
         assert_eq!(m[1].sei_nals, vec![rec(3)]);
@@ -518,7 +537,7 @@ mod tests {
     #[test]
     fn a_dropped_sample_goes_to_the_picture_shown_before_it() {
         let mut t = timeline((0..13).map(|i| (i * 33_333, 33_333, vec![rec(i as u8)])).collect());
-        t.undecodable = Undecodable { frames: Some(1), samples: vec![4], reason: None, timescale: Some(1000), duration_ticks: None, zero_length: vec![] };
+        t.undecodable = Undecodable { frames: Some(1), samples: vec![4], reason: None, timescale: Some(1000), duration_ticks: None, zero_length: vec![], seen_skipped: None };
         let order = [0, 3, 1, 2, 6, 4, 5, 9, 7, 8, 11, 10];
         let m = map_to_output(&t, &reordered(&order)).unwrap();
         assert_eq!(m[1].sei_nals, vec![rec(3), rec(4)], "sample 1 is the 4th picture shown");

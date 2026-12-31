@@ -22,7 +22,7 @@ use super::mp4w::{self, be32, Tree};
 use super::process::{ProcResult, RunOptions, Runner};
 use super::snapshot::{Artifact, Registry, Snapshot};
 use super::tesla_sei::sha256_hex;
-use super::timeline::{extract, map_to_output, MappedSample, OutputSample, Timeline};
+use super::timeline::{extract, extract_seen, map_to_output, MappedSample, OutputSample, Timeline};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -726,7 +726,7 @@ fn zero_length_refusal(t: &Timeline) -> Option<Value> {
 }
 
 fn same_timeline(a: &Timeline, b: &Timeline) -> bool {
-    if a.samples.len() != b.samples.len() || a.events.len() != b.events.len() || dropped_of(a) != dropped_of(b) || a.undecodable.zero_length != b.undecodable.zero_length {
+    if a.samples.len() != b.samples.len() || a.events.len() != b.events.len() || dropped_of(a) != dropped_of(b) || a.undecodable.zero_length != b.undecodable.zero_length || a.undecodable.seen_skipped != b.undecodable.seen_skipped {
         return false;
     }
     for (x, y) in a.samples.iter().zip(&b.samples) {
@@ -761,7 +761,8 @@ fn read_source_authority(o: &VerifyOptions, sb: Option<u64>, ob: Option<u64>) ->
 /// The original's timeline and timing, and the timing its encode must have.
 fn source_authority(bytes: &[u8], cached_timeline: Option<&Timeline>, sb: Option<u64>, ob: Option<u64>) -> Result<SourceAuthority, Verdict> {
     let invalid = || failure(R::SOURCE_INVALID, sb, ob, json!({ "kind": "h264-container" }));
-    let timeline = extract(bytes).map_err(|_| invalid())?;
+    // (what the decoder was seen to skip is read again with this file's own samples and times)
+    let timeline = extract_seen(bytes, cached_timeline.and_then(|t| t.undecodable.seen_skipped.as_deref())).map_err(|_| invalid())?;
     if let Some(why) = zero_length_refusal(&timeline) {
         return Err(failure(R::SOURCE_INVALID, sb, ob, json!({ "kind": "h264-container", "zeroLength": why })));
     }
@@ -813,8 +814,8 @@ fn source_authority(bytes: &[u8], cached_timeline: Option<&Timeline>, sb: Option
 
 /// Why no encode of an original can pass the check, known before one is made (None: nothing found):
 /// a frame timing that cannot be carried over, or a file damaged inside.
-pub fn source_refusal(bytes: &[u8]) -> Option<&'static str> {
-    match source_authority(bytes, None, None, None) {
+pub fn source_refusal(bytes: &[u8], timeline: &Timeline) -> Option<&'static str> {
+    match source_authority(bytes, Some(timeline), None, None) {
         Ok(_) => None,
         Err(v) if v.details.get("zeroLength").is_some() => Some("SOURCE_TIMING_UNSUPPORTED"),
         Err(_) => Some("SOURCE_DAMAGED"),

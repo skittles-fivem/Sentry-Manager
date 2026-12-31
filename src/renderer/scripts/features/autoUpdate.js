@@ -5,6 +5,7 @@
  */
 
 import { escapeHtml } from '../lib/utils.js';
+import { clickedAway } from '../lib/clickAway.js';
 
 // DOM helper
 const $ = id => document.getElementById(id);
@@ -410,7 +411,7 @@ export function initAutoUpdate() {
         updateModal.addEventListener('click', (e) => {
             const isUpdating = updateModal.querySelector('.update-modal')?.classList.contains('updating');
             const isCritical = updateModal.querySelector('.update-modal')?.classList.contains('critical-update');
-            if (e.target === updateModal && !updateComplete && !isUpdating && !isCritical) {
+            if (clickedAway(e, updateModal) && !updateComplete && !isUpdating && !isCritical) {
                 hideUpdateModal();
             }
         });

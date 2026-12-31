@@ -502,6 +502,9 @@ pub fn already_at_destination(config: &Value, item: &Value) -> bool {
 
 // ---- the service -------------------------------------------------------------
 
+/// (original, encode, cancel, seconds) -> { ok, reason }: nodes::picture::compare_pictures
+pub type ComparePicture = Arc<dyn Fn(&str, &str, &Arc<AtomicBool>, Option<f64>) -> Value + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Options {
     pub store: Arc<JobStore>,
@@ -540,7 +543,9 @@ pub struct Options {
     pub remote_nodes: Option<Arc<dyn lanes::NodeLanes>>,
     /// comparePicture(source, candidate, cancel, durationSeconds): a node's
     /// encode shows the original's pictures (nodes::picture::compare_pictures)
-    pub compare_picture: Option<Arc<dyn Fn(&str, &str, &Arc<AtomicBool>, Option<f64>) -> Value + Send + Sync>>,
+    pub compare_picture: Option<ComparePicture>,
+    /// ... with the original decoded on this server's CPU
+    pub compare_picture_cpu: Option<ComparePicture>,
     /// decodeAccel(encoder, zeroCopy, device): GPU decode arguments (None: CPU decode)
     pub decode_accel: Option<Arc<dyn Fn(&str, bool, Option<&super::planner::Device>) -> Option<Vec<String>> + Send + Sync>>,
     /// the Recycle Bin for an original left beside its converted copy (leftovers.rs)
@@ -582,6 +587,7 @@ impl Options {
             decode_accel: None,
             remote_nodes: None,
             compare_picture: None,
+            compare_picture_cpu: None,
             originals_bin: None,
             oom_kills: Arc::new(cpu_gate::oom_kills),
             read_host: Arc::new(cpu_gate::read_host),

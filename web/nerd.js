@@ -5,6 +5,7 @@
 // logs received so far (docs/can-bridge-api.md).
 //
 //   watchNerdUnlock(document.body);   // once, from the interface's main script
+import { clickedAway } from './clickAway.js';
 
 const KEY = 'sentry-nerd';
 const TAPS = 7;
@@ -339,7 +340,7 @@ export function openNerdPanel() {
   };
   const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
   document.addEventListener('keydown', onKey, true);
-  bg.addEventListener('click', (e) => { if (e.target === bg || e.target.closest('[data-close]')) close(); });
+  bg.addEventListener('click', (e) => { if (clickedAway(e, bg) || e.target.closest('[data-close]')) close(); });
   document.body.appendChild(bg);
   bg.querySelector('[data-close]').focus();
   const body = bg.querySelector('[data-body]');

@@ -62,6 +62,7 @@ import {
     resolveSegmentDurations
 } from '../shared/playbackTiming.mjs';
 import { createDirtyValueTracker } from '../shared/telemetryDirtyState.mjs';
+import { clickedAway } from './scripts/lib/clickAway.js';
 import {
     createAbortError,
     createAsyncLimiter,
@@ -1203,7 +1204,7 @@ let useMetric = sharedUnits ? sharedUnits.metric() : false; // Will be loaded fr
     // Close modal on backdrop click (minimize during export, close otherwise)
     if (exportModal) {
         exportModal.onclick = (e) => {
-            if (e.target === exportModal) {
+            if (clickedAway(e, exportModal)) {
                 closeExportModal();
             }
         };
@@ -1231,7 +1232,7 @@ let useMetric = sharedUnits ? sharedUnits.metric() : false; // Will be loaded fr
     }
     if (sharedClipsModal) {
         sharedClipsModal.onclick = (e) => {
-            if (e.target === sharedClipsModal) sharedClipsModal.classList.add('hidden');
+            if (clickedAway(e, sharedClipsModal)) sharedClipsModal.classList.add('hidden');
         };
     }
     
