@@ -1203,6 +1203,33 @@ fn a_change_the_disk_lost_is_not_kept_by_a_later_one_of_the_same_number() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+/// The lanes of 128 nodes: read back whole, and written with a number at once that a version which
+/// refuses so many lanes still takes (it cannot read the job at all with their sum).
+#[test]
+fn a_fleets_job_is_kept_whole_and_older_versions_can_read_it() {
+    let root = tmp("fleet");
+    let store = quiet(&root);
+    let mut init = initial("job-a", (0..3).map(clip).collect());
+    let lanes: Value = (0..128).map(|n| json!({ "device": format!("node:{n:012}@pci:0000:03:00.0"), "concurrency": 8 })).collect();
+    init["config"]["lanes"] = lanes.clone();
+    init["config"]["concurrency"] = json!(1024);
+    let m = store.create(&init).unwrap();
+    assert_eq!((&m.config()["concurrency"], &m.to_value()["config"]["concurrency"]), (&json!(1024), &json!(1024)));
+    // (the first change after a start writes the job whole, the next ones the journal)
+    for active in [0, 1, 2] {
+        store.transition("job-a", Patch::new().set("activeItemId", json!(m.items[active].id()))).unwrap();
+    }
+    let file: Value = serde_json::from_slice(&fs::read(root.join("job-a").join(MANIFEST_NAME)).unwrap()).unwrap();
+    let journal = fs::read_to_string(root.join("job-a").join(JOURNAL_NAME)).unwrap();
+    let last: Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+    for written in [&file["config"], &last["top"]["config"]] {
+        assert_eq!((&written["concurrency"], &written["lanes"]), (&json!(5), &lanes));
+    }
+    let read = quiet(&root).load("job-a").unwrap().unwrap();
+    assert_eq!((&read.config()["concurrency"], &read.config()["lanes"]), (&json!(1024), &lanes));
+    fs::remove_dir_all(&root).unwrap();
+}
+
 /// A change of a few clips is the same job, and the same bytes on the disk, as the same change given
 /// with every clip of the job; and a job of blocks of clips is found, added up and written as one list.
 #[test]

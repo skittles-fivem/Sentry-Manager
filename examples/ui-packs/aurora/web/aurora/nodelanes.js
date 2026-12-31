@@ -3,7 +3,9 @@
 // by node, under a header that opens and closes. A node of an older version
 // lists no devices and stays one device ('node:<id>'), shown as a plain row.
 // A number saved for 'node:<id>' (before nodes listed their GPUs) is the
-// node's default device's (isDefault: its first GPU, else its CPU).
+// node's default device's (isDefault: its first GPU, else its CPU). With more
+// nodes than web/nodeFleet.js shows at once, every node is a group.
+import { FEW, foldNodes, mostAtOnce } from '/web/nodeFleet.js';
 
 /** 'node:<id>' for any lane of a node, else null. */
 export const nodeKeyOf = (id) => /^(node:[^@]+)(?:@.+)?$/.exec(String(id || ''))?.[1] || null;
@@ -15,8 +17,9 @@ export const isNodeDevice = (d) => d?.kind === 'node' && typeof d.id === 'string
 export function splitDevices(devices) {
   const own = [];
   const groups = new Map();
+  const many = new Set((devices || []).map((d) => nodeKeyOf(d.id)).filter(Boolean)).size > FEW;
   for (const d of devices || []) {
-    if (!isNodeDevice(d)) { own.push(d); continue; }
+    if (!(many ? nodeKeyOf(d.id) : isNodeDevice(d))) { own.push(d); continue; }
     const key = nodeKeyOf(d.id);
     if (!groups.has(key)) groups.set(key, { key, name: d.nodeName || key.slice(5), devices: [] });
     groups.get(key).devices.push(d);
@@ -65,6 +68,17 @@ export function jobLanes(devices, lanes) {
   }
   return out;
 }
+
+/** A number for a device, no more than it can have (`answer`: the devices answer; a node's device takes fewer). */
+export const clampLane = (answer, d, n) => Math.max(0, Math.min(mostAtOnce(answer, d), Math.round(Number(n) || 0)));
+
+/**
+ * Many nodes in `root` (each group with data-nf-name): folded, with one number
+ * for all of them. opts: as foldNodes'; `answer` and `codec` are functions.
+ */
+export const foldGroups = (root, key, { answer, codec, ...opts }) => foldNodes(root, {
+  key, codec, devices: () => answer()?.devices || [], most: mostAtOnce(answer(), { kind: 'node' }), ...opts
+});
 
 /** Which node groups are open (per browser), in a pack's own store under `key`. */
 export function groupMemory(store, key) {

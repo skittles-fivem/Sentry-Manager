@@ -7,6 +7,7 @@ use crate::core::http::{Ctx, HttpError, Reply};
 use crate::mqtt::ha::{slug, Alert, Control, Device, Entity, Snapshot, NONE};
 use crate::mqtt::{Mqtt, Settings, Source};
 use crate::converter::auto_convert::Auto;
+use crate::converter::contracts::CONCURRENCY_MAX;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -359,10 +360,17 @@ impl Wired {
         e.push(Entity::new("converting", "binary_sensor", "Converting").with("device_class", json!("running")).on(active && !job.as_ref().is_some_and(|j| j["state"].as_str().is_some_and(|s| s.starts_with("paused")))));
         let paused = active && job.as_ref().is_some_and(|j| j["state"].as_str().is_some_and(|s| s.starts_with("paused")));
         e.push(Entity::new("conversion_paused", "switch", "Conversion paused").on(paused).with("icon", json!("mdi:pause-circle")).control(Control::Conversions));
-        let auto = srv.converter().map(|c| c.bridge.invoke("getAuto", None, None)["value"].clone()).unwrap_or(Value::Null);
-        e.push(Entity::new("auto_convert", "switch", "Automatic conversion").on(auto["settings"]["enabled"] == true).with("icon", json!("mdi:autorenew")).control(Control::Conversions));
-        let conc = job.as_ref().filter(|_| active).and_then(|j| j["config"]["concurrency"].as_f64()).or_else(|| auto["settings"]["configs"][0]["concurrency"].as_f64());
-        e.push(Entity::new("clips_at_once", "number", "Clips at once").number(conc).with("min", json!(1)).with("max", json!(64)).with("step", json!(1)).with("mode", json!("box")).with("icon", json!("mdi:layers-triple")).control(Control::Conversions));
+        let auto = srv.converter().map(|c| c.bridge.invoke("getAuto", None, None)).filter(|a| a["ok"] == true).map(|a| a["value"].clone());
+        // (an answer that did not come is not "off")
+        let auto_on = Entity::new("auto_convert", "switch", "Automatic conversion").with("icon", json!("mdi:autorenew")).control(Control::Conversions);
+        e.push(match &auto {
+            Some(a) => auto_on.on(a["settings"]["enabled"] == true),
+            None => auto_on.state(NONE),
+        });
+        let conc = job.as_ref().filter(|_| active).and_then(|j| j["config"]["concurrency"].as_f64()).or_else(|| auto.as_ref().and_then(|a| a["settings"]["configs"][0]["concurrency"].as_f64()));
+        // (Home Assistant refuses a number above max, and a job on many nodes is above what can be set here)
+        let max = conc.unwrap_or(0.0).max(CONCURRENCY_MAX as f64) as i64;
+        e.push(Entity::new("clips_at_once", "number", "Clips at once").number(conc).with("min", json!(1)).with("max", json!(max)).with("step", json!(1)).with("mode", json!("box")).with("icon", json!("mdi:layers-triple")).control(Control::Conversions));
         e.push(button("check_auto_now", "Check for new footage to convert", "mdi:magnify-scan", Control::Conversions));
         // updates
         if let Some(o) = ops {
@@ -551,8 +559,8 @@ impl Source for Wired {
                 "clips_at_once" => {
                     let n: f64 = payload.trim().parse().map_err(|_| "send a number")?;
                     let n = n.round();
-                    if !(1.0..=64.0).contains(&n) {
-                        return Err("clips at once is from 1 to 64".into());
+                    if !(1.0..=CONCURRENCY_MAX as f64).contains(&n) {
+                        return Err(format!("clips at once is from 1 to {CONCURRENCY_MAX}"));
                     }
                     let job = current_job(&srv).filter(|j| j["state"].as_str().is_some_and(|s| ACTIVE.contains(&s))).ok_or("it can be changed while a conversion runs")?;
                     if job["config"]["lanes"].as_array().is_some_and(|l| !l.is_empty()) {

@@ -2,26 +2,24 @@ import { ownedRender } from '../../core.js';
 import { esc } from '../../core.js';
 import { icon } from '../../icons.js';
 import { plural, ago as when } from '../../format.js';
-async function renderPage(page, ctx) {
+import { nodesHtml, wireNodes } from '/web/nodeFleet.js';
+let following = 0;
+async function renderPage(page, ctx, again = null) {
   const { api, confirmDialog, toast } = ctx.scope;
   const render = ctx.render,
     $ = (id) => page.querySelector('#' + id) || document.getElementById(id);
   let nodeSaving = false;
 
-  const [{ nodes, worker }, { vehicles: cars = [] }] = await Promise.all([
-    api('/api/nodes'),
-    api('/api/vehicles').catch(() => ({ vehicles: [] })),
-  ]);
-  const benches = Object.fromEntries(
-    await Promise.all(
-      nodes.map(async (n) => [
-        n.id,
-        (await api(`/api/nodes/${encodeURIComponent(n.id)}/benchmark`).catch(() => ({})))
-          .benchmark || null,
-      ]),
-    ),
-  );
+  // (`again`: what was read last, drawn again)
+  const got =
+    again ||
+    (await Promise.all([
+      api('/api/nodes'),
+      api('/api/vehicles').catch(() => ({ vehicles: [] })),
+    ]));
   if (!ctx.alive()) return;
+  const [{ nodes, worker }, { vehicles: cars = [] }] = got;
+  const benches = Object.fromEntries(nodes.map((n) => [n.id, n.benchmark || null]));
   const benchRunning = Object.values(benches).some((b) => b?.state === 'running');
   const benchPanel = (n) => {
     const b = benches[n.id];
@@ -93,16 +91,14 @@ async function renderPage(page, ctx) {
           )
           .join('<br>')
       : encodersText(n.encoders);
-  const nodeRows = nodes
-    .map(
-      (n) => `<section class="node"><div class="node-head">
+  const nodeRow = (n) =>
+    `<section class="node"><div class="node-head">
         <div class="node-name"><b>${esc(n.name)}</b><span class="muted small mono">${esc(n.address)}</span></div>
         <div>${n.online ? '<span class="chip green"><span class="dot ok"></span>Online</span>' : `<span class="chip red"><span class="dot bad"></span>Offline</span><div class="muted small words">${esc(n.error || '')}</div>`}</div>
         <div class="small node-encoders">${nodeEncoders(n)}</div>
         <div class="small node-clips">${benches[n.id]?.state === 'running' ? 'benchmark running' : n.online && n.slots ? (n.encoding === null ? `${n.busy ?? 0} of ${n.slots} busy` : `${n.encoding} of ${n.slots} converting${n.busy > n.encoding ? ` · ${n.busy - n.encoding} waiting` : ''}`) : '—'}</div>
-        <div class="node-actions">${n.online && !benches[n.id] ? `<button class="btn sm" data-bench-start="${esc(n.id)}" data-codec="h265"${benchRunning ? ' disabled' : ''}>Benchmark</button>${n.encoders?.av1 ? `<button class="btn sm" data-bench-start="${esc(n.id)}" data-codec="av1"${benchRunning ? ' disabled' : ''}>Benchmark AV1</button>` : ''}` : ''}<button class="btn sm" data-rename-node="${esc(n.id)}">Rename</button><button class="btn sm" data-address-node="${esc(n.id)}">Change address</button><button class="btn sm" data-remove-node="${esc(n.id)}">Remove</button></div></div>${benchPanel(n)}${carsPanel(n)}${trustPanel(n)}</section>`,
-    )
-    .join('');
+        <div class="node-actions">${n.online && !benches[n.id] ? `<button class="btn sm" data-bench-start="${esc(n.id)}" data-codec="h265"${benchRunning ? ' disabled' : ''}>Benchmark</button>${n.encoders?.av1 ? `<button class="btn sm" data-bench-start="${esc(n.id)}" data-codec="av1"${benchRunning ? ' disabled' : ''}>Benchmark AV1</button>` : ''}` : ''}<button class="btn sm" data-rename-node="${esc(n.id)}">Rename</button><button class="btn sm" data-address-node="${esc(n.id)}">Change address</button><button class="btn sm" data-remove-node="${esc(n.id)}">Remove</button></div></div>${benchPanel(n)}${carsPanel(n)}${trustPanel(n)}</section>`;
+  const nodeRows = nodesHtml(nodes, nodeRow, { key: 's6:nodes', classes: { btn: 'btn sm' } });
   const pairing = worker.pairing;
   const mins = pairing ? Math.max(1, Math.round((pairing.expiresAt - Date.now()) / 60000)) : 0;
   const mainRows = worker.mains
@@ -156,6 +152,7 @@ async function renderPage(page, ctx) {
         }
       </div>`;
 
+  wireNodes(page, 's6:nodes', () => renderPage(page, ctx, got));
   $('node-add').onsubmit = async (e) => {
     e.preventDefault();
     const f = new FormData(e.target);
@@ -237,10 +234,15 @@ async function renderPage(page, ctx) {
         (input) => input.value,
       );
       if (document.hidden || typed || document.activeElement?.matches?.('input, select, textarea'))
-        setTimeout(follow, every);
-      else render();
+        following = setTimeout(follow, every);
+      // (drawn in place: the whole pane drawn again is empty until the nodes have answered)
+      else
+        renderPage(page, ctx).catch(() => {
+          if (ctx.alive()) following = setTimeout(follow, every);
+        });
     };
-    setTimeout(follow, every);
+    clearTimeout(following);
+    following = setTimeout(follow, every);
   }
   // one node change at a time: a second click while one saves would work
   // from the list as it was before the first

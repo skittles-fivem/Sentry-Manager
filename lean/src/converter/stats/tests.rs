@@ -98,9 +98,9 @@ fn concurrency_devices_and_clips_waiting_on_a_node() {
     ];
     let out = s.encoder_block(&json!({ "cpu": { "usage": 40 }, "gpus": gpus, "filesystems": [] }), &jobs, &workers, &Value::Null, None);
     assert_eq!(out["devices"], json!([
-        { "id": "pci:0000:00:02.0", "name": "Intel UHD Graphics 770", "node": "/dev/dri/renderD128", "encoder": "hevc_qsv", "hardware": true, "workers": 1, "video": 40, "busy": 20 },
-        { "id": "pci:0000:03:00.0", "name": "Intel Arc A380", "node": "/dev/dri/renderD129", "encoder": "hevc_qsv", "hardware": true, "workers": 2, "video": 95, "busy": 30 },
-        { "id": "cpu", "name": "CPU", "node": null, "encoder": "libx265", "hardware": false, "workers": 1, "video": null, "busy": null }
+        { "id": "pci:0000:00:02.0", "name": "Intel UHD Graphics 770", "node": "/dev/dri/renderD128", "encoder": "hevc_qsv", "hardware": true, "workers": 1, "fps": 300, "video": 40, "busy": 20 },
+        { "id": "pci:0000:03:00.0", "name": "Intel Arc A380", "node": "/dev/dri/renderD129", "encoder": "hevc_qsv", "hardware": true, "workers": 2, "fps": 600, "video": 95, "busy": 30 },
+        { "id": "cpu", "name": "CPU", "node": null, "encoder": "libx265", "hardware": false, "workers": 1, "fps": 400, "video": null, "busy": null }
     ]));
     assert_eq!(out["device"]["encoder"], "hevc_qsv");
     let node = |id: &str, over: Value| {
@@ -116,6 +116,36 @@ fn concurrency_devices_and_clips_waiting_on_a_node() {
     let named = node("n", json!({ "encoder": "hevc_vaapi", "hardware": true, "deviceId": "node:uz2qglsgh2fe", "node": "Garage PC (node)", "remote": true, "started": true }));
     let out = s.encoder_block(&json!({ "gpus": [] }), &jobs, &[named, worker(json!({ "itemId": "c", "encoder": "libx265", "hardware": false, "decode": "cpu", "device": null, "deviceId": "cpu" }))], &Value::Null, None);
     assert_eq!(out["devices"].as_array().unwrap().iter().map(|d| json!([d["id"], d["name"]])).collect::<Vec<_>>(), vec![json!(["node:uz2qglsgh2fe", "Garage PC (node)"]), json!(["cpu", "CPU"])]);
+}
+
+/// 1,024 clips on 128 nodes: the block names the first ones and sums the rest per server.
+#[test]
+fn many_clips_are_summed_per_server() {
+    let s = EncoderStats::default();
+    let jobs = vec![json!({ "id": "j1", "state": "encoding", "items": [], "counters": {} })];
+    let clip = |node: usize, n: usize, over: Value| {
+        let mut w = worker(json!({ "itemId": format!("c{node}-{n}"), "relativePath": format!("SentryClips/2026-12-31_10-00-00/2026-12-31_10-00-{n:02}-front.mp4"), "encoder": "hevc_nvenc", "device": null, "deviceId": format!("node:node{node:08}@pci:0000:01:00.0"), "node": format!("rack {node} · NVIDIA GeForce RTX 4060"), "remote": true, "started": true, "fps": 100.0 }));
+        for (k, v) in over.as_object().unwrap() {
+            w[k] = v.clone();
+        }
+        w
+    };
+    let mut workers: Vec<Value> = (0..128).flat_map(|node| (0..8).map(move |n| (node, n))).map(|(node, n)| clip(node, n, json!({}))).collect();
+    workers.extend((0..15).map(|n| clip(2, 20 + n, json!({ "started": false, "waitingOnNode": true, "fps": null }))));
+    workers.push(worker(json!({ "itemId": "own", "encoder": "libx265", "hardware": false, "device": null, "deviceId": "cpu", "fps": 20.0 })));
+    let out = s.encoder_block(&json!({ "gpus": [] }), &jobs, &workers, &Value::Null, None);
+    assert_eq!((out["workers"].as_array().unwrap().len(), &out["workerCount"], &out["fps"]), (WORKERS_LISTED, &json!(1025), &json!(102_420)));
+    let servers = out["servers"].as_array().unwrap();
+    assert_eq!(servers.len(), 129);
+    assert_eq!(servers[0], json!({ "id": null, "name": null, "encoding": 1, "waiting": 0, "fps": 20 }), "this server first");
+    let two = servers.iter().find(|s| s["name"] == "rack 2").unwrap();
+    assert_eq!(*two, json!({ "id": "node:node00000002", "name": "rack 2", "encoding": 8, "waiting": 15, "fps": 800 }));
+    assert_eq!(out["devices"].as_array().unwrap().len(), 129);
+    let size = out.to_string().len();
+    assert!(size < 90_000, "{size} bytes");
+    // without nodes nothing is summed: the clips are all there
+    let own = s.encoder_block(&json!({ "gpus": [] }), &jobs, &workers[workers.len() - 1..], &Value::Null, None);
+    assert_eq!((&own["servers"], &own["workerCount"], own["workers"].as_array().unwrap().len()), (&json!([]), &json!(1), 1));
 }
 
 #[test]

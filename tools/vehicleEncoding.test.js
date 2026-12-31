@@ -272,9 +272,9 @@ test('the vehicle’s settings are saved with the numbers typed per device', asy
   const none = await save({ 'pci:1': '0' });
   assert.equal(none.sent, null);
   assert.match(none.error, /Turn on at least one device/);
-  const many = await save({ 'pci:1': '40', 'node:m1@pci:2': '30' });
-  assert.equal(many.sent, null);
-  assert.match(many.error, /1 to 64 clips at once in total/);
+  // (each device has its own most, all of them together none)
+  const many = await save({ 'pci:1': '400', 'node:m1@pci:2': '30' });
+  assert.deepEqual(many.sent.config.lanes, [{ device: 'pci:1', concurrency: 64 }, { device: 'node:m1@pci:2', concurrency: 30 }]);
   // one saved number follows the codec to its default device, as the job will
   const av1 = await save({}, { change: { codec: 'av1' } });
   assert.deepEqual(av1.rows, [0, 6, 0, 0]);

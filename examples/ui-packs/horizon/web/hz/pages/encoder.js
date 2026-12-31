@@ -11,7 +11,8 @@ import { backupCleanupHtml } from '/web/backupCleanup.js';
 import { fillServerClock } from '/web/serverClock.js';
 import { h, ico, api, conv, app, car, carRoot, size, perSec, pc, fixed, count, span, stampFull, watt, wh, cash, ok, toast, ask, act, local, segs, onSegs, pill, bar, panelHead, bus, debounce, CLIENT, liveDraw, clockPref, wall } from '../core.js';
 import { dial, setDial, ring, setRing } from '../gauges.js';
-import { splitDevices, deviceLabel, laneValue, jobLanes, groupMemory, groupBodyId, wireGroups } from '../nodelanes.js';
+import { manyAtWork, serversAtWork, drawServers, nodesLine, mostAtOnce } from '/web/nodeFleet.js';
+import { splitDevices, deviceLabel, laneValue, jobLanes, groupMemory, groupBodyId, wireGroups, clampLane, foldGroups } from '../nodelanes.js';
 
 const ACTIVE = new Set(['discovering', 'waiting', 'staging', 'encoding', 'writing-telemetry', 'verifying', 'copying', 'replacing', 'paused', 'paused_network']);
 const RUNNING = new Set(['discovering', 'waiting', 'staging', 'encoding', 'writing-telemetry', 'verifying', 'copying', 'replacing']);
@@ -32,7 +33,7 @@ const WHY = {
   INVALID_GROUP_SELECTION: 'Pick at least one clip group.',
   INVALID_BITRATE: 'Use a bitrate from 250 to 100000 kbit/s.',
   INVALID_CONCURRENCY: 'Conversions at once: 1 to 64.',
-  INVALID_LANES: 'These device settings cannot be used (1 to 64 in all).',
+  INVALID_LANES: 'These device settings cannot be used: 1 to 64 at once on each device.',
   DEVICE_UNSUPPORTED: 'One of the GPUs cannot encode this codec. Set it to 0 or choose the other codec.',
   JOB_ACTIVE: 'Another conversion is running. Pause or cancel it first.',
   BENCHMARK_ACTIVE: 'A dyno run is already going.',
@@ -161,6 +162,7 @@ export default {
       if (i.state === 'processing') {
         const w = workerOf(i.id);
         if (w?.waitingOnNode) return ['waiting on a node', 'org'];
+        if (!w && enc?.workerCount > enc?.workers?.length) return ['being worked on', 'cyan'];
         if (w) return [`encoding ${w.durationUs ? Math.round((w.outTimeUs / w.durationUs) * 100) : 0}%`, 'cyan'];
         if (snap?.state === 'discovering') return ['discovering', 'mag'];
         return [live?.waitingOnNode ? 'on a node / verify / save' : 'verify / save', 'mag'];
@@ -233,14 +235,14 @@ export default {
     function drawDyno() {
       const s = snap;
       const c = tally();
-      const fps = (enc?.workers || []).reduce((n, w) => n + (ok(w.fps) ? w.fps : 0), 0) || live?.fps || 0;
+      const fps = enc?.fps || live?.fps || 0;
       peak = Math.max(peak, fps);
       const top = Math.max(fps, peak); const want = top * 1.15 <= 960 ? (TACH.find((x) => x >= top * 1.15) || 960) : Math.ceil((top + 1000) / 1000) * 1000;
       if (want !== tachMax || !$('#e-tach').firstChild) {
         tachMax = want;
-        $('#e-tach').innerHTML = dial({ max: tachMax, majors: 6, label: 'Throughput', unit: 'fps', red: 0.85, fmt: (x) => (tachMax >= 1000 ? `${(x / 1000).toFixed(1)}k` : String(Math.round(x))), cls: 'tach' });
+        $('#e-tach').innerHTML = dial({ max: tachMax, majors: 6, label: 'Throughput', unit: 'fps', red: 0.85, fmt: (x) => (tachMax >= 1000 ? `${tachMax >= 10000 ? Math.round(x / 1000) : (x / 1000).toFixed(1)}k` : String(Math.round(x))), cls: 'tach' });
       }
-      setDial($('#e-tach'), fps, fps ? fixed(fps, 0) : '0', RUNNING.has(s?.state) ? 'frames / s' : !s && problem ? 'not shown' : 'engine off');
+      setDial($('#e-tach'), fps, fps >= 10000 ? `${fixed(fps / 1000, 1)}k` : fps ? fixed(fps, 0) : '0', RUNNING.has(s?.state) ? 'frames / s' : !s && problem ? 'not shown' : 'engine off');
       // (a skipped clip needed no work: the laps are the clips this job converts)
       const done = c ? c.completed + c.failed : 0;
       const laps = c ? c.total - c.skipped : 0;
@@ -269,11 +271,11 @@ export default {
         r('Time left', `${eta && s?.discoveryComplete === false ? '<span class="small faint">at least</span> ' : ''}${h(eta ? span(eta) : '—')}`, elapsed ? `running ${span(elapsed)}` : 'not running'),
         r(s?.config?.outputMode === 'separate' ? 'Copies smaller by' : 'Saved', h(size(s?.counters?.savedBytes)), srcB ? `${pc((1 - outB / srcB) * 100, 1)} smaller` : '—', 'grn'),
         r('Failed', c ? String(c.failed) : '—', c?.failed ? 'originals kept' : 'none', c?.failed ? 'red' : ''),
-        r('Lanes', `${live?.encodingNow ?? enc?.workers?.length ?? 0}<span class="faint">/${conc}</span>`, [`${live?.waitingOnNode || 0} clips waiting on nodes`, ...inHand()].join(' · ')),
+        r('Lanes', `${(live?.encodingNow ?? enc?.workerCount ?? 0).toLocaleString()}<span class="faint">/${conc.toLocaleString()}</span>`, [`${(live?.waitingOnNode || 0).toLocaleString()} clips waiting on nodes`, ...inHand()].join(' · ')),
         r('Fuel used', h(enc?.run && ok(enc.run.wh) ? wh(enc.run.wh) : '—'), [enc?.run && ok(enc.run.cost) ? cash(enc.run.cost, cur) : enc?.run?.avgW ? `avg ${watt(enc.run.avgW)}` : 'not measured', enc?.run?.nodeWh > 0 ? `${wh(enc.run.nodeWh)} on nodes` : ''].filter(Boolean).join(' · ')),
         // with nodes: every server's power now, this one and each node
         ...(power?.combined && power.nodes?.length ? [r('All servers', h(watt(power.combined.totalW)),
-          [`this ${ok(power.totalW) ? Math.round(power.totalW) : '—'}`, ...power.nodes.map((n) => `${n.name} ${n.online && ok(n.totalW) ? Math.round(n.totalW) : n.online ? '?' : 'off'}`)].join(' · '))] : [])
+          [`this ${ok(power.totalW) ? Math.round(power.totalW) : '—'}`, ...nodesLine(power.nodes, (n) => `${n.name} ${n.online && ok(n.totalW) ? Math.round(n.totalW) : n.online ? '?' : 'off'}`)].join(' · '))] : [])
       ].join('');
       el.querySelector('.dyno').classList.toggle('revving', RUNNING.has(s?.state));
       status(s ? `${(s.state || '').replace('_', ' ')} · lap ${done}/${laps}` : problem ? 'not shown' : 'engine off');
@@ -306,7 +308,9 @@ export default {
           ctl = `<div class="live-ctl"><span class="small dim">Cylinders firing (conversions at once), for the running job</span><div class="row"><button class="btn icon" type="button" data-cc="-1" aria-label="Fewer at once (−)">${ico('minus')}</button><output class="cc num" id="e-cc" aria-live="polite">${cc}</output><button class="btn icon" type="button" data-cc="1" aria-label="More at once (+)">${ico('plus')}</button></div>${liveCpu(s)}</div>`;
         }
       }
-      const blocks = (devs.length ? devs : ws.length ? [{ name: 'CPU', workers: ws.length }] : []).map((d) => {
+      // (many nodes, or more clips than there are blocks for: a line for each server)
+      const many = manyAtWork(enc);
+      const blocks = many ? '' : (devs.length ? devs : ws.length ? [{ name: 'CPU', workers: ws.length }] : []).map((d) => {
         const mine = ws.filter((w) => (devs.length ? ((w.deviceId || w.device || null) === (d.id || null) || (!d.id && !w.deviceId)) : true));
         const fps = mine.reduce((n, w) => n + (ok(w.fps) ? w.fps : 0), 0);
         return `<div class="block"><div class="block-h"><b>${h(d.name || d.id || 'CPU')}</b><span class="small faint mono">${h(d.encoder || '')}${d.hardware ? ' · hardware' : d.encoder ? ' · software' : ''}</span><span class="num small">${fixed(fps, 0)} fps</span></div>
@@ -318,23 +322,31 @@ export default {
           ${ok(d.video) || ok(d.busy) ? `<p class="tiny faint">${ok(d.video) ? `video engine ${pc(d.video)}` : ''}${ok(d.busy) ? ` · busy ${pc(d.busy)}` : ''}</p>` : ''}</div>`;
       }).join('');
       if (!$('#e-cyl .blocks')) $('#e-cyl').innerHTML = `${panelHead(`${ico('engine')}Cylinders`, '<span class="small dim" id="e-cyln"></span>')}<div id="e-ctl"></div><div class="blocks"></div>`;
-      $('#e-cyln').textContent = [`${ws.length} firing`, `${live?.waitingOnNode || 0} waiting on nodes`, ...inHand()].join(' · ');
-      setHtml($('#e-cyl .blocks'), blocks || '<p class="small dim">No lane is firing. Start a conversion and each device shows up here as an engine block, one cylinder per clip being converted.</p>');
+      $('#e-cyln').textContent = [`${(enc?.workerCount ?? 0).toLocaleString()} firing`, `${(live?.waitingOnNode || 0).toLocaleString()} waiting on nodes`, ...inHand()].join(' · ');
+      if (many) {
+        drawn.delete($('#e-cyl .blocks'));
+        drawServers($('#e-cyl .blocks'), serversAtWork(enc, { lanes: s?.config?.lanes, devices, power }), { key: 'hz:servers', classes: { input: 'in', btn: 'btn sm' } });
+      } else setHtml($('#e-cyl .blocks'), blocks || '<p class="small dim">No lane is firing. Start a conversion and each device shows up here as an engine block, one cylinder per clip being converted.</p>');
       // the live controls only change when the job's settings do, and never under the user's finger
       const ctlBox = $('#e-ctl');
       if (ctlBox.contains(document.activeElement) && drawn.has(ctlBox) && ctl) return;
       if (ccTimer && ctl.includes('data-cc')) return;
       if (!setHtml(ctlBox, ctl)) return;
       wireGroups(ctlBox, groupMem);
+      foldLanes(ctlBox, 'live', () => snap?.config?.codec, async (ids, n, btn) => {
+        const l = [...el.querySelectorAll('[data-lane]')].map((i) => [i.dataset.lane, ids.includes(i.dataset.lane) ? n : i.value]);
+        return Boolean(await setLanes(btn, () => l, ''));
+      });
       ctlBox.oninput = () => groupTotals(ctlBox);
       el.querySelectorAll('[data-cc]').forEach((b) => { b.onclick = () => bump(Number(b.dataset.cc)); });
-      const setLanes = (btn, read) => act(btn, async () => {
-        const l = read().map(([device, n]) => ({ device, concurrency: Math.max(0, Math.min(64, Number(n) || 0)) }));
+      const setLanes = (btn, read, said = 'Lanes changed for the running job.') => act(btn, async () => {
+        const l = read().map(([device, n]) => ({ device, concurrency: clampLane(devAnswer, { id: device }, n) }));
         take(must(await call('setLanes', { jobId: snap.id, lanes: l })), true);
         // (the box is not drawn again under the user's finger: the button just pressed lets go of it)
         if (ctlBox.contains(document.activeElement)) document.activeElement.blur();
         drawAll();
-        toast('Lanes changed for the running job.');
+        if (said) toast(said);
+        return true;
       });
       $('#e-lanes')?.addEventListener('click', (e) => setLanes(e.currentTarget, () => [...el.querySelectorAll('[data-lane]')].map((i) => [i.dataset.lane, i.value])));
       $('#e-lanesheet')?.addEventListener('click', (e) => setLanes(e.currentTarget, () => devices.map((d) => [d.id, laneNext(d)])));
@@ -482,6 +494,10 @@ export default {
       });
       f.oninput = () => { read(); save(); groupTotals(f); cpuNote(); };
       wireGroups(f, groupMem);
+      foldLanes(f, 'next', () => form.codec, (ids, n) => {
+        f.querySelectorAll('[name^="lane:"]').forEach((i) => { if (ids.includes(i.name.slice(5))) i.value = n; });
+        f.oninput();
+      });
       showSaved(veh);
       cpuNote();
     }
@@ -500,10 +516,10 @@ export default {
     // this server's devices as inputs; each node that lists its GPUs as an engine block that opens
     function laneFields(list, scope, valueOf) {
       const { own, nodes } = splitDevices(list);
-      const field = (d, label) => `<label class="fld lane-in">${h(label)}<input class="in num" type="number" inputmode="numeric" min="0" max="64" ${scope === 'live' ? `data-lane="${h(d.id)}"` : `name="lane:${h(d.id)}"`} data-lane-value value="${h(valueOf(d))}"></label>`;
+      const field = (d, label) => `<label class="fld lane-in">${h(label)}<input class="in num" type="number" inputmode="numeric" min="0" max="${mostAtOnce(devAnswer, d)}" ${scope === 'live' ? `data-lane="${h(d.id)}"` : `name="lane:${h(d.id)}"`} data-lane-value value="${clampLane(devAnswer, d, valueOf(d))}"></label>`;
       const blocks = nodes.map((g) => {
-        const total = g.devices.reduce((n, d) => n + (Number(valueOf(d)) || 0), 0);
-        return `<div class="nblock${g.online ? '' : ' offline'}${total ? '' : ' is-off'}" data-group-box>
+        const total = g.devices.reduce((n, d) => n + clampLane(devAnswer, d, valueOf(d)), 0);
+        return `<div class="nblock${g.online ? '' : ' offline'}${total ? '' : ' is-off'}" data-group-box data-nf-name="${h(g.name)}" data-nf-off="${g.online ? 0 : 1}">
           <button type="button" class="nblock-h" data-node-group="${scope}|${h(g.key)}" aria-expanded="false" aria-controls="${groupBodyId(scope, g.key)}">
             ${ico('nodes')}<span class="nblock-n"><b>${h(g.name)}</b><span class="small faint">${g.online ? 'online' : 'offline: check it under Nodes'} · ${h(count(g.devices.length, 'device'))}</span></span>
             <span class="nblock-t num" data-group-total>${total ? h(count(total, 'cylinder')) : 'off'}</span>${ico('down', 'i chev')}</button>
@@ -519,6 +535,12 @@ export default {
         if (out) out.textContent = n ? count(n, 'cylinder') : 'off';
         box.classList.toggle('is-off', n === 0);
       });
+      folds.get(root)?.refresh();
+    }
+    // many nodes: folded, with one number for all of them
+    const folds = new Map();
+    function foldLanes(root, scope, codec, set) {
+      folds.set(root, foldGroups(root, `hz:${scope}`, { answer: () => devAnswer, codec, set, done: (text) => toast(text), classes: { input: 'in num', btn: 'btn sm', field: 'fld' } }));
     }
     const save = () => { local.set('enc.form', form); showDiffers(); };
     // Save automatic replaces the vehicle's saved settings with the sheet: said when they are not the same
@@ -583,7 +605,7 @@ export default {
         verifyMode: form.verifyMode
       };
       if (devices.length > 1) {
-        const lanes = devices.map((d) => ({ device: d.id, concurrency: Math.max(0, Math.min(64, laneNext(d))) })).filter((l) => l.concurrency > 0);
+        const lanes = devices.map((d) => ({ device: d.id, concurrency: clampLane(devAnswer, d, laneNext(d)) })).filter((l) => l.concurrency > 0);
         if (!lanes.length) throw new Error('Turn on at least one device.');
         cfg.lanes = lanes;
       } else cfg.concurrency = Math.max(1, Math.min(64, Math.round(form.concurrency || 1)));

@@ -4,6 +4,7 @@ import { h, ico, api, app, car, size, perSec, pc, fixed, count, span, since, sta
 import { dial, setDial, fuel, setFuel, spark } from '../gauges.js';
 import { alertButton, wireAlertButtons } from '../alertgo.js';
 import { fullIn } from '/web/fullIn.js';
+import { nodeRows, manyAtWork, clipsAtWork, workWords } from '/web/nodeFleet.js';
 import '/web/units.js';
 
 // temperatures in the one unit choice (web/units.js): °F with miles, °C with kilometres
@@ -207,9 +208,11 @@ export default {
         const parts = [ok(cpu) && `CPU ${watt(cpu)}`, ok(gpu) && `GPU ${watt(gpu)}`].filter(Boolean);
         return `${watt(w)}${parts.length ? ` (${parts.join(' · ')})` : ''}`;
       };
-      const rows = [['This server', split(tot, p.cpuW, p.gpuW, p.cpuUnavailable)], ...p.nodes.map((n) => [n.name, !n.online ? 'offline' : ok(n.totalW) || CPU_NA_SHORT[n.cpuUnavailable] ? split(n.totalW, n.cpuW, n.gpuW, n.cpuUnavailable) : 'unknown'])];
+      const srv = (list) => list.map(([k, v]) => `<span class="srv"><b>${h(k)}</b> ${h(v)}</span>`).join(' · ');
+      const nodes = nodeRows('hz:power', p.nodes, (n) => [n.name, !n.online ? 'offline' : ok(n.totalW) || CPU_NA_SHORT[n.cpuUnavailable] ? split(n.totalW, n.cpuW, n.gpuW, n.cpuUnavailable) : 'unknown'], (list) => `<span class="m-s small faint">${srv(list)}</span>`);
+      const rows = [['This server', split(tot, p.cpuW, p.gpuW, p.cpuUnavailable)], ...nodes.rows];
       return `<div class="meter"><div class="m-top"><span class="m-l">All servers</span><b class="m-v num">${h(watt(c.totalW))}</b></div>${bar(ofPeak(c.totalW, c.peakW), 'org')}`
-        + `<span class="m-s small faint">${rows.map(([k, v]) => `<span class="srv"><b>${h(k)}</b> ${h(v)}</span>`).join(' · ')}<br>${h(peakText(c.totalW, c.peakW))}today ${h(wh(c.todayWh))}${ok(c.todayCost) ? ` ${h(cash(c.todayCost, cur))}` : ''} · week ${h(wh(c.weekWh))}${ok(c.weekCost) ? ` ${h(cash(c.weekCost, cur))}` : ''}</span></div>`;
+        + `<span class="m-s small faint">${srv(rows)}<br>${h(peakText(c.totalW, c.peakW))}today ${h(wh(c.todayWh))}${ok(c.todayCost) ? ` ${h(cash(c.todayCost, cur))}` : ''} · week ${h(wh(c.weekWh))}${ok(c.weekCost) ? ` ${h(cash(c.weekCost, cur))}` : ''}</span>${nodes.fold}</div>`;
     }
     function drawStats() {
       const s = stats;
@@ -260,8 +263,8 @@ export default {
         <div class="tblwrap"><table class="tbl"><thead><tr><th>Process</th><th class="r">CPU</th><th class="r">Memory</th><th class="r">GPU</th></tr></thead><tbody>${procs.slice(0, 8).map((x) => `<tr><td><span class="mono">${h(x.name)}</span> <span class="faint small">${h(x.pid)}</span></td><td class="r num">${pc(x.cpu, 1)}</td><td class="r num">${size(x.memB)}</td><td class="r num">${ok(x.gpuVideo) ? pc(x.gpuVideo) : '—'}</td></tr>`).join('')}</tbody></table></div>`;
       // encoder + storage
       const e = s.encoder;
-      $('#d-enc').innerHTML = e ? `<div class="row"><span class="pill ${e.running ? 'cyan' : 'org'}">${h(e.state || 'idle')}</span><span class="small dim">${e.workers.length} of ${e.concurrency ?? '—'} lanes busy${e.device ? ` · ${h(e.device.encoder)}${e.device.gpuName ? ` on ${h(e.device.gpuName)}` : ''}` : ''}</span></div>
-          ${e.workers.map((w) => `<div class="lane-mini"><span class="mono ell small">${h(String(w.relativePath || '').split('/').pop())}</span>${bar(w.durationUs ? (w.outTimeUs / w.durationUs) * 100 : 0)}<span class="num small">${ok(w.fps) ? `${Math.round(w.fps)} fps` : ''}</span></div>`).join('')}
+      $('#d-enc').innerHTML = e ? `<div class="row"><span class="pill ${e.running ? 'cyan' : 'org'}">${h(e.state || 'idle')}</span><span class="small dim">${clipsAtWork(e).toLocaleString()} of ${(e.concurrency ?? '—').toLocaleString()} lanes busy${e.device ? ` · ${h(e.device.encoder)}${e.device.gpuName ? ` on ${h(e.device.gpuName)}` : ''}` : ''}</span></div>
+          ${manyAtWork(e) ? `<p class="small">${h(workWords(e))}</p>` : e.workers.map((w) => `<div class="lane-mini"><span class="mono ell small">${h(String(w.relativePath || '').split('/').pop())}</span>${bar(w.durationUs ? (w.outTimeUs / w.durationUs) * 100 : 0)}<span class="num small">${ok(w.fps) ? `${Math.round(w.fps)} fps` : ''}</span></div>`).join('')}
           <p class="small faint">${fixed(e.run?.clips)} clips this run, ${size(e.run?.savedB)} smaller${e.run && ok(e.run.wh) ? ` · ${wh(e.run.wh)}${e.run.nodeWh > 0 ? ` (${wh(e.run.nodeWh)} on nodes)` : ''}` : ''}</p>` : '<p class="small dim">The engine is idle. No conversion is running.</p>' + (admin ? '<a class="btn sm" href="#/encoder?new=1">' + ico('play') + 'Start a conversion</a>' : '');
       $('#d-fs').innerHTML = (s.filesystems || []).map((f) => {
         const u = ok(f.usedB) && f.totalB ? (f.usedB / f.totalB) * 100 : null;

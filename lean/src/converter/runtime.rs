@@ -525,6 +525,8 @@ impl Converter {
         // pages say so under "Clips at once" when it is below the setting
         if let Value::Object(m) = &mut v {
             m.insert("cpuLimits".into(), self.service.cpu_limits());
+            // (the most a page lets one choose: on one device of this server, on one of a node's)
+            m.insert("limits".into(), json!({ "device": super::contracts::CONCURRENCY_MAX, "nodeDevice": super::service::lanes::NODE_MAX_AT_ONCE }));
         }
         Ok(v)
     }

@@ -8,6 +8,7 @@ import {
 } from '../core.js';
 import { follow, counts, STATE_TEXT, ACTIVE, CODEC } from '../conv.js';
 import { fullIn } from '/web/fullIn.js';
+import { nodeRows, manyAtWork, workWords } from '/web/nodeFleet.js';
 import '/web/units.js';
 import { alertButton, pickAlertCar } from '../alertButton.js';
 
@@ -105,10 +106,12 @@ function allServers(p, cur) {
   const c = p.combined;
   if (!c || !p.nodes?.length) return '';
   const split = (w, cpu, gpu, na) => [fin(w) && watts(w), fin(cpu) && `CPU ${watts(cpu)}`, fin(gpu) && `GPU ${watts(gpu)}`].filter(Boolean).join(' · ') || 'not measured';
-  const rows = [['This server', split(p.totalW, p.cpuW, p.gpuW, p.cpuUnavailable)], ...p.nodes.map((n) => [n.name, !n.online ? 'offline' : fin(n.totalW) || CPU_NA_SHORT[n.cpuUnavailable] ? split(n.totalW, n.cpuW, n.gpuW, n.cpuUnavailable) : 'unknown'])];
+  const lines = (list) => list.map(([k, v]) => `${esc(k)}: ${esc(v)}`).join('<br>');
+  const nodes = nodeRows('aurora:power', p.nodes, (n) => [n.name, !n.online ? 'offline' : fin(n.totalW) || CPU_NA_SHORT[n.cpuUnavailable] ? split(n.totalW, n.cpuW, n.gpuW, n.cpuUnavailable) : 'unknown'], (list) => `<span class="muted tiny">${lines(list)}</span>`);
+  const rows = [['This server', split(p.totalW, p.cpuW, p.gpuW, p.cpuUnavailable)], ...nodes.rows];
   return `<div class="stat"><span class="stat-label"><span>${icon('bolt', 'ico-sm')} All servers</span><span>${c.reporting}/${c.servers} reporting</span></span>
         <span class="stat-val">${fin(c.totalW) ? watts(c.totalW) : 'not measured'}</span>
-        <span class="muted tiny">${rows.map(([k, v]) => `${esc(k)}: ${esc(v)}`).join('<br>')}<br>today ${energy(c.todayWh)}${fin(c.todayCost) ? ` (${money(c.todayCost, cur)})` : ''} · week ${energy(c.weekWh)}${fin(c.weekCost) ? ` (${money(c.weekCost, cur)})` : ''}</span></div>`;
+        <span class="muted tiny">${lines(rows)}<br>today ${energy(c.todayWh)}${fin(c.todayCost) ? ` (${money(c.todayCost, cur)})` : ''} · week ${energy(c.weekWh)}${fin(c.weekCost) ? ` (${money(c.weekCost, cur)})` : ''}</span>${nodes.fold}</div>`;
 }
 
 function serverHtml(s, hist) {
@@ -167,7 +170,7 @@ function encoderHtml(snap, enc, problem) {
   const active = ACTIVE.has(snap.state);
   return `<div class="row" style="gap:18px;flex-wrap:nowrap">${ring(frac, { size: 92, stroke: 9, cls: 'violet', label: `${pct(frac * 100)} done` })}
     <div style="min-width:0"><p class="stat-big">${pct(frac * 100)}</p><p class="muted small">${esc(STATE_TEXT[snap.state] || snap.state)} · ${c.done}/${c.total} clips · ${esc(CODEC[snap.config?.codec] || '')}</p>
-    ${active && enc?.devices?.length ? `<p class="muted tiny">${enc.devices.map((d) => `${esc(d.name || 'CPU')} ×${d.workers}`).join(' · ')}</p>` : ''}
+    ${active && enc?.devices?.length ? `<p class="muted tiny">${manyAtWork(enc) ? esc(workWords(enc)) : enc.devices.map((d) => `${esc(d.name || 'CPU')} ×${d.workers}`).join(' · ')}</p>` : ''}
     ${snap.counters?.savedBytes ? `<p class="small" style="color:#c9ffe9">${snap.config?.outputMode === 'separate' ? `copies ${bytes(snap.counters.savedBytes)} smaller` : `${bytes(snap.counters.savedBytes)} saved`}</p>` : ''}</div></div>
     <div class="actions start"><a class="btn sm" href="#/encoder">${icon('orbit')} ${active ? 'Watch it' : 'Open the Encoder'}</a></div>`;
 }

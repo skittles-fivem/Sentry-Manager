@@ -1,6 +1,7 @@
 // Nodes: other servers that convert clips for this one (each one is an extra
 // engine on the Encoder page), and this server working as a node for another.
 import { h, ico, api, app, toast, ask, askText, act, stamp, since, count, pill, panelHead, blank, local, selecting, liveDraw } from '../core.js';
+import { FEW, nodesHtml, wireNodes } from '/web/nodeFleet.js';
 
 export default {
   async mount(el, { alive, status }) {
@@ -9,9 +10,12 @@ export default {
     let saving = false;
 
     async function draw(force = true) {
-      const { nodes, worker } = await api('/api/nodes');
-      const benches = Object.fromEntries(await Promise.all(nodes.map(async (n) => [n.id, (await api(`/api/nodes/${encodeURIComponent(n.id)}/benchmark`).catch(() => ({}))).benchmark || null])));
-      if (!on) return;
+      const got = await api('/api/nodes');
+      if (on) paint(got, force);
+    }
+    function paint(got, force = true) {
+      const { nodes, worker } = got;
+      const benches = Object.fromEntries(nodes.map((n) => [n.id, n.benchmark || null]));
       const running = Object.values(benches).some((b) => b?.state === 'running');
       const typing = [...el.querySelectorAll('#n-pair input')].some((i) => i.value) || (el.contains(document.activeElement) && document.activeElement.matches('input, select'));
       if (!force && typing) { later(4000); return; }
@@ -55,7 +59,7 @@ export default {
         <div class="cols">
           <div class="stack">
             <div class="ph strip"><h2>${ico('nodes')}Nodes this server uses</h2><span class="small dim">${count(nodes.length, 'node')}</span></div>
-            ${nodes.map(card).join('') || `<section class="panel hud">${blank('No nodes yet. Pair one below.')}</section>`}
+            ${nodes.length > FEW ? `<section class="panel hud">${nodesHtml(nodes, card, { key: 'hz:nodes', classes: { input: 'in', btn: 'btn sm' } })}</section>` : nodes.map(card).join('') || `<section class="panel hud">${blank('No nodes yet. Pair one below.')}</section>`}
             <form class="panel hud orange form" id="n-pair">
               ${panelHead(`${ico('plus')}Pair a node`)}
               <div class="grid2">
@@ -84,6 +88,7 @@ export default {
         </div>`;
       status(`${count(nodes.length, 'node')}${worker.enabled ? ' · node mode on' : ''}`);
       wire(nodes, worker);
+      wireNodes(el, 'hz:nodes', () => paint(got));
       later(running ? 2500 : nodes.length ? 6000 : 0);
     }
     // (a read that failed is tried again)

@@ -27,7 +27,11 @@ const ACTIVE_STATES: [&str; 10] = ["discovering", "waiting", "staging", "encodin
 const PROFILE_IDS: [&str; 6] = ["conservative", "balanced", "aggressive", "custom", "quality", "smallest"];
 const ITEM_STATE_KEYS: [&str; 4] = ["queued", "completed", "skipped", "failed"];
 const PRIVATE_WORDS: [&str; 12] = ["telemetry", "sei", "nal", "payload", "owned", "publication", "stdout", "stderr", "stack", "exception", "process", "runner"];
-pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+/// What a page sends: the lanes of 1,024 nodes, each with a GPU and a CPU, are about 130 KB
+pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
+/// This server's own answers whose size follows the number of nodes (the devices, automatic
+/// conversion): about 0.8 KB for each node, and its lane again for each vehicle that has one
+pub const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_SNAPSHOT_BYTES: usize = 512 * 1024;
 const PATH_KEYS: [&str; 3] = ["sourceRoot", "destinationRoot", "defaultPath"];
 
@@ -227,7 +231,8 @@ pub fn bounded(value: &Value, limit: usize, strip: bool, finite: bool) -> R<Valu
     let mut units = 0usize;
     fn visit(v: &Value, key: &str, limit: usize, strip: bool, finite: bool, nodes: &mut usize, units: &mut usize) -> R<Option<Value>> {
         *nodes += 1;
-        if *nodes > 20_000 {
+        // (a value is some 16 bytes with its key)
+        if *nodes > 20_000.max(limit / 16) {
             return fail("PAYLOAD_TOO_LARGE");
         }
         if strip && private_key(key) {
@@ -327,14 +332,18 @@ pub fn sanitize_snap(snap: &super::service::Snap) -> R<Value> {
 
 /// The clips of a job sent to the pages at most
 const LISTED: usize = 256;
-/// Of those, the latest failed ones and the latest converted ones that go before the waiting ones
+/// Of those, the ones being worked on, the latest failed ones and the latest converted ones that go
+/// before the others: with many nodes, thousands are in hand and would take every place
+const LISTED_WORKING: usize = 64;
 const LISTED_FAILED: usize = 100;
 const LISTED_DONE: usize = 80;
+/// ... and the next waiting ones that go before more clips being worked on
+const LISTED_NEXT: usize = 10;
 
 /// A snapshot of more than 256 clips (head: its fields, "items" among them), with the clips
-/// counted: the active clip and every other one being worked on, some of the latest failed and of
-/// the latest converted ones, then the next waiting ones; room left goes to more failed ones and
-/// the last ones of the list. (The latest are those furthest down the list, which is worked from
+/// counted: the active clip and the first ones being worked on, some of the latest failed and of
+/// the latest converted ones, a few of the next waiting ones, then the other ones being worked on
+/// and the other waiting ones; room left goes to more failed ones and the last ones of the list. (The latest are those furthest down the list, which is worked from
 /// its start: near enough, not the exact order they ended in.) `facts(n)` tells of clip
 /// n as the snapshot shows it stored: its state (when a string), whether its resultCode holds
 /// "cleanup-pending", and whether its id is the job's activeItemId; `item(n)` is the clip as
@@ -396,9 +405,11 @@ fn truncated<'a>(head: &Map<String, Value>, count: usize, facts: impl Fn(usize) 
         let share = |n: usize| n * limit / LISTED;
         let order = active_index
             .into_iter()
-            .chain(working.iter().copied())
+            .chain(working.iter().take(share(LISTED_WORKING)).copied())
             .chain(failed.iter().rev().take(share(LISTED_FAILED)).copied())
             .chain(done.iter().rev().take(share(LISTED_DONE)).copied())
+            .chain(waiting.iter().take(share(LISTED_NEXT)).copied())
+            .chain(working.iter().copied())
             .chain(waiting.iter().copied())
             .chain(failed.iter().rev().copied())
             .chain((0..count).rev());
@@ -452,7 +463,7 @@ pub fn sanitize_live_progress(p: &Value) -> R<Value> {
     for k in ["waitingOnNode", "encodingNow", "waitingForMemory", "preparing", "finishing"] {
         if let Some(v) = m.get(k) {
             match super::jobstore::normalize::safe_int_of(v) {
-                Some(n) if (0..=10_000).contains(&n) => {
+                Some(n) if (0..=1_000_000).contains(&n) => {
                     out.insert(k.into(), json!(n));
                 }
                 _ => return fail("INVALID_PROGRESS"),
@@ -589,7 +600,9 @@ pub fn validate_start_config(p: Option<&Value>, replacement: &str) -> R<Value> {
     if if profile == "quality" { !quality_ok } else { has("qualityLevel") } {
         return fail("INVALID_QUALITY");
     }
-    if has("concurrency") && !contracts::is_valid_concurrency(&m["concurrency"]) {
+    // (sent beside the lanes it is their sum)
+    let number_ok = if m.get("lanes").is_some_and(|l| !l.is_null()) { contracts::is_valid_concurrency } else { contracts::is_valid_at_once };
+    if has("concurrency") && !number_ok(&m["concurrency"]) {
         return fail("INVALID_CONCURRENCY");
     }
     let no_target = profile == "custom" || profile == "quality" || profile == contracts::SMALLEST_PROFILE_ID;
@@ -644,7 +657,8 @@ pub fn validate_start_config(p: Option<&Value>, replacement: &str) -> R<Value> {
                 } else {
                     o.insert("lanes".into(), l.clone());
                 }
-                o.insert("concurrency".into(), json!(contracts::lanes_total(l)));
+                let total = contracts::lanes_total(l);
+                o.insert("concurrency".into(), json!(if cpu_only { total.min(contracts::CONCURRENCY_MAX) } else { total }));
             }
             None => {
                 o.shift_remove("lanes");
@@ -1001,7 +1015,7 @@ impl Bridge {
     /// owner's own jobs too: { <job id>: { why, since, code, sourceRoot, automatic } }. No key
     /// when none is.
     fn auto_answer(&self, auto: &super::auto_convert::Auto, state: &Value) -> R<Value> {
-        let mut out = bounded(state, MAX_PAYLOAD_BYTES, false, true)?;
+        let mut out = bounded(state, MAX_ANSWER_BYTES, false, true)?;
         let paused: Map<String, Value> = self.service.list_summaries().unwrap_or_default().iter().filter_map(|j| {
             let mut p = auto.pause_reason(j)?;
             p["sourceRoot"] = j["config"]["sourceRoot"].clone();
@@ -1059,7 +1073,7 @@ impl Bridge {
             }
             "setConcurrency" => {
                 let m = p.and_then(Value::as_object);
-                if !m.is_some_and(|m| m.len() == 2 && m.get("concurrency").is_some_and(contracts::is_valid_concurrency)) {
+                if !m.is_some_and(|m| m.len() == 2 && m.get("concurrency").is_some_and(contracts::is_valid_at_once)) {
                     return fail("INVALID_CONCURRENCY");
                 }
                 let m = m.unwrap();
@@ -1104,7 +1118,7 @@ impl Bridge {
                 let Some(d) = self.extras().devices else { return fail("DEVICES_UNAVAILABLE") };
                 // (a list without the paired nodes is not answered as the list: Node's thrown error)
                 let Ok(list) = d() else { return fail("OPERATION_FAILED") };
-                bounded(&list, MAX_PAYLOAD_BYTES, false, true)
+                bounded(&list, MAX_ANSWER_BYTES, false, true)
             }
             "resume" => {
                 let id = job_id(p)?;
@@ -1395,8 +1409,9 @@ mod snap_tests {
             if let Some(a) = active_index {
                 add(a, &mut selected);
             }
-            let (some_failed, some_done) = (100 * limit / 256, 80 * limit / 256);
-            let chosen = working.iter().chain(failed.iter().rev().take(some_failed)).chain(done.iter().rev().take(some_done)).chain(&waiting).chain(failed.iter().rev());
+            let share = |n: usize| n * limit / 256;
+            let first = working.iter().take(share(64)).chain(failed.iter().rev().take(share(100))).chain(done.iter().rev().take(share(80))).chain(waiting.iter().take(share(10)));
+            let chosen = first.chain(&working).chain(&waiting).chain(failed.iter().rev());
             for &n in chosen {
                 if selected.len() >= limit {
                     break;
@@ -1453,6 +1468,37 @@ mod snap_tests {
 
     fn sent(s: &Value, state: &str) -> Vec<String> {
         s["items"].as_array().unwrap().iter().filter(|i| i["state"] == state).map(|i| i["id"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// 128 nodes have 3,000 clips in hand: the failed, converted and next ones are still listed.
+    #[test]
+    fn a_fleets_clips_in_hand_leave_room_for_the_others() {
+        let mut job = big_job("");
+        for (i, item) in job["items"].as_array_mut().unwrap().iter_mut().enumerate() {
+            item["state"] = json!(match i { 0..=499 => "completed", 500..=619 => "failed", 620..=2899 => "processing", _ => "queued" });
+        }
+        let s = sanitize_snapshot(&job).unwrap();
+        assert_eq!(s["items"].as_array().unwrap().len(), 256);
+        assert_eq!(["processing", "failed", "completed", "queued"].map(|state| sent(&s, state).len()), [66, 100, 80, 10], "the active one, 64 and the one place left");
+        assert_eq!(sent(&s, "processing")[0], "i0620");
+        assert_eq!(sent(&s, "queued")[0], "i2900");
+        assert_eq!(s["itemStateCounts"]["failed"], 120);
+    }
+
+    /// The answers about 1,024 nodes are not refused as too large.
+    #[test]
+    fn answers_about_a_fleet_fit() {
+        let device = |n: usize, d: &str| json!({ "id": format!("node:{n:012}@{d}"), "kind": "node", "nodeId": format!("{n:012}"), "nodeName": format!("rack {n}"), "deviceId": d, "deviceKind": "gpu", "deviceName": "NVIDIA GeForce RTX 4060",
+            "name": format!("rack {n} · NVIDIA GeForce RTX 4060"), "isDefault": true, "node": null, "index": null, "pci": null, "slots": 8, "online": true, "encoders": { "h265": "hevc_nvenc", "av1": "av1_nvenc" }, "cpuFallback": { "h265": "libx265", "av1": "libsvtav1" } });
+        let devices: Vec<Value> = (0..1024).flat_map(|n| [device(n, "pci:0000:01:00.0"), device(n, "cpu")]).collect();
+        let answer = json!({ "devices": devices, "defaultDevice": "cpu" });
+        assert_eq!(bounded(&answer, MAX_ANSWER_BYTES, false, true).unwrap(), answer);
+        let lanes: Vec<Value> = (0..1024).map(|n| json!({ "device": format!("node:{n:012}@pci:0000:01:00.0"), "concurrency": 8 })).collect();
+        let configs: Vec<Value> = (0..20).map(|v| json!({ "sourceRoot": format!("/footage/{v}"), "lanes": lanes })).collect();
+        let auto = json!({ "settings": { "enabled": true, "configs": configs }, "status": {}, "saved": [] });
+        assert!(bounded(&auto, MAX_ANSWER_BYTES, false, true).is_ok());
+        // and what a page sends to change them all
+        assert!(bounded(&json!({ "jobId": "j", "lanes": lanes }), MAX_PAYLOAD_BYTES, false, false).is_ok());
     }
 
     #[test]
@@ -1855,6 +1901,15 @@ mod tests {
         assert_eq!((smallest.get("lanes"), &smallest["concurrency"]), (None, &json!(3)));
         let balanced = validate_start_config(Some(&config("balanced")), "available").unwrap();
         assert_eq!((&balanced["lanes"], &balanced["concurrency"]), (&lanes, &json!(3)));
+        // a fleet's lanes, their sum beside them; without lanes a number is one device's
+        let mut fleet = config("balanced");
+        fleet["lanes"] = (0..128).map(|n| json!({ "device": format!("node:{n:012}"), "concurrency": 8 })).collect();
+        fleet["concurrency"] = json!(1024);
+        assert_eq!(validate_start_config(Some(&fleet), "available").unwrap()["concurrency"], 1024);
+        fleet["profileId"] = json!("smallest");
+        assert_eq!(validate_start_config(Some(&fleet), "available").unwrap()["concurrency"], 64, "this server's CPU alone");
+        fleet["lanes"] = Value::Null;
+        assert_eq!(validate_start_config(Some(&fleet), "available").unwrap_err().code, "INVALID_CONCURRENCY");
         std::fs::remove_dir_all(&base).unwrap();
     }
 

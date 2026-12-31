@@ -731,14 +731,29 @@ fn a_nodes_number_set_by_the_owner_is_every_vehicles_and_stays_until_they_change
 }
 
 #[test]
-fn a_nodes_number_never_makes_the_lanes_more_than_fit() {
+fn a_nodes_number_is_not_cut_for_the_other_lanes() {
     let lanes = json!([{ "device": GPU, "concurrency": 62 }, { "device": NODE_KEY, "concurrency": 1 }]);
     let ids = [NODE_KEY.to_string()];
     let more = lanes_with_count(&lanes, &ids, 8).unwrap();
-    assert_eq!(more, json!([{ "device": GPU, "concurrency": 62 }, { "device": NODE_KEY, "concurrency": 2 }]));
+    assert_eq!(more, json!([{ "device": GPU, "concurrency": 62 }, { "device": NODE_KEY, "concurrency": 8 }]), "64 is one device's most, not all of them's");
     assert!(normalize_lanes(&more).is_ok());
     assert!(lanes_with_count(&lanes, &ids, 1).is_none(), "nothing to change");
     assert!(lanes_with_count(&Value::Null, &ids, 1).is_none());
+}
+
+/// Settings for more than an older version takes: written so that it still reads them, kept whole here.
+#[test]
+fn a_fleets_settings_are_saved_whole() {
+    let lanes: Value = (0..128).map(|n| json!({ "device": format!("node:{n:012}"), "concurrency": 8 })).collect();
+    let off: Vec<String> = (200..300).map(|n| format!("node:{n:012}")).collect();
+    let config = with_valid_lanes(&json!({ "sourceRoot": "/cars/x", "lanes": lanes, "nodesOff": off }));
+    assert_eq!((&config["lanes"], &config["concurrency"], &config["nodesOff"]), (&lanes, &json!(1024), &json!(off)));
+    let read = |name: &str, v: &Value| serde_json::from_str::<Value>(&stored_text(name, v)).unwrap();
+    let saved = read(SAVED_FILE, &json!([config]));
+    assert_eq!((&saved[0]["concurrency"], &saved[0]["lanes"]), (&json!(5), &lanes));
+    let settings = read(SETTINGS_FILE, &json!({ "enabled": true, "configs": [config] }));
+    assert_eq!((&settings["configs"][0]["concurrency"], &settings["enabled"]), (&json!(5), &json!(true)));
+    assert_eq!(normalize_configs(&settings)[0], config, "read back as it was");
 }
 
 #[test]

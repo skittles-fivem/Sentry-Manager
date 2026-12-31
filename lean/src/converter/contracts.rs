@@ -1,8 +1,6 @@
 //! src/main/converter/contracts.js: profiles, size rules, verify modes,
 //! device ids and lanes.
 
-use crate::nodes::probe::cap;
-
 pub struct Profile {
     pub savings: f64,
     pub tolerance: f64,
@@ -31,7 +29,11 @@ pub const DEFAULT_VERIFY_MODE: &str = "quick";
 pub const CUSTOM_BITRATE_KBPS_MIN: i64 = 250;
 pub const CUSTOM_BITRATE_KBPS_MAX: i64 = 100_000;
 pub const CONCURRENCY_MIN: i64 = 1;
+/// The most clips at once on one device, and for a job without lanes (this server's own device)
 pub const CONCURRENCY_MAX: i64 = 64;
+/// The most clips at once over all lanes of a job: no limit for a fleet of nodes, only a bound
+/// that no real setting comes near
+pub const LANES_MAX_TOTAL: i64 = 16_384;
 pub const CONCURRENCY_FALLBACK: i64 = 1;
 pub const CONCURRENCY_RECOMMENDED: i64 = 5;
 pub const GROUPS: [&str; 3] = ["RecentClips", "SavedClips", "SentryClips"];
@@ -141,7 +143,13 @@ pub fn node_device_of(id: &str) -> Option<&str> {
     }
 }
 
-pub const LANES_MAX_ENTRIES: usize = 16;
+/// The most rows in a list of lanes (each GPU and the CPU of every node, those set to 0 too): a
+/// bound like LANES_MAX_TOTAL
+pub const LANES_MAX_ENTRIES: usize = 4_096;
+/// What versions before the fleet took: a job file above these says how it reads to them, see
+/// [`config_for_older`]
+const OLDER_MAX_TOTAL: i64 = 64;
+const OLDER_MAX_ENTRIES: usize = 16;
 
 fn lanes_error() -> super::error::CError {
     super::error::CError::code("INVALID_LANES")
@@ -155,7 +163,7 @@ pub fn normalize_lanes(value: &serde_json::Value) -> Result<Option<serde_json::V
         return Ok(None);
     }
     let Some(list) = value.as_array() else { return Err(lanes_error()) };
-    if list.is_empty() || list.len() as i64 > cap(LANES_MAX_ENTRIES as i64) {
+    if list.is_empty() || list.len() > LANES_MAX_ENTRIES {
         return Err(lanes_error());
     }
     let mut seen = std::collections::HashSet::new();
@@ -170,7 +178,7 @@ pub fn normalize_lanes(value: &serde_json::Value) -> Result<Option<serde_json::V
             return Err(lanes_error());
         }
         let c = super::jobstore::normalize::safe_int_of(&m["concurrency"]);
-        let Some(c) = c.filter(|c| *c >= 0 && *c <= cap(CONCURRENCY_MAX)) else { return Err(lanes_error()) };
+        let Some(c) = c.filter(|c| (0..=CONCURRENCY_MAX).contains(c)) else { return Err(lanes_error()) };
         seen.insert(device.to_string());
         if c > 0 {
             let mut lane = Map::new();
@@ -181,7 +189,7 @@ pub fn normalize_lanes(value: &serde_json::Value) -> Result<Option<serde_json::V
     }
     let lanes = Value::Array(lanes);
     let total = lanes_total(&lanes);
-    if lanes.as_array().unwrap().is_empty() || total < CONCURRENCY_MIN || total > cap(CONCURRENCY_MAX) {
+    if lanes.as_array().unwrap().is_empty() || total < CONCURRENCY_MIN || total > LANES_MAX_TOTAL {
         return Err(lanes_error());
     }
     Ok(Some(lanes))
@@ -191,8 +199,9 @@ pub fn lanes_total(lanes: &serde_json::Value) -> i64 {
     lanes.as_array().map(|a| a.iter().map(|l| l.get("concurrency").and_then(|c| c.as_f64()).unwrap_or(0.0) as i64).sum()).unwrap_or(0)
 }
 
-/// `lanes` with `n` clips at once on the lanes named in `ids` (no more than fit CONCURRENCY_MAX
-/// in all); None when nothing changes. A device without a lane gets none: it is Off there.
+/// `lanes` with `n` clips at once on the lanes named in `ids` (each CONCURRENCY_MAX at most, and
+/// no more than fit LANES_MAX_TOTAL in all); None when nothing changes. A device without a lane
+/// gets none: it is Off there.
 pub fn lanes_with_count(lanes: &serde_json::Value, ids: &[String], n: i64) -> Option<serde_json::Value> {
     let mut out = lanes.as_array()?.clone();
     let mut total = lanes_total(lanes);
@@ -202,7 +211,7 @@ pub fn lanes_with_count(lanes: &serde_json::Value, ids: &[String], n: i64) -> Op
             continue;
         }
         let was = lane["concurrency"].as_i64().unwrap_or(0);
-        let now = n.min(cap(CONCURRENCY_MAX) - (total - was));
+        let now = n.min(CONCURRENCY_MAX).min(LANES_MAX_TOTAL - (total - was));
         if now >= CONCURRENCY_MIN && now != was {
             lane["concurrency"] = serde_json::Value::from(now);
             total += now - was;
@@ -212,8 +221,29 @@ pub fn lanes_with_count(lanes: &serde_json::Value, ids: &[String], n: i64) -> Op
     changed.then_some(serde_json::Value::Array(out))
 }
 
+/// A job's config as it is written to disk. A version before the fleet drops a list of lanes with
+/// more than 64 clips at once or 16 rows, and takes the job's plain number instead, on this
+/// server's default device; the sum over all lanes would make the whole job unreadable to it. So
+/// that number is a small one then. This version takes the number from the lanes and never reads it.
+pub fn config_for_older(config: &serde_json::Value) -> std::borrow::Cow<'_, serde_json::Value> {
+    use std::borrow::Cow;
+    let Some(lanes) = config.get("lanes").and_then(serde_json::Value::as_array) else { return Cow::Borrowed(config) };
+    if lanes.len() <= OLDER_MAX_ENTRIES && lanes_total(&config["lanes"]) <= OLDER_MAX_TOTAL {
+        return Cow::Borrowed(config);
+    }
+    let mut out = config.clone();
+    out["concurrency"] = serde_json::Value::from(CONCURRENCY_RECOMMENDED);
+    Cow::Owned(out)
+}
+
+/// A job's number at once: a plain one, or the sum of its lanes
 pub fn is_valid_concurrency(v: &serde_json::Value) -> bool {
-    super::jobstore::normalize::safe_int_of(v).is_some_and(|c| (CONCURRENCY_MIN..=cap(CONCURRENCY_MAX)).contains(&c))
+    super::jobstore::normalize::safe_int_of(v).is_some_and(|c| (CONCURRENCY_MIN..=LANES_MAX_TOTAL).contains(&c))
+}
+
+/// The number at once of a job without lanes, as a page or Home Assistant asks for it
+pub fn is_valid_at_once(v: &serde_json::Value) -> bool {
+    super::jobstore::normalize::safe_int_of(v).is_some_and(|c| (CONCURRENCY_MIN..=CONCURRENCY_MAX).contains(&c))
 }
 
 fn empty_group() -> serde_json::Value {
@@ -407,5 +437,25 @@ mod tests {
             assert_eq!(normalize_lanes(&bad).unwrap_err().code, "INVALID_LANES", "{bad}");
         }
         assert_eq!(normalize_lanes(&serde_json::Value::Null).unwrap(), None);
+    }
+
+    #[test]
+    fn a_fleets_lanes_are_bounded_per_device_only() {
+        use serde_json::{json, Value};
+        let fleet = |nodes: usize, each: i64| -> Value { (0..nodes).flat_map(|n| [json!({ "device": format!("node:{n:012}@pci:0000:01:00.0"), "concurrency": each }), json!({ "device": format!("node:{n:012}@cpu"), "concurrency": 0 })]).collect() };
+        let lanes = normalize_lanes(&fleet(128, 8)).unwrap().unwrap();
+        assert_eq!((lanes.as_array().unwrap().len(), lanes_total(&lanes)), (128, 1024));
+        assert!(normalize_lanes(&fleet(1, 65)).is_err() && normalize_lanes(&fleet(1024, 17)).is_err() && normalize_lanes(&fleet(2049, 1)).is_err());
+        let ids = ["node:000000000003@pci:0000:01:00.0".to_string()];
+        let more = lanes_with_count(&lanes, &ids, 100).unwrap();
+        assert_eq!((&more[3]["concurrency"], lanes_total(&more)), (&json!(64), 1016 + 64));
+        assert!(is_valid_concurrency(&json!(1024)) && !is_valid_at_once(&json!(1024)) && is_valid_at_once(&json!(64)));
+        // what a version before the fleet reads of it
+        let config = json!({ "sourceRoot": "/x", "lanes": lanes, "concurrency": 1024 });
+        let older = config_for_older(&config);
+        assert_eq!((&older["concurrency"], &older["lanes"]), (&json!(5), &config["lanes"]));
+        let small = json!({ "lanes": [{ "device": "cpu", "concurrency": 64 }], "concurrency": 64 });
+        assert_eq!(*config_for_older(&small), small);
+        assert_eq!(*config_for_older(&json!({ "concurrency": 7 })), json!({ "concurrency": 7 }));
     }
 }

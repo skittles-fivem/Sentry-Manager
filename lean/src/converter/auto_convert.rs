@@ -9,7 +9,7 @@
 //! Promises become one state lock held briefly (service calls, scans and
 //! file writes happen outside it) and one tick at a time.
 
-use super::contracts::{lanes_total, lanes_with_count, node_key_of, normalize_lanes, SMALLEST_PROFILE_ID};
+use super::contracts::{config_for_older, lanes_total, lanes_with_count, node_key_of, normalize_lanes, LANES_MAX_ENTRIES, SMALLEST_PROFILE_ID};
 use super::service::{Fail, SResult};
 use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
@@ -76,6 +76,20 @@ fn is_node_device(id: &str) -> bool {
     id.starts_with("node:")
 }
 
+/// A saved file's text: the vehicles' settings as config_for_older words them
+fn stored_text(name: &str, value: &Value) -> String {
+    let older = |configs: &Value| -> Value { configs.as_array().into_iter().flatten().map(|c| config_for_older(c).into_owned()).collect() };
+    match name {
+        SAVED_FILE => older(value).to_string(),
+        SETTINGS_FILE if value["configs"].is_array() => {
+            let mut out = value.clone();
+            out["configs"] = older(&value["configs"]);
+            out.to_string()
+        }
+        _ => value.to_string(),
+    }
+}
+
 /// withValidLanes(config)
 pub fn with_valid_lanes(config: &Value) -> Value {
     let Some(m) = config.as_object() else { return config.clone() };
@@ -95,7 +109,7 @@ pub fn with_valid_lanes(config: &Value) -> Value {
                 }
             }
         }
-        keys.truncate(32);
+        keys.truncate(LANES_MAX_ENTRIES);
         if keys.is_empty() {
             r.shift_remove("nodesOff");
         } else {
@@ -531,7 +545,7 @@ impl Auto {
         use std::io::Write;
         let _writing = self.writing.lock().unwrap_or_else(|p| p.into_inner());
         let dir = &self.o.directory;
-        let (target, body) = (dir.join(name), value.to_string());
+        let (target, body) = (dir.join(name), stored_text(name, value));
         if std::fs::read(&target).is_ok_and(|had| had == body.as_bytes()) {
             return Ok(());
         }

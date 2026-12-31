@@ -1268,6 +1268,9 @@ select.converter-select {
 }
 
 .nd-dev.hot { border-color: rgba(255, 159, 90, 0.45); }
+.nd-each { flex: 1 1 100%; min-width: 0; }
+.nd-each > summary { cursor: pointer; padding: 8px 2px; font-size: 12px; }
+.nd-each-list { display: grid; gap: 6px; max-height: 260px; overflow: auto; }
 
 .nd-eff {
     display: grid;

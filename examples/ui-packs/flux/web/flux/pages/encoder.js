@@ -11,7 +11,8 @@ import { fillServerClock } from '/web/serverClock.js';
 import { esc, api, invoke, state, current, sourceOf, bytes, rate, pct, num, dur, energy, watts, money, icon, toast, confirmDialog, busy, store, fin, plural, isoish, debounce, bus, CLIENT_ID, liveDraw, clockPref, wall } from '../core.js';
 import { split, seg, wireSeg, meter, chip, empty } from '../ui.js';
 import { spark, C, PALETTE } from '../charts.js';
-import { splitDevices, deviceLabel, laneValue, jobLanes, groupMemory, groupBodyId, wireGroups } from '../nodelanes.js';
+import { manyAtWork, serversAtWork, drawServers, nodesLine, mostAtOnce } from '/web/nodeFleet.js';
+import { splitDevices, deviceLabel, laneValue, jobLanes, groupMemory, groupBodyId, wireGroups, clampLane, foldGroups } from '../nodelanes.js';
 
 const ACTIVE = new Set(['discovering', 'waiting', 'staging', 'encoding', 'writing-telemetry', 'verifying', 'copying', 'replacing', 'paused', 'paused_network']);
 const RUNNING = new Set(['discovering', 'waiting', 'staging', 'encoding', 'writing-telemetry', 'verifying', 'copying', 'replacing']);
@@ -32,7 +33,7 @@ const ERRORS = {
   INVALID_GROUP_SELECTION: 'Choose at least one clip group.',
   INVALID_BITRATE: 'Enter a bitrate between 250 and 100000 kbit/s.',
   INVALID_CONCURRENCY: 'Conversions at once: 1 to 64.',
-  INVALID_LANES: 'These device settings cannot be used (1 to 64 in total).',
+  INVALID_LANES: 'These device settings cannot be used: 1 to 64 at once on each device.',
   DEVICE_UNSUPPORTED: 'One of the GPUs cannot encode this codec. Set it to 0 or pick another codec.',
   JOB_ACTIVE: 'Another conversion is running. Pause or cancel it first.',
   BENCHMARK_ACTIVE: 'A benchmark is already running.',
@@ -144,6 +145,7 @@ export default {
       if (i.state === 'processing') {
         const w = workerOf(i.id);
         if (w?.waitingOnNode) return ['waiting on node', 'amber'];
+        if (!w && enc?.workerCount > enc?.workers?.length) return ['being worked on', 'cyan'];
         if (w) return [`encoding ${w.durationUs ? Math.round((w.outTimeUs / w.durationUs) * 100) : 0}%`, 'cyan'];
         if (snap?.state === 'discovering') return ['discovering', 'violet'];
         return [live?.waitingOnNode ? 'on node / verify / save' : 'verify / save', 'violet'];
@@ -224,7 +226,7 @@ export default {
       const srcB = s?.counters?.sourceVideoBytes || 0;
       const outB = s?.counters?.outputVideoBytes || 0;
       const thr = elapsed > 0 ? srcB / (elapsed / 1000) : null;
-      const fpsNow = (enc?.workers || []).reduce((n, w) => n + (fin(w.fps) ? w.fps : 0), 0) || live?.fps || null;
+      const fpsNow = enc?.fps || live?.fps || null;
       const cur = price?.currency || state.power?.currency || '$';
       const k = (label, value, sub = '', tone = '') => `<div class="kpi ${tone}"><span class="kpi-l">${esc(label)}</span><b class="kpi-v num">${value}</b><span class="kpi-s" title="${esc(sub)}">${esc(sub)}</span></div>`;
       $('#enc-kpis').innerHTML = [
@@ -234,11 +236,11 @@ export default {
         k(s?.config?.outputMode === 'separate' ? 'Copies smaller by' : 'Saved', esc(bytes(s?.counters?.savedBytes)), srcB ? `${pct((1 - outB / srcB) * 100, 1)} smaller` : '—', 'hot'),
         k('Throughput', esc(thr ? rate(thr) : '—'), fpsNow ? `${num(fpsNow, 1)} fps now` : 'source bytes / s'),
         k('Time left', eta ? `${s.discoveryComplete === false ? '<span class="small faint">at least</span> ' : ''}${esc(dur(eta))}` : '—', elapsed ? `running ${dur(elapsed)}` : ''),
-        k('Lanes', `${live?.encodingNow ?? enc?.workers?.length ?? 0}<span class="faint">/${conc}</span>`, [`${live?.waitingOnNode || 0} waiting on node`, ...inHand()].join(' · ')),
+        k('Lanes', `${(live?.encodingNow ?? enc?.workerCount ?? 0).toLocaleString()}<span class="faint">/${conc.toLocaleString()}</span>`, [`${(live?.waitingOnNode || 0).toLocaleString()} waiting on node`, ...inHand()].join(' · ')),
         k('Energy', esc(enc?.run && fin(enc.run.wh) ? energy(enc.run.wh) : '—'), [enc?.run && fin(enc.run.cost) ? money(enc.run.cost, cur) : enc?.run?.avgW ? `avg ${watts(enc.run.avgW)}` : 'not measured', enc?.run?.nodeWh > 0 ? `${energy(enc.run.nodeWh)} on nodes` : ''].filter(Boolean).join(' · ')),
         // with nodes: every server's power now, this one and each node
         ...(power?.combined && power.nodes?.length ? [k('All servers', esc(watts(power.combined.totalW)),
-          [`this ${fin(power.totalW) ? Math.round(power.totalW) : '—'}`, ...power.nodes.map((n) => `${n.name} ${n.online && fin(n.totalW) ? Math.round(n.totalW) : n.online ? '?' : 'off'}`)].join(' · '))] : [])
+          [`this ${fin(power.totalW) ? Math.round(power.totalW) : '—'}`, ...nodesLine(power.nodes, (n) => `${n.name} ${n.online && fin(n.totalW) ? Math.round(n.totalW) : n.online ? '?' : 'off'}`)].join(' · '))] : [])
       ].join('');
     }
 
@@ -248,7 +250,9 @@ export default {
       const ws = enc?.workers || [];
       const devs = enc?.devices || [];
       const lanesCfg = window.SentryVehicleEncoding.deviceLanes(s?.config, devAnswer);
-      for (const d of devs) {
+      // (many nodes, or more clips than the table has rows for: a line for each server)
+      const many = manyAtWork(enc);
+      for (const d of many ? [] : devs) {
         const key = d.id || d.node || 'cpu';
         const fps = ws.filter((w) => (w.deviceId || w.device || null) === (d.id || null) || (!d.id && !w.deviceId)).reduce((n, w) => n + (fin(w.fps) ? w.fps : 0), 0);
         const h = laneHist.get(key) || [];
@@ -256,13 +260,13 @@ export default {
         if (h.length > 90) h.shift();
         laneHist.set(key, h);
       }
-      const devHtml = devs.map((d, i) => {
+      const devHtml = (many ? [] : devs).map((d, i) => {
         const key = d.id || d.node || 'cpu';
         const h = laneHist.get(key) || [];
         return `<div class="dev"><div class="dev-top"><b>${esc(d.name || key)}</b><span class="faint small mono">${esc(d.encoder || '')}${d.hardware ? ' · hw' : ' · sw'}</span><span class="num small">${d.workers} busy</span></div>
           ${spark(h, PALETTE[i % PALETTE.length], 240, 30)}<div class="faint small num">${num(h[h.length - 1] || 0, 1)} fps now · peak ${num(Math.max(0, ...h), 1)}${fin(d.video) ? ` · video engine ${pct(d.video)}` : ''}${fin(d.busy) ? ` · busy ${pct(d.busy)}` : ''}</div></div>`;
       }).join('');
-      const rows = ws.map((w) => {
+      const rows = (many ? [] : ws).map((w) => {
         const p = w.durationUs ? (w.outTimeUs / w.durationUs) * 100 : 0;
         return `<tr><td class="mono small ell" title="${esc(w.relativePath)}">${esc(String(w.relativePath || '').split('/').slice(-2).join('/'))}</td><td class="mono small">${esc(w.encoder || '')}${w.remote ? ' · node' : ''}</td><td class="w-prog">${meter(p, 'cyan')}</td><td class="r num">${pct(p)}</td><td class="r num">${fin(w.fps) ? num(w.fps, 0) : '—'}</td><td class="r num">${fin(w.speed) ? `${num(w.speed, 2)}×` : '—'}</td><td class="r num">${fin(w.bitrateKbps) ? `${num(w.bitrateKbps, 0)}k` : '—'}</td></tr>`;
       }).join('');
@@ -280,8 +284,9 @@ export default {
       }
       const box = $('#enc-lanes');
       if (!$('#enc-lanes-ctl')) box.innerHTML = '<header class="card-h"><h2>Lanes</h2><span class="faint small" id="enc-lanes-sub"></span></header><div id="enc-lanes-ctl"></div><div id="enc-lanes-body"></div>';
-      $('#enc-lanes-sub').textContent = [`${ws.length} encoding`, `${live?.waitingOnNode || 0} waiting on node`, ...inHand()].join(' · ');
-      $('#enc-lanes-body').innerHTML = `<div class="devs">${devHtml || '<p class="muted small">No lane is busy right now.</p>'}</div>
+      $('#enc-lanes-sub').textContent = [`${(enc?.workerCount ?? 0).toLocaleString()} encoding`, `${(live?.waitingOnNode || 0).toLocaleString()} waiting on node`, ...inHand()].join(' · ');
+      if (many) drawServers($('#enc-lanes-body'), serversAtWork(enc, { lanes: s?.config?.lanes, devices, power }), { key: 'flux:servers', classes: { input: 'input', btn: 'btn sm' } });
+      else $('#enc-lanes-body').innerHTML = `<div class="devs">${devHtml || '<p class="muted small">No lane is busy right now.</p>'}</div>
         ${rows ? `<div class="tscroll"><table class="dtable"><thead><tr><th>clip</th><th>encoder</th><th>progress</th><th class="r">%</th><th class="r">fps</th><th class="r">speed</th><th class="r">bitrate</th></tr></thead><tbody>${rows}</tbody></table></div>` : ''}`;
       // the live controls only change with the job's settings, and never under the user's finger
       const ctlBox = $('#enc-lanes-ctl');
@@ -289,16 +294,23 @@ export default {
       ctlHtml = ctl;
       ctlBox.innerHTML = ctl;
       wireGroups(ctlBox, groupMem);
-      ctlBox.oninput = () => groupTotals(ctlBox);
-      el.querySelectorAll('[data-cc]').forEach((b) => { b.onclick = () => changeConcurrency(Number(b.dataset.cc)); });
-      $('#lanes-apply')?.addEventListener('click', (e) => busy(e.currentTarget, async () => {
-        const lanes = [...el.querySelectorAll('[data-lane]')].map((i) => ({ device: i.dataset.lane, concurrency: Math.max(0, Math.min(64, Number(i.value) || 0)) }));
+      const setLanes = (btn, read, said = 'Lanes changed for the running job.') => busy(btn, async () => {
+        const lanes = read().map(([device, n]) => ({ device, concurrency: clampLane(devAnswer, { id: device }, n) }));
         applySnap(unwrap(await invoke('setLanes', { jobId: snap.id, lanes })), true);
         // (the box is not drawn again under the user's finger: the button just pressed lets go of it)
         if (ctlBox.contains(document.activeElement)) document.activeElement.blur();
         drawAll();
-        toast('Lanes changed for the running job.');
-      }));
+        if (said) toast(said);
+        return true;
+      });
+      const lanesNow = () => [...el.querySelectorAll('[data-lane]')].map((i) => [i.dataset.lane, i.value]);
+      foldLanes(ctlBox, 'live', () => snap?.config?.codec, async (ids, n, btn) => {
+        const lanes = lanesNow().map(([id, was]) => [id, ids.includes(id) ? n : was]);
+        return Boolean(await setLanes(btn, () => lanes, ''));
+      });
+      ctlBox.oninput = () => groupTotals(ctlBox);
+      el.querySelectorAll('[data-cc]').forEach((b) => { b.onclick = () => changeConcurrency(Number(b.dataset.cc)); });
+      $('#lanes-apply')?.addEventListener('click', (e) => setLanes(e.currentTarget, lanesNow));
     }
     // the clips that are neither encoding nor waiting on a node: the server works on them
     const inHand = () => [live?.preparing ? `${live.preparing} getting ready` : '', live?.finishing ? `${live.finishing} being checked or saved` : ''].filter(Boolean);
@@ -451,6 +463,10 @@ export default {
       });
       f.oninput = () => { readForm(); save(); groupTotals(f); cpuNote(); };
       wireGroups(f, groupMem);
+      foldLanes(f, 'next', () => form.codec, (ids, n) => {
+        f.querySelectorAll('[name^="lane:"]').forEach((i) => { if (ids.includes(i.name.slice(5))) i.value = n; });
+        f.oninput();
+      });
       cpuNote();
       showSaved(veh);
     }
@@ -490,12 +506,12 @@ export default {
     // this server's devices as rows; each node that lists its GPUs as a group that opens
     function laneFields(list, scope, valueOf) {
       const { own, nodes } = splitDevices(list);
-      const field = (d, label) => `<label class="stepper"><span title="${esc(d.id)}">${esc(label)}</span><input class="input num" type="number" min="0" max="64" ${scope === 'live' ? `data-lane="${esc(d.id)}"` : `name="lane:${esc(d.id)}"`} data-lane-value value="${esc(valueOf(d))}"></label>`;
+      const field = (d, label) => `<label class="stepper"><span title="${esc(d.id)}">${esc(label)}</span><input class="input num" type="number" min="0" max="${mostAtOnce(devAnswer, d)}" ${scope === 'live' ? `data-lane="${esc(d.id)}"` : `name="lane:${esc(d.id)}"`} data-lane-value value="${clampLane(devAnswer, d, valueOf(d))}"></label>`;
       const groups = nodes.map((g) => {
-        const total = g.devices.reduce((n, d) => n + (Number(valueOf(d)) || 0), 0);
+        const total = g.devices.reduce((n, d) => n + clampLane(devAnswer, d, valueOf(d)), 0);
         const gpus = g.devices.filter((d) => d.deviceId !== 'cpu').length;
         const parts = [gpus ? `${gpus} gpu${gpus === 1 ? '' : 's'}` : '', g.devices.some((d) => d.deviceId === 'cpu') ? 'cpu' : ''].filter(Boolean).join(' + ');
-        return `<div class="ngroup${g.online ? '' : ' offline'}${total ? '' : ' is-off'}" data-group-box>
+        return `<div class="ngroup${g.online ? '' : ' offline'}${total ? '' : ' is-off'}" data-group-box data-nf-name="${esc(g.name)}" data-nf-off="${g.online ? 0 : 1}">
           <button type="button" class="ngroup-h" data-node-group="${scope}|${esc(g.key)}" aria-expanded="false" aria-controls="${groupBodyId(scope, g.key)}">
             <span class="ngroup-n"><b>${esc(g.name)}</b><span class="mono faint">node · ${g.online ? '<span class="ok-text">online</span>' : '<span class="bad-text">offline</span>'} · ${esc(parts)}</span></span>
             <span class="ngroup-t num" data-group-total>${total ? `${total}×` : 'off'}</span><span class="chev" aria-hidden="true"></span></button>
@@ -511,6 +527,12 @@ export default {
         if (out) out.textContent = n ? `${n}×` : 'off';
         box.classList.toggle('is-off', n === 0);
       });
+      folds.get(root)?.refresh();
+    }
+    // many nodes: folded, with one number for all of them
+    const folds = new Map();
+    function foldLanes(root, scope, codec, set) {
+      folds.set(root, foldGroups(root, `flux:${scope}`, { answer: () => devAnswer, codec, set, done: (text) => toast(text), classes: { input: 'input num', btn: 'btn sm', field: 'field' } }));
     }
     function save() { store.set('enc:form', form); }
     // under "Conversions at once": fewer CPU encodes run at once here than set, and why
@@ -557,7 +579,7 @@ export default {
         verifyMode: form.verifyMode
       };
       if (devices.length > 1) {
-        const lanes = devices.map((d) => ({ device: d.id, concurrency: Math.max(0, Math.min(64, laneNext(d))) })).filter((l) => l.concurrency > 0);
+        const lanes = devices.map((d) => ({ device: d.id, concurrency: clampLane(devAnswer, d, laneNext(d)) })).filter((l) => l.concurrency > 0);
         if (!lanes.length) throw new Error('Turn on at least one device.');
         cfg.lanes = lanes;
       } else {
