@@ -279,11 +279,12 @@ pub struct HarnessOptions {
     pub broken_encodes: bool,
     /// how long each header read of the search takes
     pub header_takes: Duration,
+    pub hooks: Option<Arc<dyn super::super::jobstore::StoreHooks>>,
 }
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, untested: None, away: Default::default(), free_space: None, clip_limit: None, known_codecs: None, header_takes: Duration::ZERO, footage_list: None, protection: None, outcome: None, broken_encodes: false }
+        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, untested: None, away: Default::default(), free_space: None, clip_limit: None, known_codecs: None, header_takes: Duration::ZERO, footage_list: None, protection: None, outcome: None, broken_encodes: false, hooks: None }
     }
 }
 
@@ -330,6 +331,7 @@ impl Harness {
         ro.known_codecs = o.known_codecs.clone();
         ro.footage_list = o.footage_list.clone();
         ro.protection = o.protection.clone();
+        ro.hooks = o.hooks.clone();
         let mut disc = Discovery::new(None);
         let dev3 = devices.clone();
         disc.fixed = Some(Arc::new(move || dev3.clone()));
@@ -1538,4 +1540,97 @@ fn a_panic_fails_its_clip_and_nothing_else() {
     h.service().retry_failed(&id).unwrap();
     h.service().when_idle(&id).unwrap();
     assert_eq!(states(), ["completed", "completed", "completed"]);
+}
+
+/// Holds the clip saved second between its original's backup and its copy's promotion, until the
+/// record of the one saved first was written a second time.
+#[derive(Default)]
+struct SavedTwice {
+    first: Mutex<Option<String>>,
+    /// the next flush fails
+    fails: Arc<AtomicBool>,
+    copy_ready: AtomicBool,
+    between: AtomicBool,
+    again: AtomicBool,
+    /// what the job said of its replace right after that
+    said: Mutex<Option<(Value, Value)>>,
+}
+
+impl super::super::jobstore::StoreHooks for SavedTwice {
+    fn before_write(&self, patch: &super::super::jobstore::Patch, current: &super::super::jobstore::Manifest) {
+        use super::super::jobstore::ClipsIn;
+        if !patch.top.contains_key("counters") {
+            return;
+        }
+        match &patch.items {
+            Some(ClipsIn::Few { .. }) if self.first.lock().unwrap().is_none() => {
+                *self.first.lock().unwrap() = current.str("activeItemId").map(str::to_string);
+                self.fails.store(true, Ordering::SeqCst);
+            }
+            // (written again: the clip is completed already)
+            Some(ClipsIn::All(_)) => self.again.store(true, Ordering::SeqCst),
+            _ => {}
+        }
+    }
+    fn after_write(&self, next: &super::super::jobstore::Manifest, _previous: Option<&super::super::jobstore::Manifest>) {
+        let end = Instant::now() + Duration::from_secs(10);
+        let wait = |f: &AtomicBool| while !f.load(Ordering::SeqCst) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        if next.items.iter().filter(|i| i.value()["ownedArtifacts"]["replacementCandidate"]["state"] == "owned").count() == 2 {
+            self.copy_ready.store(true, Ordering::SeqCst);
+        }
+        if self.again.load(Ordering::SeqCst) {
+            let mut said = self.said.lock().unwrap();
+            if said.is_none() {
+                *said = Some((next.get("activeItemId").cloned().unwrap_or(Value::Null), next.get("replacementPhase").cloned().unwrap_or(Value::Null)));
+            }
+            return;
+        }
+        if next.str("replacementPhase") != Some("original-backed-up") {
+            return;
+        }
+        match self.first.lock().unwrap().clone() {
+            // (the first waits until the second stands in line behind it)
+            None => {
+                wait(&self.copy_ready);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Some(_) => {
+                self.between.store(true, Ordering::SeqCst);
+                wait(&self.again);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+/// The record of a clip that was saved did not reach the disk and is written again, while the next
+/// clip's original is set aside: what the job says of that replace stays, or a stop then would leave
+/// a backup nobody puts back.
+#[test]
+fn a_saved_clip_recorded_again_leaves_the_next_clips_replace_alone() {
+    if !std::process::Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
+        return;
+    }
+    // (another clip has to be saved within the moment before the second try: nearly always)
+    for _ in 0..6 {
+        let hook = Arc::new(SavedTwice::default());
+        let h = Harness::new(HarnessOptions { clips: 2, verify_ok: true, hooks: Some(hook.clone()), ..Default::default() });
+        let id = h.service().start(&h.config(json!({ "outputMode": "replace", "destinationRoot": null, "replacementConfirmed": true, "concurrency": 2 }))).unwrap();
+        assert!(until(|| h.held().len() == 2));
+        let fails = hook.fails.clone();
+        h.service().store().on_flush(&id, move || !fails.swap(false, Ordering::SeqCst));
+        let job = h.finish_job(&id);
+        assert!(job["items"].as_array().unwrap().iter().all(|i| i["resultCode"] == "converted"), "{job}");
+        assert_eq!(job["counters"]["files"], 2, "each counted once: {}", job["counters"]);
+        if !hook.between.load(Ordering::SeqCst) || !hook.again.load(Ordering::SeqCst) {
+            continue;
+        }
+        let (active, phase) = hook.said.lock().unwrap().clone().unwrap();
+        assert_eq!(phase, "original-backed-up", "the second clip's step is still there");
+        assert!(active.is_string() && active.as_str() != hook.first.lock().unwrap().as_deref(), "{active}");
+        return;
+    }
+    panic!("the second clip was never being replaced as the first was recorded again");
 }

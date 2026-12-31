@@ -1005,6 +1005,11 @@ impl JobStore {
     pub fn root(&self) -> &Path {
         &self.root
     }
+    /// Called before each flush of the job's changes; false: the flush fails.
+    #[cfg(test)]
+    pub(crate) fn on_flush(&self, id: &str, f: impl Fn() -> bool + Send + 'static) {
+        *self.sync_of(id).hook.lock().unwrap() = Some(Box::new(f));
+    }
 
     fn exclusive<T>(&self, id: &str, f: impl FnOnce() -> R<T>) -> R<T> {
         assert_safe_job_id(id)?;

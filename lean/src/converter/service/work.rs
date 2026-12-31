@@ -2349,7 +2349,11 @@ impl Service {
                 std::thread::sleep(Duration::from_millis(100 * attempt));
             }
             let recorded = self.update_for(rt, Some(&id), |s| {
-                let p = Patch::new().state(JobState::Waiting).set("activeItemId", Value::Null).set("ownedPaths", Value::Null).set("ownedArtifacts", Value::Null).set("publicationArtifact", Value::Null).set("replacementPhase", Value::Null);
+                // (on another try the turn was given away: what the job says of a replace can be the
+                // next clip's by now, and is left to it. Without it a stop would leave that one's
+                // original under its backup name, with nothing that says how far it got)
+                let mine = attempt == 0 || s.manifest.str("activeItemId").is_none_or(|a| a == id);
+                let p = if !mine { Patch::new() } else { Patch::new().state(JobState::Waiting).set("activeItemId", Value::Null).set("ownedPaths", Value::Null).set("ownedArtifacts", Value::Null).set("publicationArtifact", Value::Null).set("replacementPhase", Value::Null) };
                 let was = s.item(&id).unwrap_or(Value::Null);
                 if item_state(&was) == ItemState::Completed {
                     // (it is so here already, and counted)
