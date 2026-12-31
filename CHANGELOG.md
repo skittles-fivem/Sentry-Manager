@@ -6,6 +6,14 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): Aurora's Encoder fits a phone screen
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### Fixed
+
+- Aurora on a phone: the Encoder fits the screen while something converts. Before, the lights circling the progress ring made the page wider than the screen, so the phone zoomed it out.
+
 ## Build 197: Conversions go on after an update, and nodes stay busy
 
 _December 31, 2026_
