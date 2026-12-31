@@ -214,6 +214,7 @@ impl Service {
         lp.insert("encodingNow".into(), json!(e));
         Self::memory_waits_into(s, &mut lp);
         Self::checked_into(s, &mut lp);
+        Self::stages_into(s, &mut lp);
         Some(Value::Object(lp))
     }
 
@@ -230,6 +231,20 @@ impl Service {
     fn checked_into(s: &RtState, p: &mut Map<String, Value>) {
         if s.clips_checked > 0 && !s.producer_done {
             p.insert("clipsChecked".into(), json!(s.clips_checked));
+        }
+    }
+
+    /// preparing: the clips in hand before their encode (in line to be read, read, or sent to a
+    /// node; also one only copied), but those told as waiting for a node or for memory; finishing: those after it (checked and saved). Only while there are any.
+    fn stages_into(s: &RtState, p: &mut Map<String, Value>) {
+        let sent = s.encodes.iter().filter(|(_, l)| l["remote"] == true && l["started"] != true && l["waitingOnNode"] != true).count();
+        let preparing = s.in_flight.len().saturating_sub(s.encodes.len() + s.finishing.len() + s.node_waits + s.memory_waits) + sent;
+        for (k, n) in [("preparing", preparing), ("finishing", s.finishing.len())] {
+            if n > 0 {
+                p.insert(k.into(), json!(n));
+            } else {
+                p.remove(k);
+            }
         }
     }
 
@@ -253,6 +268,7 @@ impl Service {
             p.insert("encodingNow".into(), json!(e));
             Self::memory_waits_into(&s, &mut p);
             Self::checked_into(&s, &mut p);
+            Self::stages_into(&s, &mut p);
             Value::Object(p)
         };
         self.emit(rt, "progress", vec![("progress", progress)]);

@@ -287,9 +287,10 @@ impl Service {
         Ok(())
     }
 
-    /// releaseInterruptedItems(runtime, keepItemId)
+    /// releaseInterruptedItems(runtime, keepItemId): also the clips that wait again but still name
+    /// files of their interrupted try
     fn release_interrupted_items(&self, rt: &Arc<Runtime>, keep: Option<&str>) -> SResult<bool> {
-        let interrupted: Vec<Value> = rt.manifest().items.iter().filter(|e| e.state() == ItemState::Processing && Some(e.id()) != keep).map(|e| e.value()).collect();
+        let interrupted: Vec<Value> = rt.manifest().items.iter().filter(|e| (e.state() == ItemState::Processing || (e.state() == ItemState::Queued && e.owns_paths())) && Some(e.id()) != keep).map(|e| e.value()).collect();
         // a clip whose files could not all be removed (the share timed out, a file changed under it)
         // keeps them and fails as cleanup-pending, as releaseInterruptedSave does: it does not hold up
         // the recovery of the clip that was being finished
@@ -316,7 +317,7 @@ impl Service {
         }
         let ids: std::collections::HashSet<String> = interrupted.iter().map(|i| i["id"].as_str().unwrap().to_string()).collect();
         self.update(rt, |s| {
-            let items = s.manifest.items.iter().map(|e| if ids.contains(e.id()) && e.state() == ItemState::Processing {
+            let items = s.manifest.items.iter().map(|e| if ids.contains(e.id()) && e.state().is_in_flight() {
                 ItemIn::Raw(if pending.contains(e.id()) {
                     merge(&e.value(), &vec![("state", Some(ItemState::Failed.into())), ("resultCode", Some(json!("cleanup-pending"))), ("failure", Some(json!({ "code": "interrupted", "retryable": false })))])
                 } else {
@@ -447,7 +448,16 @@ impl Service {
             self.emit(rt, "recovered", vec![]);
             return Ok(());
         }
-        let Some(item) = item else { return Ok(()) };
+        let Some(item) = item else {
+            // (no clip was half done: the job was stopped while a clip that waits again still named
+            // its files, released above. Nothing else is to be put right, so it goes on)
+            if truthy(&rec) && matches!(action.as_deref(), Some("restart-encoding") | Some("cleanup-and-restart-encoding") | Some("restart-copy")) {
+                self.back_to_queue(rt)?;
+                self.relaunch(rt);
+                self.emit(rt, "recovered", vec![]);
+            }
+            return Ok(());
+        };
         if !truthy(&rec) || action.as_deref() == Some("manual-intervention") {
             return Ok(());
         }

@@ -1451,6 +1451,37 @@ fn a_job_build_186_left_paused_without_a_reason_goes_on_by_itself() {
     assert_eq!(t.resumed().len(), 2);
 }
 
+/// A restart interrupted it, and what was to put that right ended without doing so.
+#[test]
+fn a_job_whose_interruption_was_not_put_right_goes_on_by_itself() {
+    let t = Paused::new(always, &state_of_186().to_string());
+    t.s.set("job-1", |j| j["recovery"] = json!({ "fromState": "encoding", "action": "restart-encoding" }));
+    let a = t.open();
+    a.o.rests.hold("job-1", &Value::Null);
+    a.start();
+    a.tick();
+    assert!(t.resumed().is_empty(), "not while it is being put right");
+    assert_eq!(t.why(&a, "job-1"), "recovering");
+    a.o.rests.not_recovered("job-1", "operation-failed");
+    *t.s.failing_resumes.lock().unwrap() = 1;
+    a.tick();
+    assert!(t.resumed().is_empty());
+    assert_eq!(t.why(&a, "job-1"), "resume-failed");
+    a.tick();
+    assert!(t.resumed().is_empty(), "not at once");
+    let later = |ms: i64| t.now.fetch_add(ms, Ordering::SeqCst);
+    later(30_000);
+    a.tick();
+    assert_eq!(t.resumed(), ["job-1"], "tried again");
+    // it ended the same way: later each time
+    later(30_000);
+    a.tick();
+    assert_eq!(t.resumed().len(), 1);
+    later(30_000);
+    a.tick();
+    assert_eq!(t.resumed().len(), 2);
+}
+
 #[test]
 fn outside_the_hours_a_job_without_a_reason_waits_as_one_held_for_them() {
     let t = Paused::new(|c| hours(json!({ "enabled": true, "configs": [c] })), &state_of_186().to_string());

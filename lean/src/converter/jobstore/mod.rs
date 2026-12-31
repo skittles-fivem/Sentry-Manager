@@ -753,6 +753,64 @@ pub struct JobStore {
     /// per job: the file the clips its changes make are kept in (`Bodies`), until the job file
     /// is next written whole (its clips are then kept in a new one, the old one let go)
     homes: Mutex<HashMap<String, Arc<Bodies>>>,
+    /// per job: what of its journal is on the disk (`settle`)
+    syncs: Mutex<HashMap<String, Arc<Flushes>>>,
+}
+
+/// The changes of a job written to its journal, and those of them the disk has. Many clips change
+/// their job at once, and each change waited for a flush of its own, one after another: on hard
+/// disks that held up every encoder. Now a flush covers every change written before it began.
+#[derive(Default)]
+struct Flushes {
+    st: Mutex<FlushState>,
+    cv: std::sync::Condvar,
+    /// (the tests') called before each flush for several changes; false: it fails
+    #[cfg(test)]
+    hook: Mutex<Option<Box<dyn Fn() -> bool + Send>>>,
+}
+
+#[derive(Default)]
+struct FlushState {
+    /// the last change (its revision) that was written, and the last one on the disk
+    written: i64,
+    kept: i64,
+    /// raised by each flush that fails, and the last change that was on the disk before that
+    epoch: u64,
+    kept_before: i64,
+    flushing: bool,
+    /// the journal as it is open for its changes
+    file: Option<Arc<File>>,
+}
+
+impl Flushes {
+    fn lock(&self) -> std::sync::MutexGuard<'_, FlushState> {
+        self.st.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[cfg(test)]
+    fn before_flush(&self) -> bool {
+        self.hook.lock().unwrap().as_ref().is_none_or(|f| f())
+    }
+
+    /// Everything written so far is on the disk (the job file was written whole, or the journal begun).
+    fn all_kept(&self, file: Option<Arc<File>>) {
+        let mut s = self.lock();
+        s.kept = s.written;
+        s.file = file;
+        drop(s);
+        self.cv.notify_all();
+    }
+}
+
+/// A change made (`JobStore::begin`), to be waited for (`JobStore::settle`) before anything is
+/// done that relies on it after a power cut.
+#[must_use]
+pub struct Unsettled {
+    id: String,
+    sync: Arc<Flushes>,
+    revision: i64,
+    epoch: u64,
+    told: Option<(Manifest, Option<Manifest>)>,
 }
 
 impl JobStore {
@@ -771,6 +829,7 @@ impl JobStore {
             hooks: None,
             last_seen: Mutex::new(HashMap::new()),
             homes: Mutex::new(HashMap::new()),
+            syncs: Mutex::new(HashMap::new()),
         })
     }
     pub fn with_unreadable(mut self, f: Unreadable) -> JobStore {
@@ -991,22 +1050,39 @@ impl JobStore {
         Ok(Self::remove_journal(paths))
     }
 
-    fn append_journal(paths: &Paths, line: &str, existing: u64) -> R<()> {
+    fn sync_of(&self, id: &str) -> Arc<Flushes> {
+        self.syncs.lock().unwrap_or_else(|p| p.into_inner()).entry(id.to_string()).or_default().clone()
+    }
+
+    /// A change written to the journal; on the disk with the next flush (settle), or at once for
+    /// the journal's first.
+    fn append_journal(sync: &Flushes, paths: &Paths, line: &str, existing: u64, revision: i64) -> R<()> {
         let r = (|| -> io::Result<()> {
-            let mut f = if existing > 0 {
+            let f = if existing > 0 {
                 let st = fs::symlink_metadata(&paths.journal)?;
                 if !st.is_file() || st.file_type().is_symlink() || st.len() != existing {
                     return Err(io::Error::from_raw_os_error(libc::EIO));
                 }
-                OpenOptions::new().append(true).open(&paths.journal)?
+                // (the same open file for every change: what goes wrong with one that was written is
+                // told by the flush of this file)
+                let open = sync.lock().file.clone().filter(|f| f.metadata().is_ok_and(|m| (m.dev(), m.ino()) == (st.dev(), st.ino())));
+                match open {
+                    Some(f) => f,
+                    None => Arc::new(OpenOptions::new().append(true).open(&paths.journal)?),
+                }
             } else {
-                OpenOptions::new().write(true).create_new(true).mode(0o600).open(&paths.journal)?
+                Arc::new(OpenOptions::new().append(true).create_new(true).mode(0o600).open(&paths.journal)?)
             };
-            f.write_all(line.as_bytes())?;
-            f.sync_all()?;
-            drop(f);
+            (&*f).write_all(line.as_bytes())?;
             if existing == 0 {
+                f.sync_all()?;
                 Self::sync_directory(&paths.directory)?;
+                sync.lock().written = revision;
+                sync.all_kept(Some(f));
+            } else {
+                let mut s = sync.lock();
+                s.written = revision;
+                s.file = Some(f);
             }
             Ok(())
         })();
@@ -1061,10 +1137,50 @@ impl JobStore {
         }
     }
 
-    /// Replay committed journal records on top of the base manifest. Only the
+    /// Whether the damage found after `revision` is of changes that never were on the disk as a
+    /// whole: `line` and what follows hold a later change, and every one there says that the disk
+    /// had no more than `revision` when it was written. A power cut leaves this of changes nobody was
+    /// told of as made. The last changes that were, damaged since, look the same: so the journal is
+    /// set aside before the job goes on without them.
+    fn never_kept(revision: i64, line: &str, rest: &mut impl io::BufRead) -> R<bool> {
+        let mut seen = false;
+        let mut look = |line: &str| -> bool {
+            // (the damage may have taken the end of the line before: a record begins anywhere. Within
+            // a record's own text a quote is escaped, so this is found nowhere else)
+            for (at, start) in line.match_indices("{\"r\":") {
+                let number = |t: &str| t.find(|c: char| !c.is_ascii_digit()).and_then(|end| Some((t[..end].parse::<i64>().ok()?, end)));
+                let text = &line[at + start.len()..];
+                let Some((r, end)) = number(text) else { continue };
+                let kept = match text[end..].strip_prefix(",\"s\":").map(number) {
+                    None => r - 1,
+                    Some(Some((s, _))) => s,
+                    Some(None) => continue,
+                };
+                if kept > revision {
+                    return false;
+                }
+                seen = true;
+            }
+            true
+        };
+        let mut bytes = line.as_bytes().to_vec();
+        loop {
+            if !look(&String::from_utf8_lossy(&bytes)) {
+                return Ok(false);
+            }
+            bytes.clear();
+            if rest.read_until(b'\n', &mut bytes).map_err(|_| se("MANIFEST_READ_FAILED"))? == 0 {
+                return Ok(seen);
+            }
+        }
+    }
+
+    /// Replay committed journal records on top of the base manifest (true: it ends in changes left
+    /// out, `never_kept`). Only the
     /// final line may be incomplete; it is ignored. The journal is read a record at a time.
-    fn replay_journal(base: &Manifest, mut journal: impl io::BufRead, bodies: Option<&Arc<Bodies>>) -> R<Manifest> {
+    fn replay_journal(base: &Manifest, mut journal: impl io::BufRead, bodies: Option<&Arc<Bodies>>) -> R<(Manifest, bool)> {
         let bad = || se("INVALID_MANIFEST");
+        let mut torn = false;
         let mut top = base.top.clone();
         let mut revision = base.revision();
         let mut items: Vec<ItemIn> = base.items.iter().cloned().map(ItemIn::Trusted).collect();
@@ -1078,7 +1194,15 @@ impl JobStore {
                 break;
             }
             let line = String::from_utf8_lossy(&bytes);
-            let mut record: Value = serde_json::from_str(&line).map_err(|_| bad())?;
+            let mut record: Value = match serde_json::from_str(&line) {
+                Ok(v) => v,
+                // (a power cut while several changes were on their way to the disk)
+                Err(_) if Self::never_kept(revision, &line, &mut journal)? => {
+                    torn = true;
+                    break;
+                }
+                Err(_) => return Err(bad()),
+            };
             let Some(rm) = record.as_object_mut() else { return Err(bad()) };
             let Some(r) = rm.get("r").and_then(normalize::safe_int_of) else { return Err(bad()) };
             let Some(rtop) = rm.get("top").and_then(Value::as_object) else { return Err(bad()) };
@@ -1090,6 +1214,10 @@ impl JobStore {
                 continue;
             }
             if r != revision + 1 {
+                if r > revision && Self::never_kept(revision, &line, &mut journal)? {
+                    torn = true;
+                    break;
+                }
                 return Err(bad());
             }
             // (a record that does not replay fails the whole replay: the clips are changed in place)
@@ -1123,9 +1251,9 @@ impl JobStore {
             replayed = true;
         }
         if !replayed {
-            return Ok(base.clone());
+            return Ok((base.clone(), torn));
         }
-        normalize_parts(&top, Parts::Given(&items, None), bodies)
+        Ok((normalize_parts(&top, Parts::Given(&items, None), bodies)?, torn))
     }
 
     fn bounded_read(path: &Path) -> R<(ReadOutcome, Option<Identity>)> {
@@ -1250,7 +1378,15 @@ impl JobStore {
             };
             let Some(journal) = Self::open_journal(&paths)? else { return Ok(Some(base)) };
             match Self::replay_journal(&base, io::BufReader::with_capacity(1 << 16, journal), bodies.as_ref()) {
-                Ok(m) if m.id() == id => return Ok(Some(m)),
+                Ok((m, torn)) if m.id() == id => {
+                    if torn {
+                        // (the job goes on without them only once they are kept beside it)
+                        let journal = Self::read_journal(&paths)?.unwrap_or_default();
+                        self.quarantine(&paths, &journal)?;
+                        super::say::warn_once(format!("[CONVERTER] The last changes of job {id} (after its change {}) were not whole on the disk and are left out, as after a power cut; a copy is kept in its folder", m.revision()));
+                    }
+                    return Ok(Some(m));
+                }
                 // (the journal could not be read: an error, as when it was read whole first)
                 Err(e) if e.code == "MANIFEST_READ_FAILED" => return Err(e),
                 _ => {}
@@ -1571,6 +1707,7 @@ impl JobStore {
             self.last_written.lock().unwrap().remove(id);
             self.summary_cache.lock().unwrap().remove(id);
             self.homes.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+            self.syncs.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
             let _ = fs::remove_dir_all(&gone);
             Ok(true)
         })
@@ -1592,6 +1729,7 @@ impl JobStore {
             let Some(paths) = self.open_existing_job_directory(id)? else { return Ok(false) };
             self.last_written.lock().unwrap().remove(id);
             self.homes.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+            self.syncs.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
             let aside = paths.directory.join(format!("{}.set-aside-{}", MANIFEST_NAME, base36(now_ms())));
             if let Err(e) = fs::rename(&paths.manifest, &aside) {
                 if code_of(&e) != "ENOENT" {
@@ -1641,7 +1779,9 @@ impl JobStore {
         Ok((self.read_manifest(id)?, None))
     }
 
-    fn journal_record(current: &Manifest, next: &Manifest) -> Option<String> {
+    /// `kept`: the last revision on the disk. A record says it (`s`) when others before it may not
+    /// be there yet; one without it was written with every earlier one on the disk.
+    fn journal_record(current: &Manifest, next: &Manifest, kept: i64) -> Option<String> {
         if next.items.len() < current.items.len() {
             return None;
         }
@@ -1663,7 +1803,8 @@ impl JobStore {
         }
         set.push(']');
         let add = &next.items[current.items.len()..];
-        let mut line = format!("{{\"r\":{},\"top\":{},\"set\":{}", next.revision(), serde_json::to_string(&next.top).unwrap(), set);
+        let s = if kept < current.revision() { format!("\"s\":{kept},") } else { String::new() };
+        let mut line = format!("{{\"r\":{},{s}\"top\":{},\"set\":{}", next.revision(), serde_json::to_string(&next.top).unwrap(), set);
         if !add.is_empty() {
             line.push_str(",\"add\":");
             line.push_str(&items_json(add));
@@ -1672,8 +1813,66 @@ impl JobStore {
         Some(line)
     }
 
-    /// transition(id, patch): the job with these changes, one revision on.
+    /// transition(id, patch): the job with these changes, one revision on, and on the disk.
     pub fn transition(&self, id: &str, patch: Patch) -> R<Manifest> {
+        let (next, change) = self.begin(id, patch)?;
+        self.settle(change)?;
+        Ok(next)
+    }
+
+    /// Waits until a change is on the disk, with every one before it. One caller flushes for all
+    /// that wrote theirs before it began.
+    pub fn settle(&self, change: Unsettled) -> R<()> {
+        let sync = &change.sync;
+        let mut s = sync.lock();
+        loop {
+            if s.epoch != change.epoch {
+                // (a flush failed since: it is there only if it was before that)
+                if s.epoch == change.epoch + 1 && change.revision <= s.kept_before {
+                    break;
+                }
+                return Err(se("MANIFEST_WRITE_FAILED"));
+            }
+            if s.kept >= change.revision {
+                break;
+            }
+            if s.flushing {
+                s = sync.cv.wait(s).unwrap_or_else(|p| p.into_inner());
+                continue;
+            }
+            s.flushing = true;
+            let (upto, file) = (s.written, s.file.clone());
+            drop(s);
+            #[cfg(test)]
+            let file = file.filter(|_| sync.before_flush());
+            let flushed = file.map_or_else(|| Err(io::Error::from_raw_os_error(libc::EIO)), |f| f.sync_all());
+            if flushed.is_err() {
+                // (what the file holds is not known now, nor what was written meanwhile: the next
+                // change writes the job whole)
+                let _ = self.exclusive(&change.id, || {
+                    self.last_written.lock().unwrap().remove(&change.id);
+                    let mut s = sync.lock();
+                    s.epoch += 1;
+                    s.kept_before = s.kept;
+                    Ok(())
+                });
+            }
+            s = sync.lock();
+            s.flushing = false;
+            if flushed.is_ok() {
+                s.kept = s.kept.max(upto);
+            }
+            sync.cv.notify_all();
+        }
+        drop(s);
+        if let (Some(h), Some((next, previous))) = (&self.hooks, &change.told) {
+            h.after_write(next, previous.as_ref());
+        }
+        Ok(())
+    }
+
+    /// The job with these changes, one revision on: written, and on the disk once `settle` says so.
+    pub fn begin(&self, id: &str, patch: Patch) -> R<(Manifest, Unsettled)> {
         assert_safe_job_id(id)?;
         for k in patch.top.keys() {
             if ["id", "schemaVersion", "revision", "items"].contains(&k.as_str()) {
@@ -1687,9 +1886,21 @@ impl JobStore {
         if let (Some(h), Some(prev)) = (&self.hooks, &previous) {
             h.before_write(&patch, prev);
         }
-        let next = self.exclusive(id, || {
+        let sync = self.sync_of(id);
+        let (next, epoch) = self.exclusive(id, || {
             let (current, journal) = self.current_manifest(id)?;
             let Some(current) = current else { return Err(se("JOB_NOT_FOUND")) };
+            {
+                // (read back shorter than it was written: the changes after it are lost, and the
+                // ones made now take their numbers)
+                let mut s = sync.lock();
+                if current.revision() < s.written {
+                    s.epoch += 1;
+                    s.kept_before = s.kept.min(current.revision());
+                    s.kept = s.kept_before;
+                    s.written = current.revision();
+                }
+            }
             let mut top = current.top.clone();
             for (k, v) in &patch.top {
                 top.insert(k.clone(), v.clone());
@@ -1704,14 +1915,18 @@ impl JobStore {
                 return Err(e);
             }
             let paths = self.ensure_job_directory(id)?;
-            let line = journal.filter(|j| j.records < JOURNAL_LIMIT_RECORDS).and_then(|_| Self::journal_record(&current, &next));
+            let line = journal.filter(|j| j.records < JOURNAL_LIMIT_RECORDS).and_then(|_| Self::journal_record(&current, &next, sync.lock().kept));
             let written = match (&line, journal) {
                 (Some(l), Some(j)) if j.bytes + l.len() as u64 <= JOURNAL_LIMIT_BYTES => {
-                    Self::append_journal(&paths, l, j.bytes)?;
+                    Self::append_journal(&sync, &paths, l, j.bytes, next.revision())?;
                     Some(JournalState { records: j.records + 1, bytes: j.bytes + l.len() as u64 })
                 }
                 _ => {
-                    if self.write_full(id, &paths, &next)? {
+                    let whole = self.write_full(id, &paths, &next)?;
+                    // (it holds every change before it too)
+                    sync.lock().written = next.revision();
+                    sync.all_kept(None);
+                    if whole {
                         Some(JournalState { records: 0, bytes: 0 })
                     } else {
                         None
@@ -1727,14 +1942,19 @@ impl JobStore {
             if next.state().is_terminal() {
                 // (its clips stay where they are kept for as long as a copy of the job holds them)
                 self.homes.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+                // (the change made now still holds its own until it is on the disk)
+                self.syncs.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
             }
-            Ok(next)
+            // (read here: a flush that fails later counts for this change)
+            let epoch = sync.lock().epoch;
+            Ok((next, epoch))
         })?;
-        if let Some(h) = &self.hooks {
-            h.after_write(&next, previous.as_ref());
+        let revision = next.revision();
+        let told = self.hooks.is_some().then(|| {
             self.last_seen.lock().unwrap().insert(id.to_string(), next.clone());
-        }
-        Ok(next)
+            (next.clone(), previous)
+        });
+        Ok((next, Unsettled { id: id.to_string(), sync, revision, epoch, told }))
     }
 
     fn recovery_action(current: &Manifest, facts: &Facts) -> &'static str {

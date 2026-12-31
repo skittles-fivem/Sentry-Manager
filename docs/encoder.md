@@ -163,6 +163,15 @@ the vehicles, with *Remove*.
 - **Gave up is not forever.** The automatic window stops retrying a clip
   after it fails three times, or when converting it would not save space.
   When an update changes the converter, those clips are tried again once.
+- **After a restart or an update** a conversion goes on by itself, also when it
+  was stopped while a clip was being saved. An automatic one that could not go
+  on is tried again by itself, at first after half a minute, then less often. Only a replacement cut off half way that
+  the server cannot finish or undo by itself waits for Resume.
+- **Many clips under way share their writes.** Each step of a clip is written
+  to the job's record and is on the disk before the next step; the steps of all
+  clips that wait at the same moment go there with one write. At most 6 clips
+  are read and tested at a time, first for the GPU or node with the fewest
+  ready.
 - **After a restart** the Encoder page shows the job that is running now,
   even if the page was left open while the server restarted.
 

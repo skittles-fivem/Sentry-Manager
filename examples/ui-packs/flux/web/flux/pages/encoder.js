@@ -229,7 +229,7 @@ export default {
         k(s?.config?.outputMode === 'separate' ? 'Copies smaller by' : 'Saved', esc(bytes(s?.counters?.savedBytes)), srcB ? `${pct((1 - outB / srcB) * 100, 1)} smaller` : '—', 'hot'),
         k('Throughput', esc(thr ? rate(thr) : '—'), fpsNow ? `${num(fpsNow, 1)} fps now` : 'source bytes / s'),
         k('Time left', eta ? `${s.discoveryComplete === false ? '<span class="small faint">at least</span> ' : ''}${esc(dur(eta))}` : '—', elapsed ? `running ${dur(elapsed)}` : ''),
-        k('Lanes', `${live?.encodingNow ?? enc?.workers?.length ?? 0}<span class="faint">/${conc}</span>`, `${live?.waitingOnNode || 0} waiting on node`),
+        k('Lanes', `${live?.encodingNow ?? enc?.workers?.length ?? 0}<span class="faint">/${conc}</span>`, [`${live?.waitingOnNode || 0} waiting on node`, ...inHand()].join(' · ')),
         k('Energy', esc(enc?.run && fin(enc.run.wh) ? energy(enc.run.wh) : '—'), [enc?.run && fin(enc.run.cost) ? money(enc.run.cost, cur) : enc?.run?.avgW ? `avg ${watts(enc.run.avgW)}` : 'not measured', enc?.run?.nodeWh > 0 ? `${energy(enc.run.nodeWh)} on nodes` : ''].filter(Boolean).join(' · ')),
         // with nodes: every server's power now, this one and each node
         ...(power?.combined && power.nodes?.length ? [k('All servers', esc(watts(power.combined.totalW)),
@@ -275,7 +275,7 @@ export default {
       }
       const box = $('#enc-lanes');
       if (!$('#enc-lanes-ctl')) box.innerHTML = '<header class="card-h"><h2>Lanes</h2><span class="faint small" id="enc-lanes-sub"></span></header><div id="enc-lanes-ctl"></div><div id="enc-lanes-body"></div>';
-      $('#enc-lanes-sub').textContent = `${ws.length} encoding · ${live?.waitingOnNode || 0} waiting on node`;
+      $('#enc-lanes-sub').textContent = [`${ws.length} encoding`, `${live?.waitingOnNode || 0} waiting on node`, ...inHand()].join(' · ');
       $('#enc-lanes-body').innerHTML = `<div class="devs">${devHtml || '<p class="muted small">No lane is busy right now.</p>'}</div>
         ${rows ? `<div class="tscroll"><table class="dtable"><thead><tr><th>clip</th><th>encoder</th><th>progress</th><th class="r">%</th><th class="r">fps</th><th class="r">speed</th><th class="r">bitrate</th></tr></thead><tbody>${rows}</tbody></table></div>` : ''}`;
       // the live controls only change with the job's settings, and never under the user's finger
@@ -295,6 +295,8 @@ export default {
         toast('Lanes changed for the running job.');
       }));
     }
+    // the clips that are neither encoding nor waiting on a node: the server works on them
+    const inHand = () => [live?.preparing ? `${live.preparing} getting ready` : '', live?.finishing ? `${live.finishing} being checked or saved` : ''].filter(Boolean);
     // the running job: fewer CPU encodes at once than set, and why
     const liveCpu = (s) => {
       const line = cpuLimitLine(devAnswer, { codec: s.config?.codec, profileId: s.config?.profileId, concurrency: s.config?.concurrency, lanes: s.config?.lanes });

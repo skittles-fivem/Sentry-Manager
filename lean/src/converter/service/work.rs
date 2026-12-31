@@ -102,6 +102,7 @@ impl Service {
         self.0.o.staging.release_leases(&paths);
         let mut s = rt.lock();
         s.in_flight.retain(|x| x != id);
+        s.finishing.remove(id);
         s.ownerships.remove(id);
         s.children.remove(id);
         if s.commit_holder.as_deref() == Some(id) {
@@ -953,6 +954,17 @@ impl Service {
                 } else {
                     self.keep_original_when_no_savings(rt, &item, lane.as_ref())
                 };
+                // (one tried before, whose share was away meanwhile, goes the way of a clip taken
+                // back from a node: its record says it is under way)
+                let begun = rt.lock().item(id).is_some_and(|i| item_state(&i) != ItemState::Queued);
+                let outcome = outcome.map_err(|e| if begun && e.is(feed::GIVEN_BACK) { service_error("NODE_WITHDRAWN") } else { e });
+                if outcome.as_ref().is_err_and(|e| e.is(feed::GIVEN_BACK)) {
+                    // (nothing was done with it yet: it waits in the queue again)
+                    self.finish_item(rt, id);
+                    rt.lock().queue.push_front(next);
+                    rt.cv.notify_all();
+                    continue;
+                }
                 let r = match outcome {
                     Ok(()) => Ok(()),
                     Err(e) => self.fail_item(rt, item["id"].as_str().unwrap(), &e),
@@ -1135,7 +1147,6 @@ impl Service {
             let mut expected = None;
             if replacing {
                 let a = self.0.o.staging.capture_source(&item.s("sourcePath"), Some(&signal)).map_err(Fail::from)?;
-                self.item_patch(rt, &id, vec![("expectedSource", Some(authority_value(&a)))], vec![])?;
                 expected = Some(a);
             }
             return Ok((item.s("sourcePath"), None, expected));
@@ -1321,6 +1332,8 @@ impl Service {
             return self.skip_already_there(rt, &id);
         }
         let source_path = item.s("sourcePath");
+        let (place, ready) = self.take_place(rt, lane)?;
+        self.note_waiting(rt);
         match std::fs::metadata(&source_path) {
             // a clip that was still being copied when the scan found it: its size is the one
             // it has now (bitrates, space and savings are worked out from it)
@@ -1346,6 +1359,9 @@ impl Service {
             }
             // (copied as it is, or the separate folder would miss it without a word)
             if separate {
+                // (its copy waits its turn to be saved, and one that has that turn may wait for a place)
+                drop(place);
+                drop(ready);
                 return self.process_asset(rt, &item.v, ("already-converted", "copied"));
             }
             self.item_patch(rt, &id, vec![("state", Some(ItemState::Skipped.into())), ("eligibleVideo", Some(json!(false))), ("resultCode", Some(json!("already-converted")))], vec![("state", JobState::Waiting.into()), ("activeItemId", Value::Null)])?;
@@ -1377,11 +1393,16 @@ impl Service {
             let _read = self.take_read_slot(rt)?;
             self.video_source(rt, &item, &mode).map_err(|e| self.or_source_lost(rt, e, &source_path))?
         };
+        // (saved once the next clip may be read)
+        if let Some(a) = expected.as_ref().filter(|_| mode != "staging") {
+            self.item_patch(rt, &id, vec![("expectedSource", Some(authority_value(a)))], vec![])?;
+        }
+        drop(place);
         timing.mark("source");
         let taken = item.n("sourceBytes");
         let r = match expected.as_ref().filter(|a| a.size != taken) {
             Some(a) => Err(Fail { detail: Some(format!("source-size: {} bytes read != size {taken} (stat): still being copied", a.size)), ..Fail::code("SOURCE_CHANGED") }),
-            None => self.convert(rt, &item, &source, staged_own.as_ref(), expected.as_ref(), &inspected, &mut timing, lane),
+            None => self.convert(rt, &item, &source, staged_own.as_ref(), expected.as_ref(), &inspected, &mut timing, lane, ready),
         };
         if let Err(e) = r {
             let cleanup = self.cleanup_ownership(rt, &id, staged_own.as_ref(), None, false);
@@ -1396,7 +1417,8 @@ impl Service {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn convert(&self, rt: &Arc<Runtime>, item: &Item_, source: &str, staged_own: Option<&Own>, expected: Option<&SourceAuthority>, inspected: &tools::Inspected, timing: &mut Timing, lane: Option<&lanes::Lane>) -> SResult<()> {
+    fn convert(&self, rt: &Arc<Runtime>, item: &Item_, source: &str, staged_own: Option<&Own>, expected: Option<&SourceAuthority>, inspected: &tools::Inspected, timing: &mut Timing, lane: Option<&lanes::Lane>, ready: feed::Ready) -> SResult<()> {
+        let mut ready = Some(ready);
         let id = item.s("id");
         let signal = rt.signal();
         let m = rt.manifest();
@@ -1512,6 +1534,7 @@ impl Service {
         // encodes again after an out-of-memory kill (or another SIGKILL): kept here, not an attempt
         let mut killed_retries = 0u32;
         while !rt.lock().stopped() {
+            rt.lock().finishing.remove(&id);
             // a slower decode tier with the same encoder is not a new attempt
             if !tier_retry {
                 attempts += 1;
@@ -1547,6 +1570,8 @@ impl Service {
             let node_encoder = std::cell::RefCell::new(None);
             let node_cpu_too = selected.remote && rt.lock().own_lanes_off();
             let encoded = self.run_child(rt, &id, &EncodeRequest { source, target: &reserved.path, codec: &codec, encoder: &selected, bitrate, quality: quality.as_deref(), duration_us, hold_frames, drop_frames: &drop_frames, smallest, keep_order, decode: used_tier.as_ref().map(|t| t.1.as_slice()), lane_id: lane.map(|l| l.id.as_str()), ticket: ticket.as_ref(), node_why: &node_why, node_cpu_too, node_encoder: &node_encoder });
+            // (its lane has a clip fewer ready)
+            drop(ready.take());
             let running_at_end = ticket.as_ref().map_or(0.0, |t| t.running_now());
             drop(ticket);
             drop(fallback);
@@ -1635,6 +1660,8 @@ impl Service {
                 }
                 return Err(service_error("ENCODER_FAILED"));
             }
+            rt.lock().finishing.insert(id.clone());
+            self.note_waiting(rt);
             self.mark_broken_tiers(&selected, &mut failed_tiers);
             // (not the encoder planned: what the clip is kept as converted with)
             if let Some(e) = node_encoder.take() {
@@ -1905,7 +1932,7 @@ impl Service {
                             }
                             cleared = self
                                 .update(rt, |s| {
-                                    if s.manifest.str("activeItemId") == Some(id.as_str()) && s.manifest.get("replacementPhase").is_some() {
+                                    if attempt > 0 || (s.manifest.str("activeItemId") == Some(id.as_str()) && s.manifest.get("replacementPhase").is_some()) {
                                         Some(Patch::new().state(JobState::Waiting).set("activeItemId", Value::Null).set("replacementPhase", Value::Null).set("ownedPaths", json!({})).set("ownedArtifacts", json!({})).set("publicationArtifact", Value::Null))
                                     } else {
                                         None
@@ -1956,16 +1983,39 @@ impl Service {
         completed.push(("publicationArtifact", leftover.publication.clone()));
         completed.push(("replacementPhase", None));
         completed.push(("failure", None));
-        self.update(rt, |s| {
-            let finished = merge(&s.item(&id).unwrap_or(Value::Null), &completed);
-            let counters = contracts::add_completed_file(s.manifest.get("counters").unwrap_or(&Value::Null), &finished);
-            let items = with_item(&s.manifest, &id, |_| finished.clone());
-            Some(Patch::new().state(JobState::Waiting).set("activeItemId", Value::Null).set("ownedPaths", Value::Null).set("ownedArtifacts", Value::Null).set("publicationArtifact", Value::Null).set("replacementPhase", Value::Null).set("counters", counters).items(items))
-        })?;
+        let mut slot_ms = 0;
+        // (the original is replaced: a record the disk did not take is written again, whole, before
+        // the clip counts as one that failed)
+        for attempt in 0..3u64 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(100 * attempt));
+            }
+            let recorded = self.update_and(rt, |s| {
+                let p = Patch::new().state(JobState::Waiting).set("activeItemId", Value::Null).set("ownedPaths", Value::Null).set("ownedArtifacts", Value::Null).set("publicationArtifact", Value::Null).set("replacementPhase", Value::Null);
+                let was = s.item(&id).unwrap_or(Value::Null);
+                if item_state(&was) == ItemState::Completed {
+                    // (it is so here already, and counted)
+                    return Some(p.set("counters", s.manifest.get("counters").cloned().unwrap_or(Value::Null)).items(s.manifest.items.iter().cloned().map(ItemIn::Trusted).collect()));
+                }
+                let finished = merge(&was, &completed);
+                let counters = contracts::add_completed_file(s.manifest.get("counters").unwrap_or(&Value::Null), &finished);
+                let items = with_item(&s.manifest, &id, |_| finished.clone());
+                Some(p.set("counters", counters).items(items))
+            }, || {
+                // (the next clip's save may begin: its own records follow this one)
+                if slot_ms == 0 {
+                    slot_ms = slot_started.elapsed().as_millis() as i64;
+                }
+                Self::release_commit(rt, &id);
+            });
+            match recorded {
+                Err(e) if attempt == 2 => return Err(e),
+                Err(_) => {}
+                Ok(_) => break,
+            }
+        }
         Self::set_ownership(rt, &id, Some(leftover.clone()));
         timing.mark("save");
-        let slot_ms = slot_started.elapsed().as_millis() as i64;
-        Self::release_commit(rt, &id);
         let cleanup = self.cleanup_ownership(rt, &id, Some(&leftover), Some(timeout_flag(15_000)), true);
         let retained = if cleanup.cleaned { None } else { Some(compose(&leftover, &cleanup.result_value(), &[])) };
         timing.mark("cleanup");
@@ -2071,6 +2121,9 @@ impl Service {
             ("resultCode", if stopped && cleanup.cleaned { None } else { Some(json!(if !cleanup.cleaned { "cleanup-pending".to_string() } else { code.clone() })) }),
             ("ownedPaths", if !cleanup.cleaned { Some(Value::Object(own.paths.clone())) } else { None }),
             ("ownedArtifacts", if !cleanup.cleaned { Some(Value::Object(own.arts.clone())) } else { None }),
+            // (it goes with the snapshot it describes: left behind, the record is refused as a whole,
+            // and the clip keeps naming files that are gone)
+            ("publicationArtifact", if !cleanup.cleaned && own.paths.contains_key("publicationSnapshot") { own.publication.clone() } else { None }),
         ];
         let phase = rt.manifest().replacement_phase().map(Value::from).unwrap_or(Value::Null);
         self.item_patch(rt, item_id, changes, vec![

@@ -220,6 +220,9 @@ export default {
       });
     }
 
+    // the clips that are neither encoding nor waiting on a node: the server works on them
+    const inHand = () => [live?.preparing ? `${live.preparing} getting ready` : '', live?.finishing ? `${live.finishing} being checked or saved` : ''].filter(Boolean);
+
     // ---------- the dyno: tachometer, lap counter, readouts ----------
     function drawDyno() {
       const s = snap;
@@ -259,7 +262,7 @@ export default {
         r('Time left', `${eta && s?.discoveryComplete === false ? '<span class="small faint">at least</span> ' : ''}${h(eta ? span(eta) : '—')}`, elapsed ? `running ${span(elapsed)}` : 'not running'),
         r(s?.config?.outputMode === 'separate' ? 'Copies smaller by' : 'Saved', h(size(s?.counters?.savedBytes)), srcB ? `${pc((1 - outB / srcB) * 100, 1)} smaller` : '—', 'grn'),
         r('Failed', c ? String(c.failed) : '—', c?.failed ? 'originals kept' : 'none', c?.failed ? 'red' : ''),
-        r('Lanes', `${live?.encodingNow ?? enc?.workers?.length ?? 0}<span class="faint">/${conc}</span>`, `${live?.waitingOnNode || 0} clips waiting on nodes`),
+        r('Lanes', `${live?.encodingNow ?? enc?.workers?.length ?? 0}<span class="faint">/${conc}</span>`, [`${live?.waitingOnNode || 0} clips waiting on nodes`, ...inHand()].join(' · ')),
         r('Fuel used', h(enc?.run && ok(enc.run.wh) ? wh(enc.run.wh) : '—'), [enc?.run && ok(enc.run.cost) ? cash(enc.run.cost, cur) : enc?.run?.avgW ? `avg ${watt(enc.run.avgW)}` : 'not measured', enc?.run?.nodeWh > 0 ? `${wh(enc.run.nodeWh)} on nodes` : ''].filter(Boolean).join(' · ')),
         // with nodes: every server's power now, this one and each node
         ...(power?.combined && power.nodes?.length ? [r('All servers', h(watt(power.combined.totalW)),
@@ -308,7 +311,7 @@ export default {
           ${ok(d.video) || ok(d.busy) ? `<p class="tiny faint">${ok(d.video) ? `video engine ${pc(d.video)}` : ''}${ok(d.busy) ? ` · busy ${pc(d.busy)}` : ''}</p>` : ''}</div>`;
       }).join('');
       if (!$('#e-cyl .blocks')) $('#e-cyl').innerHTML = `${panelHead(`${ico('engine')}Cylinders`, '<span class="small dim" id="e-cyln"></span>')}<div id="e-ctl"></div><div class="blocks"></div>`;
-      $('#e-cyln').textContent = `${ws.length} firing · ${live?.waitingOnNode || 0} waiting on nodes`;
+      $('#e-cyln').textContent = [`${ws.length} firing`, `${live?.waitingOnNode || 0} waiting on nodes`, ...inHand()].join(' · ');
       setHtml($('#e-cyl .blocks'), blocks || '<p class="small dim">No lane is firing. Start a conversion and each device shows up here as an engine block, one cylinder per clip being converted.</p>');
       // the live controls only change when the job's settings do, and never under the user's finger
       const ctlBox = $('#e-ctl');

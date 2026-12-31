@@ -1409,3 +1409,128 @@ fn a_clip_of_another_server_gets_a_place_on_the_cpu_only_with_room() {
     c.shutdown();
     let _ = fs::remove_dir_all(base);
 }
+
+/// Waits a moment when a clip's copy beside its original is about to be written.
+struct AtTheCopy(std::sync::atomic::AtomicBool);
+impl StoreHooks for AtTheCopy {
+    fn after_write(&self, next: &Manifest, _previous: Option<&Manifest>) {
+        let begun = next.items.iter().any(|i| i.value()["ownedArtifacts"]["replacementCandidate"]["state"] == "intent");
+        if begun && !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1_500));
+        }
+    }
+}
+
+/// The server stopped (an update) while a clip's copy was being saved: the clip waits again, naming
+/// none of the files that were removed, and the job goes on by itself after the restart.
+#[test]
+fn stopped_while_a_copy_is_saved_the_job_carries_on_after_the_restart() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    let base = make_base("restart-saving", 2);
+    let (names, before) = names_and_hashes(&base);
+    let hook = Arc::new(AtTheCopy(Default::default()));
+    let c = open(&base, "ffmpeg", "ffprobe", Some(hook.clone()));
+    c.start().unwrap();
+    let id = c.service.start(&config(&base, "replace", "direct", 1)).unwrap();
+    assert!(until(|| hook.0.load(std::sync::atomic::Ordering::SeqCst), 60_000), "a copy is begun");
+    c.shutdown();
+    let stopped = c.service.get(&id).unwrap();
+    assert_eq!(stopped["recovery"], json!({ "fromState": "waiting", "action": "resume-queue" }), "{stopped}");
+    for i in stopped["items"].as_array().unwrap() {
+        assert_eq!(i["state"], "queued", "{i}");
+        assert!(i["ownedPaths"].as_object().is_none_or(|o| o.is_empty()) && i.get("publicationArtifact").is_none_or(Value::is_null), "{i}");
+    }
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    c.start().unwrap();
+    assert!(until(|| c.service.get(&id).unwrap()["state"] == "completed", 60_000), "no Resume needed: {}", c.service.get(&id).unwrap());
+    let job = c.service.when_idle(&id).unwrap();
+    c.shutdown();
+    assert_recovered(&base, &job, "replace", &names, &before);
+    fs::remove_dir_all(&base).unwrap();
+}
+
+/// A job a build before 197 left so: a clip that waits again still names files that are gone, and the
+/// job is to begin a clip's encode again without saying which.
+#[test]
+fn a_job_left_with_a_waiting_clips_files_goes_on_by_itself() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    let base = make_base("restart-left", 4);
+    let (names, before) = names_and_hashes(&base);
+    let probe = holding_probe(&base);
+    let c = open(&base, "ffmpeg", &probe, None);
+    c.start().unwrap();
+    let id = c.service.start(&config(&base, "replace", "direct", 1)).unwrap();
+    assert!(until(|| base.join("reached").exists(), 60_000), "the third clip is reached");
+    c.shutdown();
+    let m = c.store.load(&id).unwrap().unwrap();
+    let last = m.items.last().unwrap().value();
+    let nonce = super::super::jobstore::random_uuid().unwrap();
+    let file = fs::canonicalize(base.join("temp/sentry-six-converter")).unwrap().join(format!("{id}-{}-{nonce}-encoded.mp4", last["id"].as_str().unwrap()));
+    let mut left = last.clone();
+    left["ownedPaths"] = json!({ "encodedCandidate": file });
+    left["ownedArtifacts"] = json!({ "encodedCandidate": { "path": file, "nonce": nonce, "state": "intent" } });
+    let items = m.items.iter().map(|i| if i.id() == last["id"] { super::super::jobstore::ItemIn::Raw(left.clone()) } else { super::super::jobstore::ItemIn::Trusted(i.clone()) }).collect();
+    c.store.transition(&id, Patch::new().set("recovery", json!({ "fromState": "encoding", "action": "restart-encoding" })).items(items)).unwrap();
+    fs::write(base.join("released"), b"").unwrap();
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    c.start().unwrap();
+    assert!(until(|| c.service.get(&id).unwrap()["state"] == "completed", 60_000), "no Resume needed: {}", c.service.get(&id).unwrap());
+    let job = c.service.when_idle(&id).unwrap();
+    c.shutdown();
+    assert_recovered(&base, &job, "replace", &names, &before);
+    fs::remove_dir_all(&base).unwrap();
+}
+
+/// A Resume of a job whose recovery ended before the clips it had in hand were put right (its file
+/// could not be written then): they are put right first, and every clip is converted.
+#[test]
+fn a_resume_after_a_recovery_that_failed_leaves_no_clip_behind() {
+    resume_unrecovered(false);
+}
+
+/// The same when it was cut off in the middle of a clip's encode, which the job then names.
+#[test]
+fn a_resume_after_a_failed_recovery_of_the_clip_being_encoded_goes_on() {
+    resume_unrecovered(true);
+}
+
+fn resume_unrecovered(named: bool) {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    let base = make_base("resume-unrecovered", 4);
+    let (names, before) = names_and_hashes(&base);
+    let probe = holding_probe(&base);
+    let c = open(&base, "ffmpeg", &probe, None);
+    c.start().unwrap();
+    let id = c.service.start(&config(&base, "replace", "direct", 1)).unwrap();
+    assert!(until(|| base.join("reached").exists(), 60_000), "the third clip is reached");
+    c.shutdown();
+    // as a power cut leaves it, reconciled at the start and no further
+    let m = c.store.load(&id).unwrap().unwrap();
+    assert_eq!(m.get("recovery"), Some(&json!({ "fromState": "waiting", "action": "resume-queue" })));
+    let mut hand = m.items.last().unwrap().value();
+    hand["state"] = json!("processing");
+    let items = m.items.iter().map(|i| if i.id() == hand["id"] { super::super::jobstore::ItemIn::Raw(hand.clone()) } else { super::super::jobstore::ItemIn::Trusted(i.clone()) }).collect();
+    let mut left = Patch::new().items(items);
+    if named {
+        left = left.set("activeItemId", hand["id"].clone()).set("recovery", json!({ "fromState": "encoding", "action": "restart-encoding" }));
+    }
+    c.store.transition(&id, left).unwrap();
+    fs::write(base.join("released"), b"").unwrap();
+    // (not started: nothing recovers it)
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    c.service.resume(&id).unwrap();
+    assert!(until(|| c.service.get(&id).unwrap()["state"] == "completed", 60_000), "{}", c.service.get(&id).unwrap());
+    let job = c.service.when_idle(&id).unwrap();
+    c.shutdown();
+    assert_recovered(&base, &job, "replace", &names, &before);
+    fs::remove_dir_all(&base).unwrap();
+}

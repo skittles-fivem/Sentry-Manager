@@ -12,6 +12,7 @@
 
 pub mod cpu_gate;
 mod encode;
+pub mod feed;
 pub mod lanes;
 mod recover;
 pub mod tools;
@@ -769,6 +770,8 @@ pub struct RtState {
     pub consuming: bool,
     /// a node's clips being checked here, per node (takeCheckSlot)
     pub node_checks: HashMap<String, usize>,
+    /// clips whose encode has ended and that are checked or saved (live progress finishing)
+    pub finishing: std::collections::HashSet<String>,
     /// clips waiting for memory before their encode (live progress waitingForMemory)
     pub memory_waits: usize,
     /// clips waiting for a node that cannot be reached (only nodes convert this job)
@@ -836,6 +839,7 @@ impl Runtime {
                 default_lane: None,
                 consuming: false,
                 node_checks: HashMap::new(),
+                finishing: Default::default(),
                 memory_waits: 0,
                 node_waits: 0,
                 gone_nodes: Default::default(),
@@ -914,6 +918,8 @@ pub struct Inner {
     pub command: Mutex<()>,
     pub owner_seq: AtomicU64,
     pub reads: Arc<(Mutex<usize>, Condvar)>,
+    /// the line of the clips to prepare, over every job
+    pub feed: Arc<feed::Feed>,
     /// clips a node gave back, encoded here at once (NODE_FALLBACK_AT_ONCE, every job)
     pub fallbacks: Arc<(Mutex<usize>, Condvar)>,
     /// decode tiers that failed while a slower one worked, per GPU and encoder (encodeDecodeBroken)
@@ -951,6 +957,7 @@ impl Service {
             command: Mutex::new(()),
             owner_seq: AtomicU64::new(1),
             reads: Arc::new((Mutex::new(0), Condvar::new())),
+            feed: Default::default(),
             fallbacks: Arc::new((Mutex::new(0), Condvar::new())),
             decode_broken: Default::default(),
             verify_fallbacks: Mutex::new(HashMap::new()),
@@ -1100,9 +1107,16 @@ impl Service {
 
     // ---- writes
 
-    /// update(runtime, buildPatch): one job-file write at a time per job.
+    /// update(runtime, buildPatch): one job-file write at a time per job. It answers once the change is
+    /// on the disk; the changes other clips make meanwhile go there with the same flush.
     pub fn update(&self, rt: &Arc<Runtime>, build: impl FnOnce(&RtState) -> Option<Patch>) -> SResult<Manifest> {
-        let _chain = rt.persist.lock().unwrap_or_else(|p| p.into_inner());
+        self.update_and(rt, build, || {})
+    }
+
+    /// update; `written` is called once the change is made and before the wait for the disk: what
+    /// another clip writes from then on is on the disk only with this change.
+    pub fn update_and(&self, rt: &Arc<Runtime>, build: impl FnOnce(&RtState) -> Option<Patch>, written: impl FnOnce()) -> SResult<Manifest> {
+        let chain = rt.persist.lock().unwrap_or_else(|p| p.into_inner());
         let (patch, previous) = {
             let s = rt.lock();
             (build(&s), s.manifest.clone())
@@ -1127,13 +1141,25 @@ impl Service {
             }
         }
         let config_only = patch.items.is_none() && patch.top.len() == 1 && patch.top.contains_key("config");
-        let next = self.0.o.store.transition(previous.id(), patch).map_err(Fail::from)?;
-        {
+        let (next, change) = self.0.o.store.begin(previous.id(), patch).map_err(Fail::from)?;
+        let urgent = Self::snapshot_urgent(&previous, &next);
+        let made = || {
             let mut s = rt.lock();
             s.manifest = next.clone();
             s.config_saves += i64::from(config_only);
+            drop(s);
+            written();
+            self.queue_snapshot(rt, urgent);
+        };
+        if next.state().is_idle() || next.state().is_terminal() {
+            // (a job's end or pause counts, here and on the pages, once it is sure)
+            self.0.o.store.settle(change).map_err(Fail::from)?;
+            made();
+        } else {
+            made();
+            drop(chain);
+            self.0.o.store.settle(change).map_err(Fail::from)?;
         }
-        self.queue_snapshot(rt, Self::snapshot_urgent(&previous, &next));
         Ok(next)
     }
 
@@ -1545,6 +1571,27 @@ impl Service {
             }
             self.release_interrupted_save(&rt, false)?;
             let m = rt.manifest();
+            // (its recovery ended before the clips it had in hand were put right: that is done first,
+            // or they would stay as they are, with their files, in a job that ends without them)
+            let undone = m.get("recovery").is_some_and(|r| super::jobstore::normalize::truthy(r) && r["action"] != "manual-intervention") && recorded_from(&m) != Some(JobState::Replacing);
+            let active = m.str("activeItemId");
+            if !running && undone && (unrecovered || active.is_some()) {
+                // (a backup of an original is its own clip's to put right, never another's)
+                if m.items.iter().any(|i| i.state() == ItemState::Processing && Some(i.id()) != active && i.get("ownedPaths").is_some_and(|o| o.get("replacementBackup").is_some())) {
+                    return Err(service_error("RECOVERY_REQUIRED"));
+                }
+                let now = self.next_recovery_try(id)?;
+                {
+                    let mut s = rt.lock();
+                    s.pause_requested = false;
+                    s.pause_persisted = false;
+                }
+                Self::wake_paused(&rt);
+                let (service, id) = (self.clone(), id.to_string());
+                std::thread::spawn(move || super::runtime::retry_recoveries(&service, vec![(id, now)]));
+                self.emit(&rt, "resumed", vec![]);
+                return Ok(Snap::of(&rt.manifest()));
+            }
             if m.str("activeItemId").is_some() && m.get("recovery").is_some_and(super::jobstore::normalize::truthy) {
                 return Err(service_error("RECOVERY_REQUIRED"));
             }

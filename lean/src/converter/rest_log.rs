@@ -213,6 +213,11 @@ impl RestLog {
         self.with(id, config, |e| e.held = true);
     }
 
+    /// The job's interruption is being put right now.
+    pub fn is_held(&self, id: &str) -> bool {
+        self.lock().get(id).is_some_and(|e| e.held)
+    }
+
     /// hold() is over: the job goes on (None: nothing to say).
     pub fn recovered(&self, id: &str, why: Option<&'static str>) {
         let name = self.with(id, &Value::Null, |e| {

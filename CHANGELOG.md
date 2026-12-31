@@ -6,6 +6,20 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): Conversions go on after an update, and nodes stay busy
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### Improved
+
+- Conversions with nodes are much faster on a server with hard disks. Each step of each clip waited for its own write to the disk, one after another for the whole job, so the more clips were under way, the longer the GPUs stood idle. The steps now share those writes.
+- Clips are prepared first for the GPU or node that has the fewest ready, so this server's own GPU no longer waits behind clips that would only queue on a node. Pause takes effect sooner too.
+- Encoder in Horizon, Flux and Aurora: shows how many clips are getting ready (read here, or sent to a node), and how many are being checked or saved. Before, such a job looked idle.
+
+### Fixed
+
+- A conversion goes on by itself after an update or a restart. Before, one stopped at the moment a converted clip was being saved stayed paused until someone pressed Resume. A conversion left like that by an earlier build goes on too.
+
 ## Build 196: Encoding settings per device and node
 
 _December 31, 2026_

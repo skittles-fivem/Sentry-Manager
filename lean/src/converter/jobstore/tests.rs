@@ -1054,3 +1054,151 @@ fn a_journal_read_a_record_at_a_time_replays_as_before_and_a_torn_line_is_ignore
     assert_eq!(quiet(&root).load("job-j").unwrap_err().code, "CORRUPT_MANIFEST");
     let _ = fs::remove_dir_all(&root);
 }
+
+// ---- several changes to the disk with one flush -------------------------------
+
+fn journal_of(root: &Path, id: &str) -> PathBuf {
+    root.join(id).join(JOURNAL_NAME)
+}
+
+/// A job with `n` clips whose changes go to its journal now.
+fn journaled(root: &Path, id: &str, n: usize) -> (Arc<JobStore>, Manifest) {
+    let store = Arc::new(quiet(root));
+    store.create(&initial(id, (0..n).map(clip).collect())).unwrap();
+    store.transition(id, Patch::new().set("state", json!("waiting"))).unwrap();
+    let m = store.transition(id, Patch::new()).unwrap();
+    assert_eq!(fs::read_to_string(journal_of(root, id)).unwrap().lines().count(), 1);
+    (store, m)
+}
+
+fn with_attempts(m: &Manifest, at: usize, n: i64) -> Vec<ItemIn> {
+    m.items.iter().enumerate().map(|(i, it)| if i == at { changed(it, json!({ "attempts": n })) } else { ItemIn::Trusted(it.clone()) }).collect()
+}
+
+#[test]
+fn changes_made_during_a_flush_share_the_next_one_and_none_is_answered_before_it() {
+    let root = tmp("shared-flush");
+    let (store, _) = journaled(&root, "job-a", 1);
+    let flushes = Arc::new(AtomicU64::new(0));
+    let open = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let (f2, o2) = (flushes.clone(), open.clone());
+    *store.sync_of("job-a").hook.lock().unwrap() = Some(Box::new(move || {
+        f2.fetch_add(1, Ordering::SeqCst);
+        let mut go = o2.0.lock().unwrap();
+        while !*go {
+            go = o2.1.wait(go).unwrap();
+        }
+        true
+    }));
+    let answered = Arc::new(AtomicU64::new(0));
+    let hs: Vec<_> = (0..20).map(|_| {
+        let (s, a) = (store.clone(), answered.clone());
+        std::thread::spawn(move || {
+            s.transition("job-a", Patch::new()).unwrap();
+            a.fetch_add(1, Ordering::SeqCst);
+        })
+    }).collect();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while store.sync_of("job-a").lock().written < 22 && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let now = {
+        let sync = store.sync_of("job-a");
+        let s = sync.lock();
+        (s.written, s.kept)
+    };
+    assert_eq!(now, (22, 2));
+    assert_eq!(answered.load(Ordering::SeqCst), 0, "none is answered before it is on the disk");
+    *open.0.lock().unwrap() = true;
+    open.1.notify_all();
+    hs.into_iter().for_each(|h| h.join().unwrap());
+    assert_eq!(flushes.load(Ordering::SeqCst), 2, "the one under way, and one for all the others");
+    assert_eq!(quiet(&root).load("job-a").unwrap().unwrap().revision(), 22);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_flush_that_fails_fails_its_changes_and_the_next_change_writes_the_job_whole() {
+    let root = tmp("failed-flush");
+    let (store, m) = journaled(&root, "job-a", 2);
+    let works = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let w2 = works.clone();
+    *store.sync_of("job-a").hook.lock().unwrap() = Some(Box::new(move || w2.load(Ordering::SeqCst)));
+    let e = store.transition("job-a", Patch::new().items(with_attempts(&m, 0, 1))).unwrap_err();
+    assert_eq!(e.code, "MANIFEST_WRITE_FAILED");
+    works.store(true, Ordering::SeqCst);
+    let next = store.transition("job-a", Patch::new().items(with_attempts(&m, 1, 2))).unwrap();
+    assert!(!journal_of(&root, "job-a").exists(), "nothing relies on the journal whose flush failed");
+    assert_eq!(quiet(&root).load("job-a").unwrap().unwrap().to_json(), next.to_json());
+    // and changes go to a journal again
+    let last = store.transition("job-a", Patch::new()).unwrap();
+    assert_eq!(quiet(&root).load("job-a").unwrap().unwrap().revision(), last.revision());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// A power cut while several changes were on their way to the disk may leave any part of them:
+/// the job is as it was before them. Damage to one that was on the disk is still refused.
+#[test]
+fn changes_a_power_cut_tore_are_left_out_and_older_damage_is_refused() {
+    let root = tmp("torn");
+    let (store, m) = journaled(&root, "job-a", 3);
+    // three changes written, none of them on the disk yet
+    let held: Vec<_> = (0..3).map(|i| store.begin("job-a", Patch::new().items(with_attempts(&m, i, 1))).unwrap()).collect();
+    let file = journal_of(&root, "job-a");
+    let text = fs::read_to_string(&file).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert!(!lines[0].contains("\"s\":") && !lines[1].contains("\"s\":") && lines[2].starts_with("{\"r\":4,\"s\":2,") && lines[3].starts_with("{\"r\":5,\"s\":2,"), "{text}");
+    // (what is set aside, taken away)
+    let aside = || -> Vec<Vec<u8>> {
+        let of = |e: fs::DirEntry| (e.file_name().to_string_lossy().starts_with("job.json.corrupt-")).then(|| e.path());
+        fs::read_dir(root.join("job-a")).unwrap().filter_map(|e| of(e.unwrap())).map(|p| (fs::read(&p).unwrap(), fs::remove_file(&p)).0).collect()
+    };
+    let zeros = |s: &str| "\0".repeat(s.len());
+    let read = |body: String| {
+        fs::write(&file, &body).unwrap();
+        let _ = aside();
+        quiet(&root).load("job-a").map(|m| m.unwrap().revision()).map_err(|e| e.code)
+    };
+    let nl = |parts: &[&str]| parts.iter().map(|p| format!("{p}\n")).collect::<String>();
+    assert_eq!(read(text.clone()), Ok(5));
+    assert!(aside().is_empty());
+    let (z1, z2) = (zeros(lines[1]), zeros(lines[2]));
+    for (what, body) in [
+        ("the first of them", nl(&[lines[0], &z1, lines[2], lines[3]])),
+        ("with its line end", format!("{}\n{}\0{}\n{}\n", lines[0], z1, lines[2], lines[3])),
+        ("two of them", nl(&[lines[0], &z1, &z2, lines[3]])),
+        ("one not there at all", nl(&[lines[0], lines[2], lines[3]])),
+        ("and the last not whole", format!("{}{}", nl(&[lines[0], &z1]), &lines[2][..60])),
+    ] {
+        assert_eq!(read(body.clone()), Ok(2), "{what}");
+        assert_eq!(aside(), [body.into_bytes()], "{what}: the journal is kept beside the job");
+    }
+    assert_eq!(read(nl(&[lines[0], lines[1], &z2, lines[3]])), Ok(3), "those before the damage count");
+    // a change that was on the disk, damaged since
+    for body in [nl(&[&zeros(lines[0]), lines[1], lines[2]]), nl(&[&zeros(lines[0])]), nl(&[lines[0], &z1])] {
+        assert_eq!(read(body), Err("CORRUPT_MANIFEST".to_string()));
+    }
+    fs::write(&file, &text).unwrap();
+    for (_, change) in held {
+        store.settle(change).unwrap();
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// The disk lost changes that were written and not flushed yet (a full one): none of them counts as
+/// kept because a later change took its number.
+#[test]
+fn a_change_the_disk_lost_is_not_kept_by_a_later_one_of_the_same_number() {
+    let root = tmp("lost");
+    let (store, m) = journaled(&root, "job-a", 1);
+    let file = journal_of(&root, "job-a");
+    let before = fs::read(&file).unwrap();
+    let (_, lost) = store.begin("job-a", Patch::new().items(with_attempts(&m, 0, 1))).unwrap();
+    fs::write(&file, before).unwrap();
+    let next = store.transition("job-a", Patch::new()).unwrap();
+    assert_eq!(next.revision(), 3);
+    assert_eq!(store.settle(lost).unwrap_err().code, "MANIFEST_WRITE_FAILED");
+    assert_eq!(quiet(&root).load("job-a").unwrap().unwrap().revision(), 3);
+    fs::remove_dir_all(&root).unwrap();
+}

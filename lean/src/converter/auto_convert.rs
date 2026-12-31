@@ -45,6 +45,10 @@ const TERMINAL: [&str; 3] = ["completed", "failed", "cancelled"];
 const MAX_SOURCES: usize = 64;
 /// An automatic job paused this long, neither by the owner nor for the hours, is told
 const LONG_PAUSE_MS: i64 = 24 * 3_600_000;
+/// A job whose interruption was not put right is resumed this much later, then after twice as long
+/// each time, at most RECOVERY_AGAIN_MAX_MS
+const RECOVERY_AGAIN_MS: i64 = 30_000;
+const RECOVERY_AGAIN_MAX_MS: i64 = 30 * 60_000;
 /// ... once its reason has lasted this long here: after a start, shares and nodes are still connecting
 const PAUSE_GRACE_MS: i64 = 10 * 60_000;
 
@@ -456,6 +460,8 @@ struct Inner {
     listed: bool,
     /// jobs whose last resume failed: its code
     resume_errors: std::collections::HashMap<String, String>,
+    /// jobs whose interruption was not put right: how often they were resumed for it, and when next
+    recovery_tries: std::collections::HashMap<String, (u32, i64)>,
     /// jobs paused for devices of which one is there, but given to another vehicle
     devices_taken: Vec<String>,
     /// the automatic jobs as the last tick saw them, without their clips
@@ -505,7 +511,7 @@ impl Auto {
             "activeSource": null, "round": [], "sources": {}, "pending": {}, "active": {},
             "heldManual": [], "handledManual": []
         });
-        Arc::new(Auto { o, st: Mutex::new(Inner { settings: default_settings(), saved: vec![], status, indexes: Default::default(), let_run: vec![], owner_paused: vec![], owner_cancelled: vec![], unsure: vec![], all_unsure: false, listed: false, resume_errors: Default::default(), devices_taken: vec![], seen: Default::default(), stuck_since: Default::default(), timer: None }), ticking: Mutex::new(()), checked: Default::default(), sweep_abort: Mutex::new(None), in_the_way: Mutex::new(None), checks: Default::default(), writing: Mutex::new(()), state_write: Mutex::new(()), unsaved: AtomicBool::new(false), wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())) })
+        Arc::new(Auto { o, st: Mutex::new(Inner { settings: default_settings(), saved: vec![], status, indexes: Default::default(), let_run: vec![], owner_paused: vec![], owner_cancelled: vec![], unsure: vec![], all_unsure: false, listed: false, resume_errors: Default::default(), recovery_tries: Default::default(), devices_taken: vec![], seen: Default::default(), stuck_since: Default::default(), timer: None }), ticking: Mutex::new(()), checked: Default::default(), sweep_abort: Mutex::new(None), in_the_way: Mutex::new(None), checks: Default::default(), writing: Mutex::new(()), state_write: Mutex::new(()), unsaved: AtomicBool::new(false), wake: Arc::new((Mutex::new(false), std::sync::Condvar::new())) })
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -1040,7 +1046,12 @@ impl Auto {
         } else if has(&s.owner_paused) {
             Some("owner")
         } else if super::jobstore::normalize::truthy(&job["recovery"]) {
-            Some(if job["recovery"]["action"] == "manual-intervention" { "interrupted" } else { "recovering" })
+            if job["recovery"]["action"] == "manual-intervention" {
+                Some("interrupted")
+            } else {
+                // (one whose recovery ended without putting it right is resumed at the next tick)
+                Some("recovering").filter(|_| !automatic || self.o.rests.is_held(id)).or_else(waits).or(Some("recovering"))
+            }
         } else if has(&s.unsure) {
             Some("unknown")
         } else if s.status["heldManual"].as_array().is_some_and(|a| a.iter().any(|x| x == id)) {
@@ -1157,6 +1168,7 @@ impl Auto {
                     s.owner_paused.retain(|x| *x != id);
                     s.unsure.retain(|x| *x != id);
                     s.resume_errors.remove(&id);
+                    s.recovery_tries.remove(&id);
                     s.seen.remove(&id);
                     // (it was done before the owner's Cancel reached it: nothing to put aside)
                     if job.as_ref().is_some_and(|j| j["state"] == "completed") {
@@ -1234,7 +1246,21 @@ impl Auto {
                 self.set_entry(&root, "pausedForWindow", false);
                 self.save_state();
                 self.changed();
-            } else if !explained && job["state"] == "paused" && !super::jobstore::normalize::truthy(&job["recovery"]) {
+            } else if !explained && job["state"] == "paused" && (!super::jobstore::normalize::truthy(&job["recovery"]) || (job["recovery"]["action"] != "manual-intervention" && !self.o.rests.is_held(&id))) {
+                // (also one interrupted by a restart whose recovery has ended and left it at rest: it
+                // goes on as with the owner's Resume)
+                if super::jobstore::normalize::truthy(&job["recovery"]) {
+                    // (less and less often: a full disk stays full for a while)
+                    let now = (self.o.now)();
+                    let mut s = self.lock();
+                    let (tries, next) = s.recovery_tries.get(&id).copied().unwrap_or_default();
+                    if now < next {
+                        continue;
+                    }
+                    if inside && !benchmarking {
+                        s.recovery_tries.insert(id.clone(), (tries + 1, now + (RECOVERY_AGAIN_MS << tries.min(10)).min(RECOVERY_AGAIN_MAX_MS)));
+                    }
+                }
                 self.resume_unexplained(&root, &id, inside, benchmarking);
             }
         }
@@ -2209,6 +2235,7 @@ impl Auto {
             s.owner_paused.retain(|x| x != id);
             s.unsure.retain(|x| x != id);
             s.resume_errors.remove(id);
+            s.recovery_tries.remove(id);
             let list = s.status["heldManual"].as_array().cloned().unwrap_or_default();
             let held = list.iter().any(|x| x == id);
             let root: Option<String> = s.status["active"].as_object().and_then(|m| m.iter().find(|(_, e)| e["jobId"] == id && e["pausedForWindow"] == true).map(|(r, _)| r.clone()));
