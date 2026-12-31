@@ -1235,6 +1235,8 @@ From the speed work (2026-12), for the owner to confirm before publishing:
   midnight counted for the day before. A recording's own `minutes` and the
   vehicle's totals are as they were. `/api/vehicles/:id/recordings` with a
   `date` answers the same number as `dayMinutes`, a new field.
+- nodes: `GET /node/v1/info` answers `"cpuFallback": true`, a new field: the
+  node may encode on its CPU a clip its GPU cannot.
 - footage and viewer: the car names some RecentClips clips up to a minute
   later than they start (`src/viewer/clip_starts.rs`). Such a file in
   `/api/vehicles/:id/recordings/:rid` has `lateS`, how many seconds late, a
