@@ -32,6 +32,10 @@ struct FakeNode {
     trusted: AtomicBool,
     slots: Mutex<Vec<Value>>,
     killed: AtomicUsize,
+    /// only this lane's encodes are held
+    hold_on: Mutex<Option<String>>,
+    /// lanes whose node is gone: their encodes end as lost
+    gone: Mutex<Vec<String>>,
 }
 
 impl NodeLanes for Arc<FakeNode> {
@@ -41,15 +45,16 @@ impl NodeLanes for Arc<FakeNode> {
     fn encode(&self, r: EncodeRequest) -> Result<RemoteEncode, String> {
         let (tx, rx) = mpsc::channel();
         let me = self.clone();
-        let (target, cpu_too) = (r.target.clone(), r.cpu_too);
+        let (target, cpu_too, device) = (r.target.clone(), r.cpu_too, r.device.clone());
         self.sent.lock().unwrap().push(r);
         let gone = Arc::new(AtomicBool::new(false));
         let g2 = gone.clone();
         self.running.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
-            if me.hold.load(Ordering::SeqCst) {
+            let is_gone = || me.gone.lock().unwrap().contains(&device);
+            if me.hold.load(Ordering::SeqCst) || me.hold_on.lock().unwrap().as_ref() == Some(&device) {
                 let _ = tx.send(ChildEvent::Stdout("queued=1\n".into()));
-                while !me.release.load(Ordering::SeqCst) && !g2.load(Ordering::SeqCst) {
+                while !me.release.load(Ordering::SeqCst) && !g2.load(Ordering::SeqCst) && !is_gone() {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
@@ -59,7 +64,7 @@ impl NodeLanes for Arc<FakeNode> {
                 let _ = tx.send(ChildEvent::Close { code: None, signal: Some("SIGTERM".into()) });
                 return;
             }
-            let b = me.behaviour.lock().unwrap().clone();
+            let b = if is_gone() { "lost".into() } else { me.behaviour.lock().unwrap().clone() };
             if let Some(why) = b.strip_prefix("refused: ") {
                 // (as nodes' encode ends when the node does not take the clip)
                 let _ = tx.send(ChildEvent::Stdout(format!("{}{why}\n", crate::nodes::main_side::WHY_LINE)));
@@ -449,6 +454,67 @@ fn a_node_that_is_there_converts_the_clips_of_one_that_is_away() {
         assert!(job["items"].as_array().unwrap().iter().all(|i| i["attempts"].as_i64().unwrap_or(0) <= 1), "the wait is not an attempt");
         assert!(h.spawned().is_empty(), "nothing encoded here");
     }
+}
+
+/// A node dies with its clips while this server converts too: they go to the node that is still
+/// there, not all to this server's own encoder.
+#[test]
+fn the_clips_of_a_lost_node_go_to_another_node_also_while_this_server_converts() {
+    if !ffmpeg_on() {
+        return;
+    }
+    const OTHER: &str = "node:bbbbbbbbbbbb";
+    let mut other = node_device(8);
+    other["id"] = json!(OTHER);
+    let node = Arc::new(FakeNode::default());
+    node.trusted.store(true, Ordering::SeqCst);
+    *node.hold_on.lock().unwrap() = Some(NODE.into());
+    let nodes: Arc<dyn NodeLanes> = Arc::new(node.clone());
+    let away = Arc::new(Mutex::new(vec![]));
+    // (this server's own GPU holds the one clip it takes: what is encoded here besides is seen)
+    let h = Harness::new(HarnessOptions { clips: 40, devices: vec![node_device(8), other, super::lanes_tests::arc(), cpu()], hold: true, verify_ok: true, nodes: Some(nodes), away: away.clone(), ..Default::default() });
+    let lanes = json!([{ "device": NODE, "concurrency": 1 }, { "device": OTHER, "concurrency": 1 }, { "device": super::lanes_tests::arc()["id"], "concurrency": 1 }]);
+    let id = h.service().start(&h.config(json!({ "lanes": lanes }))).unwrap();
+    assert!(until(|| node.running.load(Ordering::SeqCst) >= 5 && h.held().len() == 1), "clips wait at the first node");
+    let there = node.sent.lock().unwrap().iter().filter(|s| s.device == NODE).count();
+    // (the device list shows it for a moment longer)
+    node.gone.lock().unwrap().push(NODE.into());
+    std::thread::sleep(Duration::from_millis(300));
+    away.lock().unwrap().push(NODE.into());
+    let done = || states(&h.service().get(&id).unwrap()).iter().filter(|s| *s == "completed:converted").count();
+    assert!(until(|| done() == 39), "{:?}", states(&h.service().get(&id).unwrap()));
+    assert_eq!(h.spawned().len(), 1, "none of its {there} clips was encoded here");
+    assert!(node.sent.lock().unwrap().iter().filter(|s| s.device == NODE).count() <= there + 16, "and it was not asked again and again");
+    h.finish(&h.held()[0]);
+    let job = h.finish_job(&id);
+    assert!(states(&job).iter().all(|s| s == "completed:converted"), "{:?}", states(&job));
+    assert!(job["items"].as_array().unwrap().iter().all(|i| i["attempts"].as_i64().unwrap_or(0) <= 1), "a lost node is not an attempt");
+}
+
+/// A clip that brings down each node it is sent to does not go through all of them: after
+/// NODE_LOST_RETRIES this server's own encoder takes it.
+#[test]
+fn a_clip_whose_nodes_are_always_lost_ends_at_this_servers_own_encoder() {
+    if !ffmpeg_on() {
+        return;
+    }
+    let ids: Vec<String> = (0..10).map(|i| format!("node:aaaaaaaaaaa{i}")).collect();
+    let mut devices: Vec<Value> = ids.iter().map(|id| {
+        let mut d = node_device(8);
+        d["id"] = json!(id);
+        d
+    }).collect();
+    devices.extend([super::lanes_tests::arc(), cpu()]);
+    let node = Arc::new(FakeNode::default());
+    *node.behaviour.lock().unwrap() = "lost".into();
+    let nodes: Arc<dyn NodeLanes> = Arc::new(node.clone());
+    let h = Harness::new(HarnessOptions { clips: 1, devices, hold: false, verify_ok: true, nodes: Some(nodes), ..Default::default() });
+    let mut lanes: Vec<Value> = ids.iter().map(|id| json!({ "device": id, "concurrency": 1 })).collect();
+    lanes.push(json!({ "device": super::lanes_tests::arc()["id"], "concurrency": 1 }));
+    let id = h.service().start(&h.config(json!({ "lanes": lanes }))).unwrap();
+    let job = h.finish_job(&id);
+    assert_eq!(states(&job), vec!["completed:converted"]);
+    assert!(node.sent.lock().unwrap().len() <= 4, "{}", node.sent.lock().unwrap().len());
 }
 
 /// A job tells its nodes how many clips at once all at the same time, and knows which did not take it.
