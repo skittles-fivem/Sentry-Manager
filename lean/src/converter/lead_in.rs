@@ -332,7 +332,7 @@ mod tests {
 
     #[test]
     fn frames_left_out_are_counted_as_the_decoder_shows_them() {
-        let u = |samples: Vec<usize>, zero: Vec<usize>| Undecodable { frames: Some(samples.len()), samples, reason: None, timescale: Some(1000), duration_ticks: Some(vec![]), zero_length: zero };
+        let u = |samples: Vec<usize>, zero: Vec<usize>| Undecodable { frames: Some(samples.len()), samples, reason: None, timescale: Some(1000), duration_ticks: Some(vec![]), zero_length: zero, seen_skipped: None };
         let lead = |frames: usize| LeadIn { frames: Some(frames), hold: frames, sync_sample_index: Some(frames), reason: None, timescale: None, duration_ticks: None };
         // from the first frame
         assert_eq!(filtered_frames(Some(&lead(0)), Some(&u(vec![10], vec![10]))), vec![10]);

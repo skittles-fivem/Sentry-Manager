@@ -15,7 +15,7 @@ use super::super::jobstore::states::JobState;
 use super::super::jobstore::Manifest;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// inspectVideo's answer (parseVideoProbe)
@@ -207,6 +207,53 @@ impl RealTools {
     }
 }
 
+impl RealTools {
+    /// The samples of an original, from the first one shown on, that FFmpeg's decoder does not show:
+    /// each picture it shows names the place in the file of the sample it was made from. None when
+    /// that does not come out as each sample at most once and in order.
+    fn frames_not_shown(&self, source: &str, bytes: &[u8], cancel: &AtomicBool) -> CResult<Option<Vec<usize>>> {
+        let (offsets, real) = timeline::sample_offsets(bytes)?;
+        let args: Vec<String> = ["-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pkt_pos", "-of", "csv=p=0", source].iter().map(|s| s.to_string()).collect();
+        // (the runner stops it with a flag of its own kind)
+        let stop = Arc::new(AtomicBool::new(false));
+        let over = AtomicBool::new(false);
+        let r = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !over.load(Ordering::SeqCst) {
+                    if cancel.load(Ordering::SeqCst) {
+                        stop.store(true, Ordering::SeqCst);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            });
+            let r = self.runner.run(&self.ffprobe, &args, &RunOptions { timeout_ms: Some(300_000), cancel: Some(stop.clone()), cwd: None });
+            over.store(true, Ordering::SeqCst);
+            r
+        });
+        if cancel.load(Ordering::SeqCst) {
+            return Err(CError::code("CANCELLED"));
+        }
+        let Some(r) = r.ok().filter(|r| r.status == Some(0) && r.error.is_none() && !r.timed_out && !r.output_limit_exceeded) else { return Ok(None) };
+        Ok(not_shown(&offsets, real, &r.stdout))
+    }
+}
+
+/// `frames_not_shown` of ffprobe's answer: a line per picture, its sample's place in the file.
+pub fn not_shown(offsets: &[u64], real: usize, shown: &str) -> Option<Vec<usize>> {
+    let at: std::collections::HashMap<u64, usize> = offsets.iter().enumerate().map(|(i, o)| (*o, i)).collect();
+    let mut seen: Vec<usize> = Vec::with_capacity(offsets.len());
+    for line in shown.lines().map(|l| l.trim().trim_end_matches(',')).filter(|l| !l.is_empty()) {
+        let i = *at.get(&line.parse().ok()?)?;
+        if seen.last().is_some_and(|l| i <= *l) {
+            return None;
+        }
+        seen.push(i);
+    }
+    let first = *seen.first()?;
+    let seen: std::collections::HashSet<usize> = seen.into_iter().collect();
+    Some((first..real).filter(|i| !seen.contains(i)).collect())
+}
+
 fn codec_of(c: &str) -> CResult<Codec> {
     match c {
         "h265" => Ok(Codec::H265),
@@ -232,9 +279,16 @@ impl Tools for RealTools {
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(CError::code("CANCELLED"));
         }
-        let timeline = timeline::extract(&bytes)?;
+        let mut timeline = timeline::extract(&bytes)?;
+        // two frames at one time in a clip whose frame numbers the model is not sure of: the decoder
+        // itself says which frames it shows
+        if timeline.undecodable.reason.as_deref() == Some("frame-num") && verifier::source_refusal(&bytes, &timeline) == Some("SOURCE_TIMING_UNSUPPORTED") {
+            if let Some(skipped) = self.frames_not_shown(source, &bytes, cancel)? {
+                timeline = timeline::extract_seen(&bytes, Some(&skipped))?;
+            }
+        }
         // (found out here, not after an encode of it, and another by the next encoder)
-        match verifier::source_refusal(&bytes) {
+        match verifier::source_refusal(&bytes, &timeline) {
             Some(code) => Err(CError::code(code)),
             None => Ok(timeline),
         }

@@ -1616,6 +1616,8 @@ impl Service {
         let hold_frames = super::super::lead_in::hold_frames(Some(&timeline.lead_in)) as i64;
         // the original's zero-length frames, left out by the encode
         let drop_frames = super::super::lead_in::filtered_frames(Some(&timeline.lead_in), Some(&timeline.undecodable));
+        // (which frames are shown was seen of this server's CPU decoder: it is that one's to decode)
+        let seen = timeline.undecodable.seen_skipped.is_some();
         let codec = config["codec"].as_str().unwrap_or("h265").to_string();
         let profile_id = config["profileId"].as_str().unwrap_or("").to_string();
         let custom = profile_id == "custom";
@@ -1639,7 +1641,7 @@ impl Service {
         // again for each clip, so the node is used once it is back
         let mut lane_now = lane.cloned();
         let mut node_delay = self.0.o.backoff_initial_ms;
-        if let Some(l) = lane_now.as_mut().filter(|l| !cpu_only && drop_frames.is_empty() && l.id.starts_with("node:")) {
+        if let Some(l) = lane_now.as_mut().filter(|l| !cpu_only && drop_frames.is_empty() && !seen && l.id.starts_with("node:")) {
             let able = |d: &Value| d["encoders"][codec.as_str()].as_str().is_some_and(|e| !e.is_empty());
             // (there, and it has not tested that device yet: it does that as soon as it is asked)
             let untested = |d: &Value| d["online"] != json!(false) && d["encoders"].as_object().is_some_and(|e| !e.contains_key(codec.as_str()));
@@ -1690,7 +1692,7 @@ impl Service {
         }
         .map_err(Fail::from)?;
         // a node is not told which pictures to leave out: such a clip is encoded here
-        if !drop_frames.is_empty() && selected.remote {
+        if (seen || !drop_frames.is_empty()) && selected.remote {
             selected = self.local_encoder(&codec, cpu_only)?;
         }
         // set once a node gave the clip back (or its lane landed here because
@@ -1707,7 +1709,7 @@ impl Service {
         let mut node_losses = 0u32;
         let mut check: Option<CheckSlot> = None;
         let zero_copy = hold_frames == 0 && drop_frames.is_empty();
-        let mut tiers = self.encode_decode_tiers(&selected, zero_copy);
+        let mut tiers = if seen { vec![] } else { self.encode_decode_tiers(&selected, zero_copy) };
         let mut failed_tiers: Vec<String> = vec![];
         let mut tier_retry = false;
         if selected.hardware && !no_target {
@@ -1839,7 +1841,7 @@ impl Service {
                     }
                     from_node = true;
                     selected = self.local_encoder(&codec, cpu_only)?;
-                    tiers = self.encode_decode_tiers(&selected, zero_copy);
+                    tiers = if seen { vec![] } else { self.encode_decode_tiers(&selected, zero_copy) };
                     used_cpu_fallback = !selected.hardware;
                     continue;
                 }
@@ -1927,9 +1929,29 @@ impl Service {
                     from_node = true;
                     drop(check.take());
                     selected = self.local_encoder(&codec, cpu_only)?;
-                    tiers = self.encode_decode_tiers(&selected, zero_copy);
+                    tiers = if seen { vec![] } else { self.encode_decode_tiers(&selected, zero_copy) };
                     used_cpu_fallback = !selected.hardware;
                     continue;
+                }
+            }
+            // a clip whose shown frames were seen, not known: its pictures are compared as well
+            if let Some(compare) = self.0.o.compare_picture.as_ref().filter(|_| seen) {
+                let same = compare(source, &adopted.path, &signal, Some(inspected.duration_seconds));
+                timing.mark("picture");
+                if rt.aborted() || rt.lock().stopped() {
+                    return Err(service_error("CANCELLED"));
+                }
+                if same["ok"] != true {
+                    super::super::say::warn_each("not-its-pictures", format!("[CONVERTER] The encode does not show the original's pictures: {:?} {}", item.s("relativePath"), same.to_string().chars().take(200).collect::<String>()));
+                    let cleanup = self.cleanup_ownership(rt, &id, Some(&adopted_own), None, false);
+                    if !cleanup.cleaned {
+                        Self::compose_into(rt, &id, &adopted_own);
+                        return Err(service_error("OWNED_CLEANUP_FAILED"));
+                    }
+                    if let Some(lost) = self.source_lost(rt, source) {
+                        return Err(lost);
+                    }
+                    return Err(if config["outputMode"] == "replace" { Fail { detail: Some(super::TIMING_RESULT.into()), ..Fail::code(LEFT_AS_IT_IS) } } else { service_error("SOURCE_TIMING_UNSUPPORTED") });
                 }
             }
             let verify_mode = contracts::effective_verify_mode(config["verifyMode"].as_str(), config["outputMode"].as_str());
@@ -2023,7 +2045,7 @@ impl Service {
                     super::super::say::warn_each("node-not-verified", format!("[CONVERTER] The encode from {shown} did not verify ({}); encoding it on this server instead: {:?} {}", verdict.reason.unwrap_or("unknown"), item.s("relativePath"), details.to_string().chars().take(300).collect::<String>()));
                     from_node = true;
                     selected = self.local_encoder(&codec, cpu_only)?;
-                    tiers = self.encode_decode_tiers(&selected, zero_copy);
+                    tiers = if seen { vec![] } else { self.encode_decode_tiers(&selected, zero_copy) };
                     used_cpu_fallback = !selected.hardware;
                     continue;
                 }
