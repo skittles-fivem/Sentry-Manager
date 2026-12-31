@@ -1194,12 +1194,52 @@ fn another_clip_sends_the_speed_while_the_lead_is_not_encoding() {
     {
         let mut s = rt.lock();
         let lead = s.lead_item_id().unwrap();
-        let other = s.encodes.iter().map(|(i, _)| i.clone()).find(|i| *i != lead).unwrap();
+        let other = s.encodes.keys().find(|i| **i != lead).unwrap().clone();
         assert!(s.sends_speed(&lead) && !s.sends_speed(&other));
-        let at = s.encodes.iter().position(|(i, _)| *i == lead).unwrap();
-        let live = s.encodes.remove(at);
+        let live = s.encodes.shift_remove(&lead).unwrap();
         assert!(s.sends_speed(&other), "the lead is checked or saved now");
-        s.encodes.insert(at, live);
+        s.encodes.insert(lead, live);
+    }
+    h.finish_job(&id);
+}
+
+/// With many clips in hand their steps are told together, four times a second at most, and the last
+/// of them is told; with few each is told at once.
+#[test]
+fn the_steps_of_many_clips_are_told_together() {
+    if !ok_ffmpeg() {
+        return;
+    }
+    let h = Harness::new(HarnessOptions { clips: 1, ..Default::default() });
+    let id = h.service().start(&h.config(json!({ "concurrency": 1 }))).unwrap();
+    assert!(until(|| h.held().len() == 1 && h.service().active_encodes().len() == 1));
+    let rt = h.service().ensure_runtime(&id).unwrap();
+    let told = Arc::new(Mutex::new(vec![]));
+    let t2 = told.clone();
+    h.service().subscribe(Arc::new(move |e: &super::Event| {
+        if e["type"] == "progress" {
+            t2.lock().unwrap().push(e["progress"]["finishing"].as_u64().unwrap_or(0));
+        }
+    }));
+    for n in 1..=3 {
+        rt.lock().finishing.insert(format!("few-{n}"));
+        h.service().note_waiting(&rt);
+    }
+    assert_eq!(*told.lock().unwrap(), [1, 2, 3]);
+    told.lock().unwrap().clear();
+    let others: Vec<String> = (0..100).map(|n| format!("many-{n}")).collect();
+    rt.lock().in_flight.extend(others.iter().cloned());
+    let begun = std::time::Instant::now();
+    for o in &others {
+        rt.lock().finishing.insert(o.clone());
+        h.service().note_waiting(&rt);
+    }
+    assert!(until(|| told.lock().unwrap().last() == Some(&103)));
+    assert!(told.lock().unwrap().len() as u128 <= 2 + begun.elapsed().as_millis() / 250, "{:?}", told.lock().unwrap());
+    {
+        let mut s = rt.lock();
+        s.finishing.clear();
+        s.in_flight.retain(|i| !others.contains(i));
     }
     h.finish_job(&id);
 }

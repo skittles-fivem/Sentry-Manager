@@ -176,14 +176,24 @@ pub struct EncodeRequest<'a> {
 }
 
 
+/// The clips in hand from which on the live progress is sent for many changes at once, and how often.
+const MANY_IN_HAND: usize = 64;
+const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+
+impl RtState {
+    fn many_in_hand(&self) -> bool {
+        self.in_flight.len() > MANY_IN_HAND
+    }
+}
+
 /// How long ffmpeg has to end by itself after a cancel or stop before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 
 impl Service {
     /// liveCounts: clips waiting on a node, and those encoding now (here, or started on a node)
     fn live_counts(s: &RtState) -> (usize, usize) {
-        let waiting = s.encodes.iter().filter(|(_, l)| l["waitingOnNode"] == true).count();
-        let now = s.encodes.iter().filter(|(_, l)| l["waitingOnNode"] != true && (l["remote"] != true || l["started"] == true)).count();
+        let waiting = s.encodes.values().filter(|l| l["waitingOnNode"] == true).count();
+        let now = s.encodes.values().filter(|l| l["waitingOnNode"] != true && (l["remote"] != true || l["started"] == true)).count();
         (waiting + s.node_waits, now)
     }
 
@@ -198,6 +208,11 @@ impl Service {
         if !s.sends_speed(id) {
             return None;
         }
+        // (of many clips in hand each says the same job's speed: the next one does when this does not)
+        if s.many_in_hand() && !s.is_lead(id) && s.progress_at.is_some_and(|at| at.elapsed() < PROGRESS_EVERY) {
+            return None;
+        }
+        s.progress_at = Some(Instant::now());
         let mut lp = progress.clone();
         if let Some(fps) = Self::live_fps(s) {
             lp.insert("fps".into(), fps);
@@ -237,7 +252,7 @@ impl Service {
     /// preparing: the clips in hand before their encode (in line to be read, read, or sent to a
     /// node; also one only copied), but those told as waiting for a node or for memory; finishing: those after it (checked and saved). Only while there are any.
     fn stages_into(s: &RtState, p: &mut Map<String, Value>) {
-        let sent = s.encodes.iter().filter(|(_, l)| l["remote"] == true && l["started"] != true && l["waitingOnNode"] != true).count();
+        let sent = s.encodes.values().filter(|l| l["remote"] == true && l["started"] != true && l["waitingOnNode"] != true).count();
         let preparing = s.in_flight.len().saturating_sub(s.encodes.len() + s.finishing.len() + s.node_waits + s.memory_waits) + sent;
         for (k, n) in [("preparing", preparing), ("finishing", s.finishing.len())] {
             if n > 0 {
@@ -248,9 +263,46 @@ impl Service {
         }
     }
 
+    /// The live progress as it is now, after a clip took a step. With many clips in hand it is sent
+    /// once for all that changes within PROGRESS_EVERY: each counts them all, and the pages show it four times
+    /// a second at most.
     pub(super) fn note_waiting(&self, rt: &Arc<Runtime>) {
+        if !self.has_listeners() {
+            return;
+        }
+        {
+            let mut s = rt.lock();
+            if s.progress_soon {
+                return;
+            }
+            s.progress_soon = s.many_in_hand();
+            if s.progress_soon {
+                drop(s);
+                let (me, rt2) = (self.clone(), rt.clone());
+                let later = std::thread::Builder::new().spawn(move || {
+                    std::thread::sleep(PROGRESS_EVERY);
+                    let running = {
+                        let mut s = rt2.lock();
+                        s.progress_soon = false;
+                        s.running
+                    };
+                    if running {
+                        me.send_progress(&rt2);
+                    }
+                });
+                if later.is_ok() {
+                    return;
+                }
+                rt.lock().progress_soon = false;
+            }
+        }
+        self.send_progress(rt);
+    }
+
+    fn send_progress(&self, rt: &Arc<Runtime>) {
         let progress = {
-            let s = rt.lock();
+            let mut s = rt.lock();
+            s.progress_at = Some(Instant::now());
             let mut p = Map::new();
             p.insert("phase".into(), json!("continue"));
             if let Some(Value::Object(l)) = &s.last_progress {
@@ -343,7 +395,7 @@ impl Service {
                 "bitrateKbps": null, "frame": null, "outTimeUs": null,
                 "durationUs": r.duration_us.filter(|d| *d > 0), "dropFrames": null, "dupFrames": null, "totalSizeB": null
             });
-            s.encodes.push((item_id.to_string(), live.clone()));
+            s.encodes.insert(item_id.to_string(), live.clone());
             live
         };
         let _ = live;
@@ -398,7 +450,7 @@ impl Service {
                     {
                         let mut s = rt2.lock();
                         let s = &mut *s;
-                        let live = s.encodes.iter_mut().find(|(i, _)| *i == id2).map(|(_, v)| v);
+                        let live = s.encodes.get_mut(&id2);
                         match p {
                             Progress::OutTime(t) => {
                                 progress.insert("outTimeUs".into(), json!(t));
@@ -515,7 +567,7 @@ impl Service {
         {
             let mut s = rt.lock();
             s.children.remove(item_id);
-            s.encodes.retain(|(i, _)| i != item_id);
+            s.encodes.shift_remove(item_id);
             s.encode_fps.remove(item_id);
         }
         self.note_waiting(rt);
@@ -565,7 +617,7 @@ impl Service {
                 "bitrateKbps": null, "frame": null, "outTimeUs": null,
                 "durationUs": r.duration_us.filter(|d| *d > 0), "dropFrames": null, "dupFrames": null, "totalSizeB": null
             });
-            s.encodes.push((item_id.to_string(), live));
+            s.encodes.insert(item_id.to_string(), live);
             if s.cancel_requested || s.stop_requested || s.recovery_required {
                 if let Some(c) = s.children.get_mut(item_id) {
                     c.termination_requested = true;
@@ -580,7 +632,8 @@ impl Service {
         // the node said it cannot be reached, or was lost with the clip (nodes::main_side)
         let mut gone: Option<&'static str> = None;
         let result = loop {
-            match child.events.recv_timeout(Duration::from_millis(100)) {
+            // (every word of the node, a stop and a cancel come this way)
+            match child.events.recv_timeout(stall.saturating_sub(last.elapsed()).max(Duration::from_millis(1))) {
                 Ok(crate::nodes::main_side::ChildEvent::Stdout(text)) => {
                     last = Instant::now();
                     buffered.push_str(&text);
@@ -594,7 +647,7 @@ impl Service {
                         if let Some(e) = line.strip_prefix(crate::nodes::main_side::ENCODER_LINE) {
                             {
                                 let mut s = rt.lock();
-                                if let Some((_, live)) = s.encodes.iter_mut().find(|(i, _)| i == item_id) {
+                                if let Some(live) = s.encodes.get_mut(item_id) {
                                     live["encoder"] = json!(e);
                                 }
                                 if let Some(c) = s.children.get_mut(item_id) {
@@ -653,7 +706,7 @@ impl Service {
         {
             let mut s = rt.lock();
             s.children.remove(item_id);
-            s.encodes.retain(|(i, _)| i != item_id);
+            s.encodes.shift_remove(item_id);
             s.encode_fps.remove(item_id);
         }
         self.note_waiting(rt);
@@ -662,12 +715,12 @@ impl Service {
 
     fn remote_line(&self, rt: &Arc<Runtime>, id: &str, line: &str, progress: &mut Map<String, Value>) {
         let p = parse_progress_line(line);
-        let mut note = false;
+        let (mut note, mut over) = (false, false);
         let mut emit_progress = None;
         {
             let mut s = rt.lock();
             let s = &mut *s;
-            let live = s.encodes.iter_mut().find(|(i, _)| i == id).map(|(_, v)| v);
+            let live = s.encodes.get_mut(id);
             let Some(l) = live else { return };
             match p {
                 Progress::Queued => {
@@ -703,9 +756,16 @@ impl Service {
                 }
                 Progress::Nothing => {}
             }
+            if note {
+                // (the clips sent there are its lane's workers': looked through only when those are too many)
+                let lane = s.encodes.get(id).and_then(|l| l["deviceId"].as_str()).map(str::to_string);
+                over = s.lane_counters.get(&lane).map_or(0, |(live, _)| *live) > s.lane_limit(&lane);
+            }
         }
         if note {
             self.note_waiting(rt);
+        }
+        if over {
             // (sent while its row was being set lower: it comes back)
             self.withdraw_from_nodes(rt);
         }

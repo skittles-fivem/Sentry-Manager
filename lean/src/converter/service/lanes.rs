@@ -6,7 +6,6 @@
 
 use super::*;
 use super::super::planner::{Device, Selected};
-use indexmap::IndexMap;
 
 /// Clips each helper server is sent beyond its conversions at once
 pub const NODE_SEND_AHEAD: usize = 15;
@@ -313,6 +312,7 @@ impl Service {
             rt.lock().lane_plan = None;
             self.start_missing_workers(rt);
             self.0.feed.look_again();
+            rt.cv.notify_all();
         }
         Ok(Snap::of(&rt.manifest()))
     }
@@ -390,6 +390,7 @@ impl Service {
                 self.start_missing_workers(rt);
                 self.withdraw_from_nodes(rt);
                 self.0.feed.look_again();
+                rt.cv.notify_all();
                 if turned_on {
                     self.withdraw_cpu_waits(rt);
                 }

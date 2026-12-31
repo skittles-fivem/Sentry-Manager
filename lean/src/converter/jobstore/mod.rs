@@ -1218,7 +1218,13 @@ impl JobStore {
 
     /// A change written to the journal; on the disk with the next flush (settle), or at once for
     /// the journal's first.
-    fn append_journal(sync: &Flushes, paths: &Paths, line: &str, existing: u64, revision: i64) -> R<()> {
+    ///
+    /// The job's folder is looked at (`ensure_job_directory`) before a file is opened in it; a change
+    /// written to the journal as it is open, seen to be the one at its name, opens none.
+    fn append_journal(&self, id: &str, sync: &Flushes, paths: &Paths, line: &str, existing: u64, revision: i64) -> R<()> {
+        if existing == 0 {
+            self.ensure_job_directory(id)?;
+        }
         let r = (|| -> io::Result<()> {
             let f = if existing > 0 {
                 let st = fs::symlink_metadata(&paths.journal)?;
@@ -1230,7 +1236,10 @@ impl JobStore {
                 let open = sync.lock().file.clone().filter(|f| f.metadata().is_ok_and(|m| (m.dev(), m.ino()) == (st.dev(), st.ino())));
                 match open {
                     Some(f) => f,
-                    None => Arc::new(OpenOptions::new().append(true).open(&paths.journal)?),
+                    None => {
+                        self.ensure_job_directory(id).map_err(|_| io::Error::from_raw_os_error(libc::EIO))?;
+                        Arc::new(OpenOptions::new().append(true).open(&paths.journal)?)
+                    }
                 }
             } else {
                 Arc::new(OpenOptions::new().append(true).create_new(true).mode(0o600).open(&paths.journal)?)
@@ -2090,14 +2099,15 @@ impl JobStore {
                 super::say::warn_each("refused-change", format!("[CONVERTER] A change of job {} was refused: {}{}", id, e.message, e.path.as_deref().map(|p| format!(" (clip {p:?})")).unwrap_or_default()));
                 return Err(e);
             }
-            let paths = self.ensure_job_directory(id)?;
+            let paths = self.job_paths(id)?;
             let line = journal.filter(|j| j.records < journal_records(next.items.len())).and_then(|_| Self::journal_record(&current, &next, changed, sync.lock().kept));
             let written = match (&line, journal) {
                 (Some(l), Some(j)) if j.bytes + l.len() as u64 <= journal_bytes(next.items.len()) => {
-                    Self::append_journal(&sync, &paths, l, j.bytes, next.revision())?;
+                    self.append_journal(id, &sync, &paths, l, j.bytes, next.revision())?;
                     Some(JournalState { records: j.records + 1, bytes: j.bytes + l.len() as u64 })
                 }
                 _ => {
+                    self.ensure_job_directory(id)?;
                     let whole = self.write_full(id, &paths, &next)?;
                     // (it holds every change before it too)
                     sync.lock().written = next.revision();

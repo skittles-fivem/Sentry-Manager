@@ -78,7 +78,7 @@ impl Tx {
                 return Err(unsafe_path("stage-source", &dest, "resume: recorded stagedSource path differs"));
             }
         }
-        self.staged.lock().unwrap().push(PathBuf::from(&dest));
+        self.staged.lock().unwrap().insert(lex(&dest));
         let paths: Paths = resume.map(|r| r.0.clone()).unwrap_or_else(|| [("stagedSource".to_string(), dest.clone())].into_iter().collect());
         let mut arts: Artifacts = resume.map(|r| r.1.clone()).unwrap_or_else(|| [("stagedSource".to_string(), artifact_metadata(&dest, &nonce, ArtifactState::Intent, None, None, 0, None))].into_iter().collect());
         let r = (|| -> R<Staged> {
@@ -199,7 +199,7 @@ impl Tx {
         let paths: Paths = [("encodedCandidate".to_string(), target.clone())].into_iter().collect();
         let arts: Artifacts = [("encodedCandidate".to_string(), artifact_metadata(&target, &nonce, ArtifactState::Intent, None, None, 0, None))].into_iter().collect();
         persist(op, Snap::new(&paths, &arts).step("encoded-candidate-intent"))?;
-        self.encoded.lock().unwrap().push(PathBuf::from(&target));
+        self.encoded.lock().unwrap().insert(lex(&target));
         Ok(Reserved { path: target, nonce, owned_paths: paths, owned_artifacts: arts })
     }
 
@@ -234,7 +234,7 @@ impl Tx {
         }
         let st = self.remember_owned(&target)?;
         if !Self::leased(&self.encoded, &target) {
-            self.encoded.lock().unwrap().push(PathBuf::from(&target));
+            self.encoded.lock().unwrap().insert(lex(&target));
         }
         Ok(Adopted { path: target, output_bytes: st.size(), owned_paths: paths, owned_artifacts: arts })
     }

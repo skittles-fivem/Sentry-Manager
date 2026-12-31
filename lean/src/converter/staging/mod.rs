@@ -444,9 +444,10 @@ pub struct Tx {
     registry: std::sync::Arc<Registry>,
     before_replace_original: Option<BeforeReplaceFn>,
     replacement_free_space: Option<FreeSpaceFn>,
-    owned_identities: Mutex<IndexMap<PathBuf, String>>,
-    staged: Mutex<Vec<PathBuf>>,
-    encoded: Mutex<Vec<PathBuf>>,
+    owned_identities: Mutex<std::collections::HashMap<PathBuf, String>>,
+    /// the files staged and those being encoded now, by their lexical path
+    staged: Mutex<std::collections::HashSet<PathBuf>>,
+    encoded: Mutex<std::collections::HashSet<PathBuf>>,
     /// The originals and backup names a replace, its rollback or its recovery has in hand
     /// right now (by thread: a nested call takes them again), so a tidy of leftover
     /// BACKUP- names (converter/leftovers.rs) never touches one while it runs, even one
@@ -923,9 +924,9 @@ impl Tx {
             registry,
             before_replace_original: o.before_replace_original,
             replacement_free_space: o.replacement_free_space,
-            owned_identities: Mutex::new(IndexMap::new()),
-            staged: Mutex::new(vec![]),
-            encoded: Mutex::new(vec![]),
+            owned_identities: Default::default(),
+            staged: Default::default(),
+            encoded: Default::default(),
             in_hand: Mutex::new(Default::default()),
             in_hand_cv: std::sync::Condvar::new(),
         })
@@ -976,14 +977,11 @@ impl Tx {
         })
     }
 
-    fn leased(list: &Mutex<Vec<PathBuf>>, p: &str) -> bool {
-        list.lock().unwrap().iter().any(|e| same_pathbuf(e, Path::new(p)))
+    fn leased(list: &Mutex<std::collections::HashSet<PathBuf>>, p: &str) -> bool {
+        list.lock().unwrap().contains(&lex(p))
     }
-    fn release_lease(list: &Mutex<Vec<PathBuf>>, p: &str) {
-        let mut l = list.lock().unwrap();
-        if let Some(i) = l.iter().position(|e| same_pathbuf(e, Path::new(p))) {
-            l.remove(i);
-        }
+    fn release_lease(list: &Mutex<std::collections::HashSet<PathBuf>>, p: &str) {
+        list.lock().unwrap().remove(&lex(p));
     }
     fn release_owned_lease(&self, p: &str) {
         Self::release_lease(&self.staged, p);
@@ -996,7 +994,7 @@ impl Tx {
         }
     }
     fn forget_owned(&self, p: &str) {
-        self.owned_identities.lock().unwrap().shift_remove(&lex(p));
+        self.owned_identities.lock().unwrap().remove(&lex(p));
         self.release_owned_lease(p);
     }
 

@@ -36,6 +36,7 @@ use super::jobstore::items::Items;
 use super::jobstore::{ClipsIn, ItemIn, JobStore, Manifest, Patch};
 use super::staging::{self, Tx};
 use crate::nodes::probe::mark;
+use indexmap::IndexMap;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -792,9 +793,11 @@ pub struct RtState {
     pub pause_persisted: bool,
     pub children: HashMap<String, ChildEntry>,
     pub encode_fps: HashMap<String, f64>,
-    pub encodes: Vec<(String, Value)>,
+    /// the encodes under way, here and on nodes, by their clip, in the order they began
+    pub encodes: IndexMap<String, Value>,
     pub ownerships: HashMap<String, Own>,
-    pub in_flight: Vec<String>,
+    /// the clips in hand, as they were begun
+    pub in_flight: indexmap::IndexSet<String>,
     pub lead_item_id: Option<String>,
     /// whose turn it is to be saved, and who waits for it
     pub saves: turns::SaveLine,
@@ -807,6 +810,9 @@ pub struct RtState {
     pub item_sequence: usize,
     pub network_pause_owner: Option<u64>,
     pub last_progress: Option<Value>,
+    /// when the live progress of a job with many clips in hand was last sent, and whether it is to be sent soon
+    pub progress_at: Option<Instant>,
+    pub progress_soon: bool,
     /// clips looked at while the job finds its clips (live progress clipsChecked)
     pub clips_checked: usize,
     pub suppress_launch: bool,
@@ -875,9 +881,9 @@ impl Runtime {
                 pause_persisted: false,
                 children: HashMap::new(),
                 encode_fps: HashMap::new(),
-                encodes: vec![],
+                encodes: Default::default(),
                 ownerships: HashMap::new(),
-                in_flight: vec![],
+                in_flight: Default::default(),
                 lead_item_id: None,
                 saves: Default::default(),
                 running: false,
@@ -887,7 +893,10 @@ impl Runtime {
                 stop_while_paused: false,
                 item_sequence: n,
                 network_pause_owner: None,
-                last_progress: None, clips_checked: 0,
+                last_progress: None,
+                progress_at: None,
+                progress_soon: false,
+                clips_checked: 0,
                 suppress_launch: false,
                 snapshot_pending: false,
                 workers: vec![],
@@ -925,6 +934,17 @@ impl Runtime {
     pub fn aborted(&self) -> bool {
         self.signal().load(Ordering::SeqCst)
     }
+    /// Waits until then, or until `over`: looked at whenever the job changes, and each second.
+    pub fn wait_until(&self, until: Instant, over: impl Fn(&RtState) -> bool) {
+        let mut s = self.lock();
+        while !over(&s) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            s = self.cv.wait_timeout(s, left.min(Duration::from_secs(1))).unwrap_or_else(|p| p.into_inner()).0;
+        }
+    }
     pub fn do_abort(&self) {
         self.signal().store(true, Ordering::SeqCst);
         self.lock().saves.look_again();
@@ -952,7 +972,7 @@ impl RtState {
     /// Whether this clip's encode sends the live speed: the lead's, or any while the lead is
     /// not encoding (it is checked, verified or saved).
     pub fn sends_speed(&self, item: &str) -> bool {
-        self.is_lead(item) || self.lead_item_id().map_or(true, |l| !self.encodes.iter().any(|(i, _)| *i == l))
+        self.is_lead(item) || self.lead_item_id().map_or(true, |l| !self.encodes.contains_key(&l))
     }
     pub fn item(&self, id: &str) -> Option<Value> {
         self.manifest.item(id).map(|i| i.value())
@@ -1162,16 +1182,21 @@ impl Service {
             s.snapshot_pending = true;
         }
         let me = self.clone();
-        let rt = rt.clone();
+        let rt2 = rt.clone();
         let ms = self.0.o.snapshot_interval_ms;
-        std::thread::spawn(move || {
+        let later = std::thread::Builder::new().spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(ms));
-            rt.lock().snapshot_pending = false;
+            rt2.lock().snapshot_pending = false;
             if me.has_listeners() {
-                let snap = Snap::of(&rt.manifest());
-                me.emit_snapshot(&rt, snap);
+                let snap = Snap::of(&rt2.manifest());
+                me.emit_snapshot(&rt2, snap);
             }
         });
+        if later.is_err() {
+            // (no thread for it: a later change sends one. The change this one is of is made, and
+            // may be a step of a clip's save: it does not fail for this)
+            rt.lock().snapshot_pending = false;
+        }
     }
 
     // ---- writes
@@ -1586,6 +1611,7 @@ impl Service {
             }
             rt.lock().pause_requested = true;
             self.0.feed.look_again();
+            rt.cv.notify_all();
             self.emit(&rt, "pause_requested", vec![]);
             Ok(Snap::of(&rt.manifest()))
         })
@@ -1905,7 +1931,7 @@ impl Service {
         let mut again = std::collections::HashSet::new();
         let mut kept = 0;
         for item in &failed {
-            if rt.lock().in_flight.iter().any(|x| x == item.id()) {
+            if rt.lock().in_flight.contains(item.id()) {
                 continue;
             }
             let own = Some(ownership_of(&item.value())).filter(|o| !o.paths.is_empty());
@@ -2040,6 +2066,9 @@ impl Service {
 
     pub fn terminate_children(&self, rt: &Runtime) {
         self.0.feed.look_again();
+        // (those that wait to read an original, or to encode what a node gave back)
+        self.0.reads.1.notify_all();
+        self.0.fallbacks.1.notify_all();
         let mut s = rt.lock();
         for c in s.children.values_mut() {
             if c.termination_requested {

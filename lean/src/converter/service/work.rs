@@ -32,16 +32,79 @@ impl Cleanup {
     }
 }
 
-/// AbortSignal.timeout(ms)
-pub fn timeout_flag(ms: u64) -> Arc<AtomicBool> {
-    let f = Arc::new(AtomicBool::new(false));
-    let g = f.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(ms));
-        g.store(true, Ordering::SeqCst);
-    });
-    f
+/// Flags raised a while after they were asked for (AbortSignal.timeout), all by one thread that is
+/// there for as long as there are any: every clip saved has one, and each had a thread that slept its time out.
+struct Timeouts {
+    after: Duration,
+    /// as they are due: each has the same time
+    due: Mutex<VecDeque<(Instant, std::sync::Weak<AtomicBool>)>>,
 }
+
+impl Timeouts {
+    fn new(after: Duration) -> Arc<Timeouts> {
+        Arc::new(Timeouts { after, due: Default::default() })
+    }
+
+    fn due(&self) -> std::sync::MutexGuard<'_, VecDeque<(Instant, std::sync::Weak<AtomicBool>)>> {
+        self.due.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn flag(self: &Arc<Timeouts>) -> Arc<AtomicBool> {
+        let f = Arc::new(AtomicBool::new(false));
+        let first = {
+            let mut due = self.due();
+            due.push_back((Instant::now() + self.after, Arc::downgrade(&f)));
+            due.len() == 1
+        };
+        if first {
+            let me = self.clone();
+            if std::thread::Builder::new().spawn(move || me.raise()).is_err() {
+                // (no thread to raise it: what it is for goes on without a limit)
+                self.due().clear();
+            }
+        }
+        f
+    }
+
+    /// Raises each when it is due, until none is left.
+    fn raise(&self) {
+        loop {
+            let left = {
+                let mut due = self.due();
+                let Some((at, flag)) = due.front() else { return };
+                let left = at.saturating_duration_since(Instant::now());
+                match flag.upgrade() {
+                    Some(_) if !left.is_zero() => left,
+                    // (its time is up, or nobody has it any more)
+                    flag => {
+                        if let Some(f) = flag {
+                            f.store(true, Ordering::SeqCst);
+                        }
+                        due.pop_front();
+                        if due.is_empty() {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+            };
+            std::thread::sleep(left);
+        }
+    }
+}
+
+/// AbortSignal.timeout for the clean-up after a clip
+pub fn timeout_flag() -> Arc<AtomicBool> {
+    static ALL: std::sync::OnceLock<Arc<Timeouts>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| Timeouts::new(CLEANUP_LIMIT)).flag()
+}
+
+/// how long the clean-up after a clip may take before what is left is noted for later
+const CLEANUP_LIMIT: Duration = Duration::from_secs(15);
+
+/// How often one that waits looks by itself. What it waits for wakes it, so this is only for a change
+/// that did not.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 fn own_of_typed(paths: &staging::Paths, arts: &staging::Artifacts) -> Own {
     Own::from_typed(paths, arts)
@@ -92,9 +155,7 @@ impl Service {
     pub fn begin_item(rt: &Runtime, item: &Value) {
         let id = item["id"].as_str().unwrap_or("").to_string();
         let mut s = rt.lock();
-        if !s.in_flight.contains(&id) {
-            s.in_flight.push(id.clone());
-        }
+        s.in_flight.insert(id.clone());
         if s.lead_item_id.as_ref().map_or(true, |l| !s.in_flight.contains(l)) {
             s.lead_item_id = Some(id.clone());
         }
@@ -108,7 +169,7 @@ impl Service {
         }
         self.0.o.staging.release_leases(&paths);
         let mut s = rt.lock();
-        s.in_flight.retain(|x| x != id);
+        s.in_flight.shift_remove(id);
         s.finishing.remove(id);
         s.ownerships.remove(id);
         s.children.remove(id);
@@ -234,16 +295,11 @@ impl Service {
             }
             dir = d.parent().map(Path::to_path_buf);
         }
-        let others: Vec<String> = m.items.iter().filter_map(|i| i.str("sourcePath")).filter(|p| super::super::owned::resolve(Path::new(p)) != target_path).collect();
-        if others.is_empty() {
-            return false;
-        }
-        for i in [0, others.len() / 2, others.len() - 1] {
-            if self.path_present(rt, &others[i]) {
-                return true;
-            }
-        }
-        false
+        // (the first clip, one in the middle and the last, or the one next to it for the target itself:
+        // only their records are read back, not those of every clip of the job)
+        let other = |n: usize| m.items.get(n).and_then(|i| i.str("sourcePath")).filter(|p| super::super::owned::resolve(Path::new(p)) != target_path);
+        let last = m.items.len().saturating_sub(1);
+        [(0, 1), (last / 2, last / 2 + 1), (last, last.saturating_sub(1))].into_iter().filter_map(|(n, next)| other(n).or_else(|| other(next))).any(|p| self.path_present(rt, &p))
     }
 
     /// waitForNetwork(runtime, target, options): true after a real outage
@@ -343,12 +399,9 @@ impl Service {
                     self.emit(rt, "network_reconnected", vec![("status", json!("resuming"))]);
                     return Ok(outage);
                 }
-                let until = Instant::now() + Duration::from_millis(delay);
-                while Instant::now() < until {
-                    if ended(rt) {
-                        return Err(service_error("CANCELLED"));
-                    }
-                    std::thread::sleep(Duration::from_millis(20.min(delay)));
+                rt.wait_until(Instant::now() + Duration::from_millis(delay), |s| s.stopped() || rt.aborted());
+                if ended(rt) {
+                    return Err(service_error("CANCELLED"));
                 }
                 delay = (delay * 2).min(self.0.o.backoff_max_ms);
             }
@@ -436,11 +489,6 @@ impl Service {
         short && (self.0.o.now)() - last_flush >= self.0.o.discovery_flush_ms
     }
 
-    fn push_queue(rt: &Runtime, id: String) {
-        rt.lock().queue.push_back(id);
-        rt.cv.notify_all();
-    }
-
     fn close_queue(rt: &Runtime) {
         rt.lock().queue_closed = true;
         rt.cv.notify_all();
@@ -474,9 +522,9 @@ impl Service {
             if self.0.o.discovery_batch_size > 1 {
                 *last_flush = (self.0.o.now)();
             }
-            for id in queued {
-                Self::push_queue(rt, id);
-            }
+            // (told once: with a job's workers all idle at its start each clip woke every one of them)
+            rt.lock().queue.extend(queued);
+            rt.cv.notify_all();
             Ok(())
         };
         let signal = rt.signal();
@@ -1233,22 +1281,30 @@ impl Service {
         let me = self.clone();
         let rt2 = rt.clone();
         let body = move || {
+            let mut no_thread = Ok(());
             let producer = if discover {
                 let me2 = me.clone();
                 let rt3 = rt2.clone();
-                Some(std::thread::spawn(move || {
+                let started = std::thread::Builder::new().spawn(move || {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| me2.produce(&rt3))).unwrap_or_else(|_| {
                         // (the workers end instead of waiting for more clips)
                         rt3.lock().producer_done = true;
                         Self::close_queue(&rt3);
                         Err(service_error("PRODUCER_PANICKED"))
                     })
-                }))
+                });
+                if let Err(e) = &started {
+                    super::super::say::warn(format!("[CONVERTER] No thread to look for a job's clips: {e}"));
+                    no_thread = Err(service_error("NO_THREADS"));
+                    rt2.lock().producer_done = true;
+                    Self::close_queue(&rt2);
+                }
+                started.ok()
             } else {
                 None
             };
             let consumed = me.consume(&rt2);
-            let produced = producer.map(|h| h.join().unwrap_or_else(|_| Err(service_error("PRODUCER_PANICKED")))).unwrap_or(Ok(()));
+            let produced = producer.map(|h| h.join().unwrap_or_else(|_| Err(service_error("PRODUCER_PANICKED")))).unwrap_or(no_thread);
             let rejected = produced.err().or(consumed.err());
             let state_failed = rt2.manifest().state() == JobState::Failed;
             let controlled = {
@@ -1260,7 +1316,7 @@ impl Service {
                 if let Some(label) = super::detailed_failure(&code) {
                     super::super::say::warn(format!("[CONVERTER] {label} job {} failed: {}", rt2.manifest().id(), e.detail.as_deref().unwrap_or(super::DETAIL_NOT_RECORDED)));
                 }
-                let _ = me.update(&rt2, |_| Some(Patch::new().state(JobState::Failed).set("activeItemId", Value::Null).set("summary", Value::Null).set("summaryDismissed", json!(false)).set("failure", json!({ "code": code, "retryable": false }))));
+                me.fail_run(&rt2, &code);
             } else {
                 let _ = me.finalize(&rt2);
             }
@@ -1273,7 +1329,7 @@ impl Service {
         }
         let me = self.clone();
         let rt3 = rt.clone();
-        std::thread::spawn(move || {
+        let started = std::thread::Builder::new().spawn(move || {
             body();
             {
                 let mut s = rt3.lock();
@@ -1285,6 +1341,22 @@ impl Service {
             // not find it dropped from the map meanwhile, running where no command reaches it)
             me.mutate(|| me.forget_finished(&rt3));
         });
+        if let Err(e) = started {
+            // (or it would show as running for good, with nothing that runs it)
+            super::super::say::warn(format!("[CONVERTER] No thread to run a job: {e}"));
+            {
+                let mut s = rt.lock();
+                s.running = false;
+                s.run_kind = None;
+            }
+            self.fail_run(rt, "no-threads");
+            rt.cv.notify_all();
+        }
+    }
+
+    /// The run ended without its clips done.
+    fn fail_run(&self, rt: &Arc<Runtime>, code: &str) {
+        let _ = self.update(rt, |_| Some(Patch::new().state(JobState::Failed).set("activeItemId", Value::Null).set("summary", Value::Null).set("summaryDismissed", json!(false)).set("failure", json!({ "code": code, "retryable": false }))));
     }
 
     // ---- one clip
@@ -1809,7 +1881,7 @@ impl Service {
             drop(fallback);
             timing.mark("encode");
             if let Err(code) = encoded {
-                let settle = if code == "cancelled" { timeout_flag(15_000) } else { rt.signal() };
+                let settle = if code == "cancelled" { timeout_flag() } else { rt.signal() };
                 let mut failed_own = reserved_own.clone();
                 // (an encode that ended before it wrote anything has no file to look at)
                 let written = std::fs::symlink_metadata(&reserved.path).is_ok();
@@ -2292,7 +2364,7 @@ impl Service {
         }
         Self::set_ownership(rt, &id, Some(leftover.clone()));
         timing.mark("save");
-        let cleanup = self.cleanup_ownership(rt, &id, Some(&leftover), Some(timeout_flag(15_000)), true);
+        let cleanup = self.cleanup_ownership(rt, &id, Some(&leftover), Some(timeout_flag()), true);
         let retained = if cleanup.cleaned { None } else { Some(compose(&leftover, &cleanup.result_value(), &[])) };
         timing.mark("cleanup");
         let (phases, total) = timing.result();
@@ -2614,7 +2686,7 @@ impl Service {
             if rt.aborted() {
                 return Err(service_error("CANCELLED"));
             }
-            busy = slots.1.wait_timeout(busy, Duration::from_millis(100)).unwrap().0;
+            busy = slots.1.wait_timeout(busy, LOOK_AGAIN).unwrap().0;
         }
         *busy += 1;
         drop(busy);
@@ -2739,8 +2811,7 @@ impl Service {
         }
         self.note_waiting(rt);
         let lane_id = Some(lane.id.clone());
-        let given_up = || -> Option<Fail> {
-            let s = rt.lock();
+        let given_up = |s: &RtState| -> Option<Fail> {
             if s.stopped() || s.recovery_required || rt.aborted() {
                 Some(service_error("CANCELLED"))
             } else if s.pause_requested || !s.own_lanes_off() || s.lane_limit(&lane_id) == 0 {
@@ -2752,15 +2823,9 @@ impl Service {
         let result = 'wait: loop {
             let until = Instant::now() + Duration::from_millis(*delay);
             *delay = (*delay * 2).min(self.0.o.backoff_max_ms).max(1);
-            loop {
-                if let Some(e) = given_up() {
-                    break 'wait Err(e);
-                }
-                let left = until.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    break;
-                }
-                std::thread::sleep(left.min(Duration::from_millis(50)));
+            rt.wait_until(until, |s| given_up(s).is_some());
+            if let Some(e) = given_up(&rt.lock()) {
+                break 'wait Err(e);
             }
             if self.another_node_converts(rt, lane) {
                 break Err(service_error("NODE_WITHDRAWN"));
@@ -2818,7 +2883,7 @@ impl Service {
             if rt.aborted() {
                 return Err(service_error("CANCELLED"));
             }
-            n = cv.wait_timeout(n, Duration::from_millis(100)).unwrap().0;
+            n = cv.wait_timeout(n, LOOK_AGAIN).unwrap().0;
         }
         if rt.aborted() {
             return Err(service_error("CANCELLED"));
@@ -2915,7 +2980,7 @@ impl Service {
                 s.node_checks.insert(key.clone(), busy + 1);
                 return Ok(CheckSlot { rt: rt.clone(), key });
             }
-            s = rt.cv.wait_timeout(s, Duration::from_millis(100)).unwrap_or_else(|p| p.into_inner()).0;
+            s = rt.cv.wait_timeout(s, LOOK_AGAIN).unwrap_or_else(|p| p.into_inner()).0;
         }
     }
 }
@@ -3002,4 +3067,29 @@ fn clip_identity(relative: &str, source: &str) -> u128 {
     h.update(relative.as_bytes());
     h.update(source.as_bytes());
     u128::from_le_bytes(h.finalize()[..16].try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_timeout_is_raised_when_it_is_due_and_one_thread_raises_them_all() {
+        let all = Timeouts::new(Duration::from_millis(200));
+        for _ in 0..2 {
+            let t = Instant::now();
+            let flags: Vec<_> = (0..50).map(|_| all.flag()).collect();
+            drop(all.flag());
+            assert!(flags.iter().all(|f| !f.load(Ordering::SeqCst)) || t.elapsed() >= Duration::from_millis(200));
+            while !flags.iter().all(|f| f.load(Ordering::SeqCst)) {
+                assert!(t.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(t.elapsed() >= Duration::from_millis(200));
+            // (none left: its thread ends, and the next one asked for has one again)
+            while !all.due().is_empty() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
 }
