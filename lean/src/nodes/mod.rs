@@ -19,6 +19,7 @@ pub mod picture;
 pub mod pin;
 pub mod routes;
 pub mod serve;
+pub mod transfers;
 pub mod worker;
 
 #[cfg(test)]
