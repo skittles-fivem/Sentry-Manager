@@ -491,7 +491,11 @@ or from a node that is found to be gone are ended at once.
 Three things of this server set how many clips of a large fleet can be in hand
 at once. The disk its temp folder is on: each clip has its room there from before
 it is read until it is saved, a clip that does not fit waits for the others, and
-256 MB always stay free for the database and the job file on the same disk. And
+256 MB always stay free for the database and the job file on the same disk. Where
+the originals are replaced on that same disk, the new files beside them have
+their room there too, and 512 MB stay free. A clip there is no room for beside
+its original waits as well, while others are saved and make room; it fails only
+when no other clip could. And
 its processor and memory: everything a node sends back is checked here, a few
 clips at a time (half as many as there are processor threads, at least two, and
 fewer with little memory). Clips encoded on this server itself are not held back

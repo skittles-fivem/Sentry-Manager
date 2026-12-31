@@ -17,12 +17,38 @@ const KEPT_FREE: u64 = 256 * MB;
 struct Promised {
     bytes: u64,
     clips: usize,
+    /// the clips in hand whose replacement goes beside an original, by the disk that is on, and how
+    /// many of them wait for room there
+    beside: HashMap<Disk, (usize, usize)>,
+}
+
+/// The disk an original is on, for a job that replaces it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Disk {
+    /// the temp folder's as well
+    Temp,
+    Other(u64),
+}
+
+/// Two folders with the same free space (nearly: it is read twice while clips are written) are taken
+/// to be on one disk: two datasets of a ZFS pool share its room, and have a device number each.
+const SAME_FREE: u64 = 64 * MB;
+
+/// The disk of an original in `folder`, with the free bytes of both disks.
+pub fn disk_of(folder: &Path, temp: &Path, free: Result<u64, ()>, free_temp: Result<u64, ()>) -> Disk {
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &Path| std::fs::metadata(p).ok().map(|m| m.dev());
+    let (theirs, ours) = (dev(folder), dev(temp));
+    let alike = matches!((free, free_temp), (Ok(a), Ok(b)) if a.abs_diff(b) < SAME_FREE);
+    if theirs == ours || alike { Disk::Temp } else { Disk::Other(theirs.unwrap_or(0)) }
 }
 
 pub struct Space {
     st: Mutex<Promised>,
     /// the line of those that wait for room
     feed: Arc<feed::Feed>,
+    /// those that wait for room beside their original, their encode done
+    freed: Condvar,
 }
 
 /// How a clip's original is read ("staging": copied to the temp disk first), with its room there.
@@ -39,6 +65,9 @@ pub struct Hold {
     /// what is still to be written: its original's copy, its encode
     copy: AtomicU64,
     encode: AtomicU64,
+    /// the replacement beside the original, where that is the same disk
+    replacement: AtomicU64,
+    disk: Option<Disk>,
 }
 
 impl Hold {
@@ -59,20 +88,51 @@ impl Hold {
     pub fn encoded(&self) {
         self.set(&self.encode, 0);
     }
+    /// Its replacement is there beside the original.
+    pub fn beside(&self) {
+        self.set(&self.replacement, 0);
+    }
+
+    /// There is no room for its replacement beside the original: waits until a clip in hand gave
+    /// some back, or for a second. False: every clip in hand that would be saved on that disk waits
+    /// as well, so nothing comes free. `over`: why it waits no longer.
+    pub fn wait_beside(&self, over: &dyn Fn() -> SResult<()>) -> SResult<bool> {
+        let Some(disk) = self.disk else { return Ok(false) };
+        {
+            let mut s = self.of.lock();
+            let n = s.beside.entry(disk).or_default();
+            if n.1 + 1 >= n.0 {
+                return Ok(false);
+            }
+            n.1 += 1;
+            let mut s = self.of.freed.wait_timeout(s, Duration::from_secs(1)).unwrap_or_else(|p| p.into_inner()).0;
+            s.beside.entry(disk).or_default().1 -= 1;
+        }
+        over().map(|_| true)
+    }
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
         self.copied();
         self.encoded();
-        self.of.lock().clips -= 1;
+        self.beside();
+        {
+            let mut s = self.of.lock();
+            s.clips -= 1;
+            if let Some(n) = self.disk.and_then(|d| s.beside.get_mut(&d)) {
+                n.0 -= 1;
+            }
+            s.beside.retain(|_, n| n.0 > 0);
+        }
         self.of.feed.room_again();
+        self.of.freed.notify_all();
     }
 }
 
 impl Space {
     pub fn new(feed: Arc<feed::Feed>) -> Arc<Space> {
-        Arc::new(Space { st: Default::default(), feed })
+        Arc::new(Space { st: Default::default(), feed, freed: Condvar::new() })
     }
 
     fn lock(&self) -> MutexGuard<'_, Promised> {
@@ -85,14 +145,22 @@ impl Space {
         (s.bytes, s.clips)
     }
 
-    /// Room for a clip of `size` bytes, its encode taken to be as large as it at most. `mode`: the
+    /// Whether other clips in hand will be saved on this disk, and give room back there.
+    pub fn others(&self, disk: Disk) -> bool {
+        self.lock().beside.contains_key(&disk)
+    }
+
+    /// Room for a clip of `size` bytes, its encode taken to be as large as it at most. `disk`: where
+    /// its original is replaced (None: it is not). On the temp disk its replacement counts as well,
+    /// and as much stays free as writing that asks for. `mode`: the
     /// job's networkMode; `network`: the original is on a share. With `auto` it is copied to the temp
     /// disk where that fits, else read where it is, as with one clip at a time. `goes_on`: a clip
     /// that others wait for never waits for them; nor does the only one there is.
-    pub fn take(self: &Arc<Space>, size: u64, mode: &str, network: &staging::Classification, goes_on: bool, free: Result<u64, ()>) -> SResult<Fits> {
+    pub fn take(self: &Arc<Space>, size: u64, mode: &str, network: &staging::Classification, goes_on: bool, disk: Option<Disk>, free: Result<u64, ()>) -> SResult<Fits> {
         let mut s = self.lock();
         let alone = goes_on || s.clips == 0;
-        let left = free.map(|f| f.saturating_sub(s.bytes));
+        let (replacement, kept) = if disk == Some(Disk::Temp) { (size, staging::REPLACEMENT_KEPT_FREE) } else { (0, KEPT_FREE) };
+        let left = free.map(|f| f.saturating_sub(s.bytes).saturating_sub(replacement));
         let sp = |free: Result<u64, ()>| staging::check_staging_space(size, Some(size), None, free).map_err(Fail::from);
         let how = match mode {
             "direct" => "direct",
@@ -100,13 +168,16 @@ impl Space {
             _ => staging::choose_staging_mode(mode, network, Some(&sp(if mode == "staging" && alone { free } else { left })?)).map_err(Fail::from)?.0,
         };
         // (free space that cannot be read stops nothing here)
-        if how == "direct" && !alone && left.is_ok_and(|l| l < size.saturating_add(KEPT_FREE)) {
+        if how == "direct" && !alone && left.is_ok_and(|l| l < size.saturating_add(kept)) {
             return Ok(Fits::Later);
         }
         let copy = if how == "staging" { size } else { 0 };
-        s.bytes += copy + size;
+        s.bytes += copy + size + replacement;
         s.clips += 1;
-        Ok(Fits::Yes(how, Hold { of: self.clone(), size, copy: AtomicU64::new(copy), encode: AtomicU64::new(size) }))
+        if let Some(d) = disk {
+            s.beside.entry(d).or_default().0 += 1;
+        }
+        Ok(Fits::Yes(how, Hold { of: self.clone(), size, copy: AtomicU64::new(copy), encode: AtomicU64::new(size), replacement: AtomicU64::new(replacement), disk }))
     }
 }
 
@@ -305,7 +376,7 @@ mod tests {
         let sp = space();
         // 512 MB stay free of copies, 256 MB of encodes: room for two copies with their encodes
         let free = Ok(512 * MB + 4 * CLIP + 10 * MB);
-        let take = |goes_on| how(sp.take(CLIP, "auto", &share(), goes_on, free));
+        let take = |goes_on| how(sp.take(CLIP, "auto", &share(), goes_on, None, free));
         let (a, b) = (take(false).unwrap(), take(false).unwrap());
         assert_eq!((a.0, b.0, sp.promised()), ("staging", "staging", (4 * CLIP, 2)));
         // the next is read where it is, for as long as its encode fits
@@ -328,17 +399,76 @@ mod tests {
     #[test]
     fn one_clip_always_goes_on_and_a_job_set_to_copy_waits_for_the_others() {
         let sp = space();
-        let none = how(sp.take(CLIP, "direct", &share(), false, Ok(0))).unwrap();
-        assert!(how(sp.take(CLIP, "direct", &share(), false, Ok(0))).is_none());
-        assert!(how(sp.take(CLIP, "staging", &share(), false, Ok(600 * MB))).is_none(), "its copy fits once the other is done");
+        let none = how(sp.take(CLIP, "direct", &share(), false, None, Ok(0))).unwrap();
+        assert!(how(sp.take(CLIP, "direct", &share(), false, None, Ok(0))).is_none());
+        assert!(how(sp.take(CLIP, "staging", &share(), false, None, Ok(600 * MB))).is_none(), "its copy fits once the other is done");
         drop(none);
         // alone it is copied, or refused as before
-        assert_eq!(how(sp.take(CLIP, "staging", &share(), false, Ok(600 * MB))).unwrap().0, "staging");
-        assert_eq!(sp.take(CLIP, "staging", &share(), false, Ok(500 * MB)).err().unwrap().code.as_deref(), Some("INSUFFICIENT_STAGING_SPACE"));
-        assert_eq!(how(sp.take(CLIP, "auto", &share(), false, Ok(500 * MB))).unwrap().0, "direct");
+        assert_eq!(how(sp.take(CLIP, "staging", &share(), false, None, Ok(600 * MB))).unwrap().0, "staging");
+        assert_eq!(sp.take(CLIP, "staging", &share(), false, None, Ok(500 * MB)).err().unwrap().code.as_deref(), Some("INSUFFICIENT_STAGING_SPACE"));
+        assert_eq!(how(sp.take(CLIP, "auto", &share(), false, None, Ok(500 * MB))).unwrap().0, "direct");
         // free space that cannot be read is no reason to stop
-        assert_eq!(how(sp.take(CLIP, "direct", &share(), false, Err(()))).unwrap().0, "direct");
+        assert_eq!(how(sp.take(CLIP, "direct", &share(), false, None, Err(()))).unwrap().0, "direct");
         assert_eq!(sp.promised(), (0, 0));
+    }
+
+    #[test]
+    fn on_the_disk_of_the_originals_the_replacements_have_their_room_too() {
+        let sp = space();
+        let free = std::cell::Cell::new(512 * MB + 6 * CLIP + 10 * MB);
+        let take = |disk| how(sp.take(CLIP, "direct", &share(), false, Some(disk), Ok(free.get())));
+        let held: Vec<_> = std::iter::from_fn(|| take(Disk::Temp)).collect();
+        assert_eq!((held.len(), sp.promised()), (3, (6 * CLIP, 3)));
+        // all of them encoded and one replacement written: 512 MB are still free for each other one
+        for h in &held {
+            h.1.encoded();
+        }
+        held[0].1.beside();
+        assert_eq!(sp.promised().0, 2 * CLIP);
+        free.set(free.get() - 4 * CLIP);
+        assert!(free.get() >= CLIP + staging::REPLACEMENT_KEPT_FREE && take(Disk::Temp).is_none());
+        assert_eq!((sp.others(Disk::Temp), sp.others(Disk::Other(7))), (true, false));
+        drop(held);
+        assert_eq!((sp.promised(), sp.others(Disk::Temp)), ((0, 0), false));
+        // originals on another disk: as if they were not replaced
+        free.set(256 * MB + 3 * CLIP);
+        let held: Vec<_> = std::iter::from_fn(|| take(Disk::Other(7))).collect();
+        assert_eq!((held.len(), sp.others(Disk::Other(7)), sp.others(Disk::Temp)), (3, true, false));
+    }
+
+    #[test]
+    fn a_clip_waits_for_room_beside_its_original_until_all_do() {
+        let sp = space();
+        let take = || how(sp.take(CLIP, "direct", &share(), true, Some(Disk::Other(7)), Ok(0))).unwrap().1;
+        let (a, b) = (take(), take());
+        let no = || Ok(());
+        std::thread::scope(|s| {
+            let waits = s.spawn(|| a.wait_beside(&no).unwrap());
+            while sp.lock().beside[&Disk::Other(7)].1 == 0 {
+                std::thread::yield_now();
+            }
+            assert!(!b.wait_beside(&no).unwrap(), "nobody is left to give room back");
+            drop(b);
+            assert!(waits.join().unwrap(), "it looks again");
+        });
+        assert!(!a.wait_beside(&no).unwrap(), "the only one");
+        let c = take();
+        assert_eq!(a.wait_beside(&|| Err(service_error("CANCELLED"))).err().unwrap().code.as_deref(), Some("CANCELLED"));
+        drop((a, c));
+        assert!(sp.lock().beside.is_empty());
+    }
+
+    #[test]
+    fn two_folders_are_on_one_disk_by_its_number_or_by_the_same_free_space() {
+        let dir = crate::converter::testutil::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        assert_eq!(disk_of(&a, &b, Ok(5), Err(())), Disk::Temp);
+        let proc = Path::new("/proc");
+        assert_eq!(disk_of(proc, &b, Ok(900 * MB), Ok(901 * MB)), Disk::Temp, "two datasets of one pool");
+        assert!(matches!(disk_of(proc, &b, Ok(900 * MB), Ok(9000 * MB)), Disk::Other(_)));
+        assert!(matches!(disk_of(proc, &b, Err(()), Err(())), Disk::Other(_)));
     }
 
     fn host(cpus: usize, memory: u64, available: u64) -> cpu_gate::Host {

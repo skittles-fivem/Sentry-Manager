@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -271,6 +271,8 @@ pub struct HarnessOptions {
     pub away: Arc<Mutex<Vec<String>>>,
     /// the free space beside the originals
     pub free_space: Option<u64>,
+    /// the same, while it changes
+    pub beside_free: Option<Arc<AtomicU64>>,
     pub clip_limit: Option<usize>,
     pub known_codecs: Option<super::KnownCodecs>,
     pub footage_list: Option<super::FootageList>,
@@ -283,18 +285,30 @@ pub struct HarnessOptions {
     /// the server's CPUs and memory, and the free bytes of its temp disk (None: enough of each)
     pub host: Option<super::cpu_gate::Host>,
     pub temp_free: Option<u64>,
+    /// temp folder and originals on one disk with this much free at first, and 4000 bytes less for
+    /// each file the converter has on it
+    pub one_disk: Option<u64>,
     /// the workers all jobs may have at once (None: this machine's)
     pub most_workers: Option<usize>,
 }
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, untested: None, away: Default::default(), free_space: None, clip_limit: None, known_codecs: None, header_takes: Duration::ZERO, footage_list: None, protection: None, outcome: None, broken_encodes: false, hooks: None, host: None, temp_free: None, most_workers: None }
+        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, untested: None, away: Default::default(), free_space: None, beside_free: None, clip_limit: None, known_codecs: None, header_takes: Duration::ZERO, footage_list: None, protection: None, outcome: None, broken_encodes: false, hooks: None, host: None, temp_free: None, one_disk: None, most_workers: None }
     }
 }
 
 fn clip_name(i: usize) -> String {
     format!("2026-10-20_07-{:02}-{:02}-front.mp4", 10 + i / 60, i % 60)
+}
+
+/// The files in `dir` and the folders in it whose name begins so.
+fn files_in(dir: &Path, begins: &str) -> u64 {
+    fs::read_dir(dir).into_iter().flatten().flatten().map(|e| match e.file_type() {
+        Ok(t) if t.is_dir() => files_in(&e.path(), begins),
+        Ok(t) if t.is_file() => e.file_name().to_string_lossy().starts_with(begins) as u64,
+        _ => 0,
+    }).sum()
 }
 
 impl Harness {
@@ -345,6 +359,16 @@ impl Harness {
         if let Some(free) = o.free_space {
             ro.replacement_free_space = Some(Box::new(move |_| Ok(free)));
         }
+        if let Some(free) = o.beside_free.clone() {
+            ro.replacement_free_space = Some(Box::new(move |_| Ok(free.load(Ordering::SeqCst))));
+        }
+        let one_disk = o.one_disk.map(|free| {
+            let (temp, clips) = (dir.path().join("temp"), rc.clone());
+            Arc::new(move || free.saturating_sub(4000 * (files_in(&temp, "") + files_in(&clips, "TEMP-"))))
+        });
+        if let Some(free) = one_disk.clone() {
+            ro.replacement_free_space = Some(Box::new(move |_| Ok(free())));
+        }
         let (away, removed, untested, clip_limit, gone) = (o.nodes_away.clone(), o.nodes_removed.clone(), o.untested.clone(), o.clip_limit, o.away.clone());
         let (host, temp_free, most_workers) = (o.host.clone(), o.temp_free, o.most_workers);
         ro.tune = Some(Box::new(move |so| {
@@ -382,6 +406,9 @@ impl Harness {
             so.read_host = Arc::new(move || host.clone());
             if let Some(free) = temp_free {
                 so.temp_free = Arc::new(move |_| Ok(free));
+            }
+            if let Some(free) = one_disk {
+                so.temp_free = Arc::new(move |_| Ok(free()));
             }
             so.most_workers = most_workers.unwrap_or(so.most_workers);
         }));

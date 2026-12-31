@@ -10,7 +10,7 @@ use super::lanes::{NodeLanes, RemoteEncode};
 use super::lanes_tests::{cpu, until, uhd, Harness, HarnessOptions};
 use crate::nodes::main_side::{ChildEvent, EncodeRequest};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -32,10 +32,20 @@ struct FakeNode {
     trusted: AtomicBool,
     slots: Mutex<Vec<Value>>,
     killed: AtomicUsize,
+    /// so many of the encodes held stay when the others are released
+    stay: AtomicUsize,
+    released: AtomicUsize,
     /// only this lane's encodes are held
     hold_on: Mutex<Option<String>>,
     /// lanes whose node is gone: their encodes end as lost
     gone: Mutex<Vec<String>>,
+}
+
+impl FakeNode {
+    /// Whether one that was released stays (it is counted out when it does not).
+    fn stays(&self) -> bool {
+        self.released.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n + self.stay.load(Ordering::SeqCst) < self.sent.lock().unwrap().len()).then_some(n + 1)).is_err()
+    }
 }
 
 impl NodeLanes for Arc<FakeNode> {
@@ -54,7 +64,7 @@ impl NodeLanes for Arc<FakeNode> {
             let is_gone = || me.gone.lock().unwrap().contains(&device);
             if me.hold.load(Ordering::SeqCst) || me.hold_on.lock().unwrap().as_ref() == Some(&device) {
                 let _ = tx.send(ChildEvent::Stdout("queued=1\n".into()));
-                while !me.release.load(Ordering::SeqCst) && !g2.load(Ordering::SeqCst) && !is_gone() {
+                while (!me.release.load(Ordering::SeqCst) || me.stays()) && !g2.load(Ordering::SeqCst) && !is_gone() {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
@@ -890,6 +900,140 @@ fn clips_that_do_not_fit_the_temp_disk_wait_for_the_others() {
     assert_eq!(h.service().cancel(&id).unwrap()["state"], "cancelled");
     h.service().when_idle(&id).unwrap();
     assert_eq!(h.service().0.space.promised(), (0, 0));
+}
+
+/// Temp folder and originals on one disk, and a node that sends back faster than this server saves:
+/// the encodes and the replacements beside the originals share the room, and no clip fails for it.
+#[test]
+fn on_one_disk_the_clips_wait_for_room_to_be_replaced_in() {
+    if !ffmpeg_on() {
+        return;
+    }
+    const KEPT: u64 = 512 << 20;
+    let replace = |lanes: Value| json!({ "outputMode": "replace", "destinationRoot": null, "replacementConfirmed": true, "lanes": lanes });
+    let rig = |clips: usize, free: u64, outcome: Option<super::lanes_tests::Outcome>| {
+        let node = Arc::new(FakeNode::default());
+        node.trusted.store(true, Ordering::SeqCst);
+        let nodes: Arc<dyn NodeLanes> = Arc::new(node.clone());
+        let h = Harness::new(HarnessOptions { clips, devices: vec![node_device(8), uhd(), cpu()], hold: false, verify_ok: true, nodes: Some(nodes), one_disk: Some(free), outcome, ..Default::default() });
+        (node, h)
+    };
+    let lane = json!([{ "device": NODE, "concurrency": 8 }]);
+    // (each clip has 8000 bytes promised: its encode and its replacement)
+    let slow: super::lanes_tests::Outcome = Arc::new(|_: &str, _| { std::thread::sleep(Duration::from_millis(20)); None });
+    let (node, h) = rig(40, KEPT + 5 * 8000 + 100, Some(slow));
+    node.hold.store(true, Ordering::SeqCst);
+    let id = h.service().start(&h.config(replace(lane.clone()))).unwrap();
+    assert!(until(|| node.running.load(Ordering::SeqCst) == 5));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(node.running.load(Ordering::SeqCst), 5);
+    node.release.store(true, Ordering::SeqCst);
+    let job = h.finish_job(&id);
+    assert_eq!(states(&job), vec!["completed:converted"; 40]);
+    assert_eq!(h.service().0.space.promised(), (0, 0));
+    // room for one clip alone, while others are in hand: the next waits for it, and none fails
+    let (_, h) = rig(6, KEPT + 4000 * 2, None);
+    let id = h.service().start(&h.config(replace(lane.clone()))).unwrap();
+    assert_eq!(states(&h.finish_job(&id)), vec!["completed:converted"; 6]);
+    // none for even one: said at once, as before
+    let (node, h) = rig(6, KEPT, None);
+    let id = h.service().start(&h.config(replace(lane))).unwrap();
+    assert_eq!(states(&h.finish_job(&id)), vec!["failed:insufficient-replacement-space"; 6]);
+    assert!(node.sent.lock().unwrap().is_empty());
+}
+
+/// The disk of the originals fills up while clips are at the node: those that come back wait while
+/// others are saved, and once none is left that could give room back, the clips fail one by one and
+/// their originals are as they were.
+#[test]
+fn an_encode_waits_for_room_beside_its_original_instead_of_being_thrown_away() {
+    if !ffmpeg_on() {
+        return;
+    }
+    for comes_free in [true, false] {
+        let node = Arc::new(FakeNode::default());
+        node.trusted.store(true, Ordering::SeqCst);
+        node.hold.store(true, Ordering::SeqCst);
+        let nodes: Arc<dyn NodeLanes> = Arc::new(node.clone());
+        let free = Arc::new(AtomicU64::new(1 << 40));
+        let h = Harness::new(HarnessOptions { clips: 5, devices: vec![node_device(8), uhd(), cpu()], hold: false, verify_ok: true, nodes: Some(nodes), beside_free: Some(free.clone()), ..Default::default() });
+        let id = h.service().start(&h.config(json!({ "outputMode": "replace", "destinationRoot": null, "replacementConfirmed": true, "lanes": [{ "device": NODE, "concurrency": 2 }] }))).unwrap();
+        assert!(until(|| node.running.load(Ordering::SeqCst) == 5));
+        free.store(0, Ordering::SeqCst);
+        // (one stays at the node: it is in hand, and may give room back)
+        node.stay.store(1, Ordering::SeqCst);
+        node.release.store(true, Ordering::SeqCst);
+        assert!(until(|| node.running.load(Ordering::SeqCst) == 1));
+        std::thread::sleep(Duration::from_millis(1500));
+        let now = states(&h.service().get(&id).unwrap());
+        assert!(now.iter().all(|s| s.starts_with("processing")), "{now:?}");
+        if comes_free {
+            free.store(1 << 40, Ordering::SeqCst);
+        }
+        node.stay.store(0, Ordering::SeqCst);
+        let job = h.finish_job(&id);
+        assert_eq!(states(&job), vec![if comes_free { "completed:converted" } else { "failed:insufficient-replacement-space" }; 5]);
+        assert_eq!(node.sent.lock().unwrap().len(), 5, "each encoded once");
+        let left: Vec<_> = std::fs::read_dir(h.dir.path().join("footage/RecentClips")).unwrap().map(|e| std::fs::read(e.unwrap().path()).unwrap()).collect();
+        assert!(left.len() == 5 && left.iter().all(|b| (*b == vec![0u8; 4000]) != comes_free), "nothing is left beside the originals");
+        assert_eq!(h.service().0.space.promised(), (0, 0));
+    }
+}
+
+/// None of a job's lanes can be found (its nodes were removed): this server's own default device
+/// does what was set for this server, not the sum of all nodes.
+#[test]
+fn a_job_whose_nodes_are_gone_does_not_run_their_number_here() {
+    if !ffmpeg_on() {
+        return;
+    }
+    let id_of = |n: usize| format!("node:{n:012}");
+    let nodes_lanes = |n: usize| (0..n).map(|n| json!({ "device": id_of(n), "concurrency": 8 })).collect::<Vec<_>>();
+    let with = |mut l: Vec<Value>, own: Value| { l.push(own); l };
+    for (lanes, here) in [(nodes_lanes(32), 5), (with(nodes_lanes(4), json!({ "device": "pci:0000:99:00.0", "concurrency": 2 })), 2), (vec![json!({ "device": "pci:0000:99:00.0", "concurrency": 7 })], 7)] {
+        let h = Harness::new(HarnessOptions { clips: 40, devices: vec![uhd(), cpu()], hold: true, verify_ok: true, ..Default::default() });
+        let id = h.service().start(&h.config(json!({ "lanes": lanes }))).unwrap();
+        assert!(until(|| h.held().len() == here), "{}", h.held().len());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!((h.held().len(), h.service().slots_of(&id)), (here, Some(here)));
+        assert_eq!(h.service().0.workers.load(Ordering::SeqCst), here);
+        h.service().cancel(&id).unwrap();
+        h.service().when_idle(&id).unwrap();
+    }
+}
+
+/// A job that began while another one had most of the workers gets the rest when that one ends.
+#[test]
+fn a_job_gets_the_workers_another_one_no_longer_needs() {
+    if !ffmpeg_on() {
+        return;
+    }
+    let ids = ["node:aaaaaaaaaaaa", "node:bbbbbbbbbbbb"];
+    let devices: Vec<Value> = ids.iter().map(|id| { let mut d = node_device(8); d["id"] = json!(id); d }).chain([uhd(), cpu()]).collect();
+    let node = Arc::new(FakeNode::default());
+    node.trusted.store(true, Ordering::SeqCst);
+    node.hold.store(true, Ordering::SeqCst);
+    let nodes: Arc<dyn NodeLanes> = Arc::new(node.clone());
+    let h = Harness::new(HarnessOptions { clips: 60, devices, hold: false, verify_ok: true, nodes: Some(nodes), most_workers: Some(30), ..Default::default() });
+    let other = h.dir.path().join("other");
+    std::fs::create_dir_all(other.join("RecentClips")).unwrap();
+    for e in std::fs::read_dir(h.dir.path().join("footage/RecentClips")).unwrap().take(40) {
+        let e = e.unwrap();
+        std::fs::copy(e.path(), other.join("RecentClips").join(e.file_name())).unwrap();
+    }
+    let lane = |id: &str| json!([{ "device": id, "concurrency": 8 }]);
+    let a = h.service().start(&h.config(json!({ "autoConvert": true, "lanes": lane(ids[0]) }))).unwrap();
+    assert!(until(|| node.running.load(Ordering::SeqCst) == 23));
+    let out = h.dir.path().join("out2");
+    std::fs::create_dir_all(&out).unwrap();
+    let b = h.service().start(&h.config(json!({ "autoConvert": true, "sourceRoot": other, "destinationRoot": out, "lanes": lane(ids[1]) }))).unwrap();
+    assert!(until(|| node.running.load(Ordering::SeqCst) == 30));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(node.running.load(Ordering::SeqCst), 30, "all there may be");
+    h.service().cancel(&a).unwrap();
+    assert!(until(|| node.running.load(Ordering::SeqCst) == 23), "{}", node.running.load(Ordering::SeqCst));
+    node.release.store(true, Ordering::SeqCst);
+    assert!(states(&h.finish_job(&b)).iter().all(|s| s == "completed:converted"));
 }
 
 /// What many nodes send back at once is checked only as many at a time as this server is good for,

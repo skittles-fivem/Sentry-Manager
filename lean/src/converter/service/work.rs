@@ -1409,19 +1409,39 @@ impl Service {
 
     /// How the original is read ("staging": copied here first, else where it is), with the clip's
     /// room on the temp disk. None: the clips in hand have it all, and one of them has to end first.
-    fn source_mode(&self, rt: &Runtime, item: &Item_) -> SResult<Option<(&'static str, room::Hold)>> {
+    /// `beside`: the free bytes of the disk of an original to replace.
+    fn source_mode(&self, rt: &Runtime, item: &Item_, beside: Option<Result<u64, ()>>) -> SResult<Option<(&'static str, room::Hold)>> {
         let m = rt.manifest();
         let mode = m.config()["networkMode"].as_str().unwrap_or("direct").to_string();
         let network = if mode == "auto" { staging::classify_path(&item.s("sourcePath")).map_err(Fail::from)? } else { staging::Classification { kind: "network", reason: "not-asked" } };
         let saves = rt.lock().saves.is(&item.s("id"));
-        let free = (self.0.o.temp_free)(self.0.o.staging.temp_root()).map_err(|_| ());
-        Ok(match self.0.space.take(item.n("sourceBytes"), &mode, &network, saves, free)? {
+        let temp = self.0.o.staging.temp_root();
+        let free = (self.0.o.temp_free)(temp).map_err(|_| ());
+        let (size, source) = (item.n("sourceBytes"), item.s("sourcePath"));
+        let disk = beside.map(|b| room::disk_of(Path::new(&source).parent().unwrap_or(Path::new("/")), temp, b, free));
+        // (its size is not known yet, only that it is smaller than the original. With less room
+        // a clip could be encoded at every check and thrown away each time; while others in hand give
+        // some back as they are saved, it waits for that)
+        if let (Some(d), Some(Ok(b))) = (disk, beside) {
+            if b < size.saturating_add(staging::REPLACEMENT_KEPT_FREE) {
+                if saves || !self.0.space.others(d) {
+                    return Err(service_error("INSUFFICIENT_REPLACEMENT_SPACE"));
+                }
+                Self::say_beside_full(b);
+                return Ok(None);
+            }
+        }
+        Ok(match self.0.space.take(size, &mode, &network, saves, disk, free)? {
             room::Fits::Yes(how, hold) => Some((how, hold)),
             room::Fits::Later => {
                 super::super::say::warn_each("temp-full", format!("[CONVERTER] The disk of the converter's temp folder has room for no more clips at once ({} MB free): the next ones wait until one is done", free.unwrap_or(0) >> 20));
                 None
             }
         })
+    }
+
+    fn say_beside_full(free: u64) {
+        super::super::say::warn_each("originals-full", format!("[CONVERTER] The disk of the originals has room for no more replacements at once ({} MB free): the next ones wait until one is saved", free >> 20));
     }
 
     /// videoSource: (source to read, its staged ownership, the original's fingerprint)
@@ -1677,16 +1697,10 @@ impl Service {
                     return Err(service_error(staging::READ_ONLY));
                 }
             }
-            // (its size is not known yet, only that it is smaller than the original. With less room
-            // a clip could be encoded at every check and thrown away each time)
-            if let Err(e) = self.0.o.staging.assert_replacement_space(&source_path, item.n("sourceBytes")) {
-                if e.code == "INSUFFICIENT_REPLACEMENT_SPACE" {
-                    return Err(Fail::from(e));
-                }
-            }
         }
         let (mode, hold) = loop {
-            if let Some(found) = self.source_mode(rt, &item)? {
+            let beside = (!separate).then(|| self.0.o.staging.free_beside(&source_path));
+            if let Some(found) = self.source_mode(rt, &item, beside)? {
                 break found;
             }
             // (nothing is held while it waits: what the others need to end may be just that)
@@ -2265,7 +2279,7 @@ impl Service {
             let destination = output_path(config, &item.v);
             // (it can wait in line to be saved for long)
             drop(timeline);
-            return self.save_split(rt, item, &artifact, &destination, timing, expected, &codec, &verdict, &selected, attempts);
+            return self.save_split(rt, item, &artifact, &destination, timing, expected, &codec, &verdict, &selected, attempts, hold);
         }
         self.cleanup_ownership(rt, &id, latest.as_ref(), None, false);
         Err(service_error("CANCELLED"))
@@ -2290,7 +2304,7 @@ impl Service {
 
     /// saveSplit
     #[allow(clippy::too_many_arguments)]
-    fn save_split(&self, rt: &Arc<Runtime>, item: &Item_, artifact: &super::super::snapshot::Artifact, destination: &str, timing: &mut Timing, expected: Option<&SourceAuthority>, codec: &str, verdict: &super::super::verifier::Verdict, selected: &Selected, attempts: i64) -> SResult<()> {
+    fn save_split(&self, rt: &Arc<Runtime>, item: &Item_, artifact: &super::super::snapshot::Artifact, destination: &str, timing: &mut Timing, expected: Option<&SourceAuthority>, codec: &str, verdict: &super::super::verifier::Verdict, selected: &Selected, attempts: i64, hold: &room::Hold) -> SResult<()> {
         let id = item.s("id");
         let config = rt.manifest().config().clone();
         let replace = config["outputMode"] == "replace";
@@ -2304,7 +2318,7 @@ impl Service {
                 op.source = Some(item.s("sourcePath"));
                 op.expected_source = expected.cloned();
                 op.source_root = config["sourceRoot"].as_str().map(str::to_string);
-                self.0.o.staging.prepare_replacement(&op).map_err(Fail::from)
+                self.prepare_beside(rt, &id, &op, hold)
             } else {
                 self.prepare_destination(&config, destination).and_then(|_| {
                     op.destination = Some(destination.into());
@@ -2509,6 +2523,30 @@ impl Service {
         self.remember_converted(&published.final_path, codec);
         self.emit(rt, "item_timing", fields);
         Ok(())
+    }
+
+    /// prepareReplacement, which waits for room while other clips in hand give some back as they are
+    /// saved: the encode is done, and it would be thrown away.
+    fn prepare_beside(&self, rt: &Arc<Runtime>, id: &str, op: &Op, hold: &room::Hold) -> SResult<staging::Prepared> {
+        let over = || if rt.aborted() || rt.lock().stopped() { Err(service_error("CANCELLED")) } else { Ok(()) };
+        loop {
+            match self.0.o.staging.prepare_replacement(op).map_err(Fail::from) {
+                Err(e) if e.is("INSUFFICIENT_REPLACEMENT_SPACE") => {
+                    // (one that has the turn to be saved never waits for those in line for it)
+                    if !rt.lock().saves.is(id) && hold.wait_beside(&over)? {
+                        Self::say_beside_full(self.0.o.staging.free_beside(op.source.as_deref().unwrap_or("")).unwrap_or(0));
+                        continue;
+                    }
+                    // (before the others look again: its encode is what they get room from)
+                    self.cleanup_ownership(rt, id, Self::ownership_for(rt, id).as_ref(), None, false);
+                    return Err(e);
+                }
+                other => {
+                    hold.beside();
+                    return other;
+                }
+            }
+        }
     }
 
     /// failItem(runtime, itemId, error)

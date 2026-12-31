@@ -1920,15 +1920,19 @@ impl Tx {
         self.remove_exact_owned(target, Some(m), true, false, None, None)
     }
 
-    /// assertReplacementSpace: room beside the original for its replacement and 512 MiB.
-    pub fn assert_replacement_space(&self, source: &str, bytes: u64) -> R<()> {
+    /// The free bytes of the disk an original is on.
+    pub fn free_beside(&self, source: &str) -> Result<u64, ()> {
         let dir = dirname(source);
-        let free: Result<u64, ()> = match &self.replacement_free_space {
+        match &self.replacement_free_space {
             Some(f) => f(&dir).map_err(|_| ()),
             None => statvfs_free(&dir).map_err(|_| ()),
-        };
-        let free = free.map_err(|_| txe("REPLACEMENT_SPACE_UNAVAILABLE"))?;
-        if (free as u128) < bytes as u128 + 512 * 1024 * 1024 {
+        }
+    }
+
+    /// assertReplacementSpace: room beside the original for its replacement and 512 MiB.
+    pub fn assert_replacement_space(&self, source: &str, bytes: u64) -> R<()> {
+        let free = self.free_beside(source).map_err(|_| txe("REPLACEMENT_SPACE_UNAVAILABLE"))?;
+        if (free as u128) < bytes as u128 + REPLACEMENT_KEPT_FREE as u128 {
             return Err(txe("INSUFFICIENT_REPLACEMENT_SPACE"));
         }
         Ok(())
@@ -2072,6 +2076,9 @@ fn norm_artifact(a: Option<&Artifact>) -> R<Artifact> {
         _ => Err(txe("INVALID_PUBLICATION_ARTIFACT")),
     }
 }
+
+/// Left free on the disk of the originals when a replacement is written beside one.
+pub const REPLACEMENT_KEPT_FREE: u64 = 512 * 1024 * 1024;
 
 /// Free bytes for an unprivileged writer (f_bavail in f_frsize units, see fsSpace.js).
 pub fn statvfs_free(dir: &Path) -> io::Result<u64> {
