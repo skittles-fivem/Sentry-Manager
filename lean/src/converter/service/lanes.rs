@@ -7,6 +7,7 @@
 use super::*;
 use super::super::planner::{Device, Selected};
 use indexmap::IndexMap;
+use std::sync::atomic::AtomicUsize;
 
 /// Clips each helper server is sent beyond its conversions at once
 pub const NODE_SEND_AHEAD: usize = 15;
@@ -153,6 +154,31 @@ pub fn share_ahead(owns: &[usize]) -> Vec<usize> {
     shares
 }
 
+/// Nodes told their number at the same time
+const TOLD_AT_ONCE: usize = 32;
+
+/// `f` of each, on a few threads (on this one when there is only one); in their order.
+pub(super) fn at_the_same_time<T: Sync>(list: &[T], f: impl Fn(&T) -> Result<(), String> + Sync) -> Vec<Result<(), String>> {
+    if list.len() < 2 {
+        return list.iter().map(f).collect();
+    }
+    let out: Vec<Mutex<Result<(), String>>> = list.iter().map(|_| Mutex::new(Err("not told".into()))).collect();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        while let Some((t, o)) = Some(next.fetch_add(1, Ordering::SeqCst)).and_then(|i| list.get(i).zip(out.get(i))) {
+            *o.lock().unwrap_or_else(|p| p.into_inner()) = f(t);
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..list.len().min(TOLD_AT_ONCE) {
+            // (one that cannot be started: the others do its part)
+            let _ = std::thread::Builder::new().spawn_scoped(s, &work);
+        }
+        work();
+    });
+    out.into_iter().map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner())).collect()
+}
+
 impl RtState {
     pub fn lane_counter(&mut self, lane: &Option<String>) -> &mut (usize, usize) {
         self.lane_counters.entry(lane.clone()).or_insert((0, 0))
@@ -227,35 +253,41 @@ impl Service {
             let key = contracts::node_key_of(&did).map(str::to_string).unwrap_or(did);
             by_node.entry(key).or_default().push(i);
         }
+        // (all the nodes are told at the same time, and the job begins when the last one has it)
+        let mut told: Vec<(&Vec<usize>, String, Value)> = vec![];
         for (key, idx) in &by_node {
-            let slots = |f: &Found| f.device["slots"].as_i64().filter(|s| *s > 0);
-            if let Some(set) = &self.0.o.set_node_slots {
+            if self.0.o.set_node_slots.is_none() {
                 for &i in idx {
-                    found[i].own = found[i].concurrency.min(NODE_MAX_AT_ONCE);
-                }
-                if idx.iter().any(|&i| found[i].device["slots"].as_i64() != Some(found[i].own)) {
-                    let per_device = idx.iter().all(|&i| found[i].device["id"].as_str() != Some(key.as_str()));
-                    let r = if per_device {
-                        let m: Map<String, Value> = idx.iter().map(|&i| (found[i].device["id"].as_str().unwrap_or("").to_string(), json!(found[i].own))).collect();
-                        set(key, &Value::Object(m))
-                    } else {
-                        set(found[idx[0]].device["id"].as_str().unwrap_or(""), &json!(found[idx[0]].own))
-                    };
-                    if r.is_err() {
-                        for &i in idx {
-                            if let Some(s) = slots(&found[i]) {
-                                found[i].own = found[i].own.min(s);
-                            }
-                        }
-                    }
-                }
-            } else {
-                for &i in idx {
-                    if let Some(s) = slots(&found[i]) {
+                    if let Some(s) = found[i].device["slots"].as_i64().filter(|s| *s > 0) {
                         found[i].own = found[i].concurrency.min(s);
                     }
                 }
+                continue;
             }
+            for &i in idx {
+                found[i].own = found[i].concurrency.min(NODE_MAX_AT_ONCE);
+            }
+            if idx.iter().any(|&i| found[i].device["slots"].as_i64() != Some(found[i].own)) {
+                let per_device = idx.iter().all(|&i| found[i].device["id"].as_str() != Some(key.as_str()));
+                told.push(if per_device {
+                    let m: Map<String, Value> = idx.iter().map(|&i| (found[i].device["id"].as_str().unwrap_or("").to_string(), json!(found[i].own))).collect();
+                    (idx, key.clone(), Value::Object(m))
+                } else {
+                    (idx, found[idx[0]].device["id"].as_str().unwrap_or("").to_string(), json!(found[idx[0]].own))
+                });
+            }
+        }
+        if let Some(set) = &self.0.o.set_node_slots {
+            let results = at_the_same_time(&told, |(_, id, slots)| set(id, slots));
+            for ((idx, ..), _) in told.iter().zip(results).filter(|(_, r)| r.is_err()) {
+                for &i in idx.iter() {
+                    if let Some(s) = found[i].device["slots"].as_i64().filter(|s| *s > 0) {
+                        found[i].own = found[i].own.min(s);
+                    }
+                }
+            }
+        }
+        for idx in by_node.values() {
             let ahead = share_ahead(&idx.iter().map(|&i| found[i].own.max(0) as usize).collect::<Vec<_>>());
             for (n, &i) in idx.iter().enumerate() {
                 found[i].ahead = ahead[n];

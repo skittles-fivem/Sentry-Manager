@@ -451,6 +451,22 @@ fn a_node_that_is_there_converts_the_clips_of_one_that_is_away() {
     }
 }
 
+/// A job tells its nodes how many clips at once all at the same time, and knows which did not take it.
+#[test]
+fn many_nodes_are_told_their_number_at_the_same_time() {
+    let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let list: Vec<usize> = (0..60).collect();
+    let results = super::lanes::at_the_same_time(&list, |n| {
+        most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(50));
+        now.fetch_sub(1, Ordering::SeqCst);
+        if n % 7 == 0 { Err(n.to_string()) } else { Ok(()) }
+    });
+    assert!(most.load(Ordering::SeqCst) >= 8, "{most:?} at once");
+    let failed: Vec<String> = results.into_iter().filter_map(Result::err).collect();
+    assert_eq!(failed, ["0", "7", "14", "21", "28", "35", "42", "49", "56"], "each result is its own node's");
+}
+
 /// A node whose GPU cannot encode the codec now, and what its CPU would use ("" for an older node).
 fn node_without_gpu(cpu: &str) -> Value {
     let mut d = node_device(8);
