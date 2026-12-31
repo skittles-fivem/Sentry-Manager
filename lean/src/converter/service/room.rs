@@ -112,21 +112,29 @@ impl Space {
 
 // ---- threads
 
+/// The memory of a clip in hand, most of them waiting at a node: its threads, what is known of it
+/// and its packed timeline. Measured with a front camera's minutes: 0.61 MB for each of 1,472 and of
+/// 2,944 clips (0.27 without telemetry).
+const CLIP_BYTES: u64 = 700 * 1024;
+
 /// The workers this process can have at once. Each has a clip in hand, and with it two threads (its
 /// own and its encode's) of four memory mappings each: a stack and a small one for signals, both with
 /// a guard page. Past the kernel's limit of mappings (65,530 unless the host raised it) a thread that
 /// starts ends the whole server, so a quarter of them is left for everything else. The container's
 /// limit of threads, where it has one, counts as well. With the usual limit that is 5,957: about 256
-/// nodes with 8 clips at once and 15 waiting there each.
+/// nodes with 8 clips at once and 15 waiting there each. And all clips in hand have at most half of
+/// the memory there is.
 pub fn most_workers() -> usize {
     let read = |f: &str| std::fs::read_to_string(f).ok().and_then(|t| t.trim().parse::<usize>().ok());
     let mappings = read("/proc/sys/vm/max_map_count").unwrap_or(65_530);
     let threads = ["/sys/fs/cgroup/pids.max", "/sys/fs/cgroup/pids/pids.max"].iter().find_map(|f| read(f));
-    workers_for(mappings, threads)
+    workers_for(mappings, threads, cpu_gate::read_host().memory())
 }
 
-fn workers_for(mappings: usize, threads: Option<usize>) -> usize {
-    (mappings / 11).min(threads.map_or(usize::MAX, |n| n / 3)).max(super::super::contracts::CONCURRENCY_MAX as usize)
+/// `memory`: 0 when it is not known.
+fn workers_for(mappings: usize, threads: Option<usize>, memory: u64) -> usize {
+    let fit = if memory == 0 { usize::MAX } else { (memory / 2 / CLIP_BYTES) as usize };
+    (mappings / 11).min(threads.map_or(usize::MAX, |n| n / 3)).min(fit).max(super::super::contracts::CONCURRENCY_MAX as usize)
 }
 
 /// How many workers a lane may have so that lanes with these limits take `budget` together: the lanes
@@ -270,8 +278,10 @@ mod tests {
     #[test]
     fn workers_stay_within_the_systems_threads_and_are_shared_evenly() {
         // 256 nodes with 8 at once and 15 waiting each fit the usual limit
-        assert!(workers_for(65_530, None) >= 256 * 23);
-        assert_eq!((workers_for(65_530, Some(2048)), workers_for(65_530, Some(100)), workers_for(262_144, None)), (682, 64, 23_831));
+        assert!(workers_for(65_530, None, 8192 * MB) >= 5857);
+        assert_eq!((workers_for(65_530, Some(2048), 0), workers_for(65_530, Some(100), 0), workers_for(262_144, None, 0)), (682, 64, 23_831));
+        // and the memory: 4 GB take about 128 nodes, and the most one device does is always there
+        assert_eq!([4096, 1024, 64].map(|mb| workers_for(65_530, None, mb * MB)), [2995, 748, 64]);
         let share = |limits: &[usize], budget| fair_share(|| limits.iter().copied(), budget);
         assert_eq!(share(&[23; 128], 5957), 23);
         assert_eq!(share(&[23; 1024], 5957), 5);

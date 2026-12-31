@@ -12,6 +12,7 @@
 //! REAL_CHECKS=1: ffprobe, the telemetry, the verifier and the picture check are the real ones
 //! (without it the check of a result is lanes_tests' FakeTools; reading, hashing, the job file and
 //! the save are real either way).
+//! TELEMETRY=1: each clip has the telemetry of a minute of a front camera in memory while it is in hand.
 //! TRUSTED=1: the nodes are marked trusted (no picture check). CLIP_FILE=file.mp4: that clip for all.
 //! TRANSPORT_ONLY=1: no job at all, only `Nodes::encode` for as many clips as a job would have in
 //! hand (the uploads, polls and downloads): what that part can do alone.
@@ -384,6 +385,10 @@ impl Tools for SimTools {
     }
     fn read_timeline(&self, s: &str, c: &AtomicBool) -> CResult<Timeline> {
         std::fs::read(s)?;
+        if env("TELEMETRY", 0) == 1 {
+            static MINUTE: OnceLock<Timeline> = OnceLock::new();
+            return Ok(MINUTE.get_or_init(|| crate::converter::timeline::tests::with_telemetry(2160)).clone());
+        }
         self.0.read_timeline(s, c)
     }
     fn write_telemetry(&self, codec: &str, p: &str, t: &Timeline, c: &AtomicBool) -> CResult<()> {

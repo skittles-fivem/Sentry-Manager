@@ -545,7 +545,7 @@ pub fn map_to_output(src: &Timeline, outputs: &[OutputSample]) -> CResult<Vec<Ma
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     fn rec(n: u8) -> SeiRecord {
@@ -573,19 +573,22 @@ mod tests {
             other_tracks: false,
         }
     }
-    #[test]
-    fn a_packed_timeline_is_the_same_again_and_much_smaller() {
+    /// A front camera's `n` pictures: a record with each, two or none with some.
+    pub fn with_telemetry(n: i64) -> Timeline {
         use super::super::tesla_sei::build_sei;
         let sei = |n: u32| {
             let payload: Vec<u8> = (0..140u32).map(|k| (n.wrapping_mul(2_654_435_761).rotate_left(k % 32) >> 7) as u8).collect();
             let nal = build_sei(&payload);
             SeiRecord { fingerprint: fingerprint(&timeline_tesla_payload(&nal).unwrap()), nal }
         };
-        // a minute of front camera: a record with each picture, two or none with some
-        let made = |n: i64| timeline((0..n).map(|i| {
+        timeline((0..n).map(|i| {
             let k = i as u32;
             (i * 27_777, if i == n - 1 { 0 } else { 27_777 }, match i % 50 { 7 => vec![], 9 => vec![sei(k), sei(k + 9999)], _ => vec![sei(k)] })
-        }).collect());
+        }).collect())
+    }
+    #[test]
+    fn a_packed_timeline_is_the_same_again_and_much_smaller() {
+        let made = with_telemetry;
         let same = |a: &Timeline, b: &Timeline| assert_eq!(format!("{a:?}"), format!("{b:?}"));
         let mut t = made(2160);
         t.undecodable.zero_length = vec![4];
