@@ -210,7 +210,7 @@ async function overview(ctx) {
       ${snap.state === 'paused_network' ? `<div class="note note-warn">${icon('network')}<span>The footage share dropped off the network. Converting carries on by itself once it’s back.</span></div>` : ''}
       ${snap.cleanupPendingCount ? `<div class="note note-warn">${icon('info')}<span>${plural(snap.cleanupPendingCount, 'file')} still need a cleanup step. They are safe; the space comes back once it’s done.</span></div>` : ''}
       ${backupCleanupHtml(snap.backupCleanup, esc, 'note note-info backup-cleanup')}
-      <div id="job-lanes"></div><div id="job-servers"></div>
+      <div id="job-lanes" hidden></div><div id="job-servers" hidden></div>
       <div class="row">
         ${active ? (paused ? `<button class="btn btn-primary" type="button" data-cmd="resume">${icon('play')} Resume</button>` : `<button class="btn btn-primary" type="button" data-cmd="pause">${icon('pause')} Pause</button>`)
           + `<button class="btn" type="button" data-cmd="cancel">${icon('close')} Stop</button>${c.failed ? `<button class="btn" type="button" data-cmd="retryFailed">${icon('refresh')} Try the failed clips again now</button>` : ''}`
@@ -387,11 +387,13 @@ async function overview(ctx) {
     const [box, list] = ['#job-lanes', '#job-servers'].map((id) => slot.querySelector(id));
     if (!box) return;
     const html = snap && ACTIVE.has(snap.state) ? liveParallel(snap) : '';
-    if (had && html === lanesHtml) box.replaceWith(had); else box.innerHTML = html;
+    if (had && html === lanesHtml) box.replaceWith(had);
+    else { box.innerHTML = html; box.hidden = !html; }
     lanesHtml = html;
     // many helpers: a line for each, with what it converts now
     if (html && manyAtWork(encoder)) {
       if (servers) list.replaceWith(servers);
+      (servers || list).hidden = false;
       drawServers(servers || list, serversAtWork(encoder, { lanes: snap.config?.lanes, devices: info.answer?.devices, power: power?.stats }), { key: 'dl:servers', noun: HELPERS, classes: { input: 'input', btn: 'btn btn-sm' } });
     }
     if (typing?.isConnected) typing.focus({ preventScroll: true });
