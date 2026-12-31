@@ -283,11 +283,13 @@ pub struct HarnessOptions {
     /// the server's CPUs and memory, and the free bytes of its temp disk (None: enough of each)
     pub host: Option<super::cpu_gate::Host>,
     pub temp_free: Option<u64>,
+    /// the workers all jobs may have at once (None: this machine's)
+    pub most_workers: Option<usize>,
 }
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, untested: None, away: Default::default(), free_space: None, clip_limit: None, known_codecs: None, header_takes: Duration::ZERO, footage_list: None, protection: None, outcome: None, broken_encodes: false, hooks: None, host: None, temp_free: None }
+        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, untested: None, away: Default::default(), free_space: None, clip_limit: None, known_codecs: None, header_takes: Duration::ZERO, footage_list: None, protection: None, outcome: None, broken_encodes: false, hooks: None, host: None, temp_free: None, most_workers: None }
     }
 }
 
@@ -344,7 +346,7 @@ impl Harness {
             ro.replacement_free_space = Some(Box::new(move |_| Ok(free)));
         }
         let (away, removed, untested, clip_limit, gone) = (o.nodes_away.clone(), o.nodes_removed.clone(), o.untested.clone(), o.clip_limit, o.away.clone());
-        let (host, temp_free) = (o.host.clone(), o.temp_free);
+        let (host, temp_free, most_workers) = (o.host.clone(), o.temp_free, o.most_workers);
         ro.tune = Some(Box::new(move |so| {
             if let Some(n) = nodes {
                 let n2 = n.clone();
@@ -381,6 +383,7 @@ impl Harness {
             if let Some(free) = temp_free {
                 so.temp_free = Arc::new(move |_| Ok(free));
             }
+            so.most_workers = most_workers.unwrap_or(so.most_workers);
         }));
         let conv = Converter::open(ro).unwrap();
         let _ = tools2.registry.set(conv.registry.clone());

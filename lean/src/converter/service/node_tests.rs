@@ -562,6 +562,40 @@ fn the_clips_a_restarted_node_forgot_are_converted_by_the_nodes_again() {
     }
 }
 
+/// Twenty nodes of which two are off: their places look for work again and again, and none of them
+/// starts the other nodes' workers a second time (each start did, for a moment, until the system had
+/// no room for another thread and the server ended). With fewer workers than the lanes ask for, each
+/// lane has as many as the others.
+#[test]
+fn a_fleet_with_nodes_that_are_off_starts_each_worker_once() {
+    if !ffmpeg_on() {
+        return;
+    }
+    let id_of = |n: usize| format!("node:{n:012}");
+    let devices: Vec<Value> = (0..20).map(|n| { let mut d = node_device(8); d["id"] = json!(id_of(n)); d }).chain([uhd(), cpu()]).collect();
+    let lanes: Value = (0..20).map(|n| json!({ "device": id_of(n), "concurrency": 8 })).collect();
+    for (most, each) in [(None, 23), (Some(100), 5)] {
+        let node = Arc::new(FakeNode::default());
+        node.trusted.store(true, Ordering::SeqCst);
+        node.hold.store(true, Ordering::SeqCst);
+        let nodes: Arc<dyn NodeLanes> = Arc::new(node.clone());
+        let h = Harness::new(HarnessOptions { clips: 500, devices: devices.clone(), hold: false, verify_ok: true, nodes: Some(nodes), away: Arc::new(Mutex::new(vec![id_of(3), id_of(11)])), most_workers: most, ..Default::default() });
+        let id = h.service().start(&h.config(json!({ "lanes": lanes }))).unwrap();
+        assert!(until(|| node.running.load(Ordering::SeqCst) == 18 * each), "{}", node.running.load(Ordering::SeqCst));
+        std::thread::sleep(Duration::from_millis(300));
+        let rt = h.service().0.jobs.lock().unwrap()[&id].clone();
+        assert_eq!((rt.lock().live_workers, h.service().0.workers.load(Ordering::SeqCst)), (20 * each, 20 * each));
+        // (each worker there ever was, but for the one waited for)
+        assert!(rt.lock().workers.len() <= 20 * each, "{} workers were started", rt.lock().workers.len());
+        let sent = node.sent.lock().unwrap().iter().fold(std::collections::HashMap::<String, usize>::new(), |mut m, s| { *m.entry(s.device.clone()).or_default() += 1; m });
+        assert!(sent.len() == 18 && sent.values().all(|n| *n == each), "{sent:?}");
+        node.release.store(true, Ordering::SeqCst);
+        let job = h.finish_job(&id);
+        assert!(states(&job).iter().all(|s| s == "completed:converted"));
+        assert!(until(|| h.service().0.workers.load(Ordering::SeqCst) == 0), "all counted back");
+    }
+}
+
 /// A job tells its nodes how many clips at once all at the same time, and knows which did not take it.
 #[test]
 fn many_nodes_are_told_their_number_at_the_same_time() {

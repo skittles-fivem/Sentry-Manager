@@ -602,6 +602,8 @@ pub struct Options {
     pub read_host: Arc<dyn Fn() -> cpu_gate::Host + Send + Sync>,
     /// the free bytes of the temp disk (tests: a fake)
     pub temp_free: Arc<dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync>,
+    /// the workers all jobs have at once, at most (each has a thread, and one more while it encodes)
+    pub most_workers: usize,
     /// tests: called when a finished job's runtime is about to leave the map (forget_finished)
     #[cfg(test)]
     pub before_forget: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -641,6 +643,7 @@ impl Options {
             oom_kills: Arc::new(cpu_gate::oom_kills),
             read_host: Arc::new(cpu_gate::read_host),
             temp_free: Arc::new(staging::statvfs_free),
+            most_workers: room::most_workers(),
             #[cfg(test)]
             before_forget: None,
         }
@@ -1028,6 +1031,8 @@ pub struct Inner {
     /// the temp disk's room promised to the clips in hand, and the checks of the nodes' encodes, over every job
     pub space: Arc<room::Space>,
     pub checks: Arc<room::Checks>,
+    /// the workers of every job (Options::most_workers)
+    pub workers: std::sync::atomic::AtomicUsize,
     /// clips a node gave back, encoded here at once (NODE_FALLBACK_AT_ONCE, every job)
     pub fallbacks: Arc<(Mutex<usize>, Condvar)>,
     /// decode tiers that failed while a slower one worked, per GPU and encoder (encodeDecodeBroken)
@@ -1077,6 +1082,7 @@ impl Service {
             space: room::Space::new(feed.clone()),
             feed,
             checks: Default::default(),
+            workers: Default::default(),
             fallbacks: Arc::new((Mutex::new(0), Condvar::new())),
             decode_broken: Default::default(),
             verify_fallbacks: Mutex::new(HashMap::new()),

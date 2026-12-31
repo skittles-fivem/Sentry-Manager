@@ -1,7 +1,7 @@
 //! What every clip in hand takes a share of, of which a job on many nodes has thousands at once: the
 //! temp disk (`Space`), and this server's memory and CPUs for checking what the nodes send back
 //! (`Checks`). Both are counted for the whole service, over all jobs, and given back when their guard
-//! is dropped, whichever way the clip ends.
+//! is dropped, whichever way the clip ends. And the threads this process can have (`most_workers`).
 
 use super::*;
 
@@ -108,6 +108,32 @@ impl Space {
         s.clips += 1;
         Ok(Fits::Yes(how, Hold { of: self.clone(), size, copy: AtomicU64::new(copy), encode: AtomicU64::new(size) }))
     }
+}
+
+// ---- threads
+
+/// The workers this process can have at once. Each has a clip in hand, and with it two threads (its
+/// own and its encode's) of four memory mappings each: a stack and a small one for signals, both with
+/// a guard page. Past the kernel's limit of mappings (65,530 unless the host raised it) a thread that
+/// starts ends the whole server, so a quarter of them is left for everything else. The container's
+/// limit of threads, where it has one, counts as well. With the usual limit that is 5,957: about 256
+/// nodes with 8 clips at once and 15 waiting there each.
+pub fn most_workers() -> usize {
+    let read = |f: &str| std::fs::read_to_string(f).ok().and_then(|t| t.trim().parse::<usize>().ok());
+    let mappings = read("/proc/sys/vm/max_map_count").unwrap_or(65_530);
+    let threads = ["/sys/fs/cgroup/pids.max", "/sys/fs/cgroup/pids/pids.max"].iter().find_map(|f| read(f));
+    workers_for(mappings, threads)
+}
+
+fn workers_for(mappings: usize, threads: Option<usize>) -> usize {
+    (mappings / 11).min(threads.map_or(usize::MAX, |n| n / 3)).max(super::super::contracts::CONCURRENCY_MAX as usize)
+}
+
+/// How many workers a lane may have so that lanes with these limits take `budget` together: the lanes
+/// with more give up theirs, down to one each.
+pub fn fair_share<I: Iterator<Item = usize>>(limits: impl Fn() -> I, budget: usize) -> usize {
+    let most = limits().max().unwrap_or(0);
+    (2..=most).rev().find(|t| limits().map(|n| n.min(*t)).sum::<usize>() <= budget).unwrap_or(1)
 }
 
 // ---- checks
@@ -239,6 +265,18 @@ mod tests {
 
     fn space() -> Arc<Space> {
         Space::new(Default::default())
+    }
+
+    #[test]
+    fn workers_stay_within_the_systems_threads_and_are_shared_evenly() {
+        // 256 nodes with 8 at once and 15 waiting each fit the usual limit
+        assert!(workers_for(65_530, None) >= 256 * 23);
+        assert_eq!((workers_for(65_530, Some(2048)), workers_for(65_530, Some(100)), workers_for(262_144, None)), (682, 64, 23_831));
+        let share = |limits: &[usize], budget| fair_share(|| limits.iter().copied(), budget);
+        assert_eq!(share(&[23; 128], 5957), 23);
+        assert_eq!(share(&[23; 1024], 5957), 5);
+        assert_eq!(share(&[2, 23, 23, 0], 22), 10, "the small lane keeps its own");
+        assert_eq!((share(&[8; 10], 3), share(&[], 3)), (1, 1), "never none");
     }
 
     fn share() -> staging::Classification {

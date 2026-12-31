@@ -488,14 +488,18 @@ fetched again before its encode is given up. A clip of which nothing arrives for
 15 seconds does not count against the other nodes, and the clips on their way to
 or from a node that is found to be gone are ended at once.
 
-Two things of this server set how many clips of a large fleet can be in hand at
-once. The disk its temp folder is on: each clip has its room there from before
+Three things of this server set how many clips of a large fleet can be in hand
+at once. The disk its temp folder is on: each clip has its room there from before
 it is read until it is saved, a clip that does not fit waits for the others, and
 256 MB always stay free for the database and the job file on the same disk. And
 its processor and memory: everything a node sends back is checked here, a few
 clips at a time (half as many as there are processor threads, at least two, and
 fewer with little memory). Clips encoded on this server itself are not held back
 by this.
+And the threads its system allows it: with the usual limits about 6,000 clips in
+hand, which is 8 at once and 15 waiting on each of 256 nodes. With more nodes
+each gets fewer clips ahead. Two system limits count: `vm.max_map_count` of the
+host (65,530 on most) and the container's limit of threads (`pids`), if set.
 
 A server with more than 32 paired nodes allows itself more pools of memory, so its
 many threads do not wait for each other. It decides that as it starts: after

@@ -987,61 +987,92 @@ impl Service {
 
     // ---- workers
 
-    /// startMissingWorkers(runtime): the workers each lane is missing
+    /// startMissingWorkers(runtime): the workers each lane is missing. They are counted in the moment
+    /// they are found missing: many may look at once (each clip place of a node that is away does),
+    /// and each would start all of them.
     pub fn start_missing_workers(&self, rt: &Arc<Runtime>) {
-        let missing: Vec<(Option<lanes::Lane>, usize)> = {
-            let s = rt.lock();
+        let missing = {
+            let mut s = rt.lock();
             let running = s.running && (!s.queue_closed || !s.queue.is_empty());
             if !running || !s.consuming || s.cancel_requested || s.stop_requested {
                 return;
             }
-            let list: Vec<Option<lanes::Lane>> = match &s.lane_plan {
-                Some(p) if !p.fallback => p.devices.iter().map(|(id, d)| Some(lanes::Lane { id: id.clone(), device: d.clone() })).collect(),
-                _ => vec![None],
+            // (with every clip found, no lane needs more new ones than there are clips waiting: one clip
+            // that came back from a node does not start a worker for each place of a fleet)
+            let useful = if s.queue_closed { s.queue.len() } else { usize::MAX };
+            let most = self.most_on_a_lane(&s);
+            let lack = |s: &RtState, id: &Option<String>| s.lane_limit(id).min(most).saturating_sub(s.device_active(id)).min(useful);
+            let missing: Vec<(Option<lanes::Lane>, usize)> = match &s.lane_plan {
+                Some(p) if !p.fallback => p.devices.iter().filter_map(|(id, d)| {
+                    let n = lack(&s, &Some(id.clone()));
+                    (n > 0).then(|| (Some(lanes::Lane { id: id.clone(), device: d.clone() }), n))
+                }).collect(),
+                _ => vec![(None, lack(&s, &None))],
             };
-            list.into_iter()
-                .map(|l| {
-                    let id = l.as_ref().map(|l| l.id.clone());
-                    let n = s.lane_limit(&id).saturating_sub(s.device_active(&id));
-                    (l, n)
-                })
-                .collect()
+            self.count_workers(&mut s, &missing);
+            missing
         };
-        for (lane, n) in missing {
-            for _ in 0..n {
-                if !self.add_worker(rt, lane.clone()) {
-                    return;
-                }
-            }
+        self.add_workers(rt, missing);
+    }
+
+    /// The workers each lane may have now, so that all jobs together stay within what this process
+    /// can have (room::most_workers): with more, every lane gives up as many as the others.
+    fn most_on_a_lane(&self, s: &RtState) -> usize {
+        let others = self.0.workers.load(Ordering::SeqCst).saturating_sub(s.live_workers);
+        let budget = self.0.o.most_workers.saturating_sub(others);
+        match &s.lane_plan {
+            Some(p) if !p.fallback => room::fair_share(|| p.limits.values().copied(), budget),
+            _ => budget.max(1),
         }
     }
 
-    /// One more worker; false: the system has no thread for it (the ones there are go on without it).
-    fn add_worker(&self, rt: &Arc<Runtime>, lane: Option<lanes::Lane>) -> bool {
-        let lane_id = lane.as_ref().map(|l| l.id.clone());
-        let me = self.clone();
-        let rt2 = rt.clone();
-        {
-            let mut s = rt.lock();
-            s.live_workers += 1;
-            s.lane_counter(&lane_id).0 += 1;
+    /// Workers about to start, as live ones.
+    fn count_workers(&self, s: &mut RtState, starting: &[(Option<lanes::Lane>, usize)]) {
+        for (lane, n) in starting.iter().filter(|(_, n)| *n > 0) {
+            s.live_workers += n;
+            s.lane_counter(&lane.as_ref().map(|l| l.id.clone())).0 += n;
+            self.0.workers.fetch_add(*n, Ordering::SeqCst);
         }
-        match std::thread::Builder::new().spawn(move || me.work(&rt2, lane)) {
-            Ok(h) => {
-                rt.lock().workers.push(h);
-                true
-            }
-            Err(e) => {
-                super::super::say::warn_each("no-worker", format!("[CONVERTER] No thread for another clip at once: {e}"));
-                {
-                    let mut s = rt.lock();
-                    s.live_workers -= 1;
-                    s.lane_counter(&lane_id).0 -= 1;
+    }
+
+    /// Starts workers that are counted already, and says how many; the system may have no thread for
+    /// more of them (the ones there are go on without those).
+    fn add_workers(&self, rt: &Arc<Runtime>, wanted: Vec<(Option<lanes::Lane>, usize)>) -> usize {
+        let (mut started, mut left) = (0, vec![]);
+        for (lane, n) in wanted {
+            let mut lacking = n;
+            while lacking > 0 && left.is_empty() {
+                let (me, rt2, lane2) = (self.clone(), rt.clone(), lane.clone());
+                match std::thread::Builder::new().spawn(move || me.work(&rt2, lane2)) {
+                    Ok(h) => {
+                        rt.lock().workers.push(h);
+                        started += 1;
+                        lacking -= 1;
+                    }
+                    Err(e) => {
+                        super::super::say::warn_each("no-worker", format!("[CONVERTER] No thread for another clip at once: {e}"));
+                        break;
+                    }
                 }
-                rt.cv.notify_all();
-                false
+            }
+            if lacking > 0 {
+                left.push((lane.map(|l| l.id), lacking));
             }
         }
+        if !left.is_empty() {
+            {
+                let mut s = rt.lock();
+                for (id, n) in &left {
+                    s.live_workers -= n;
+                    self.0.workers.fetch_sub(*n, Ordering::SeqCst);
+                    s.lane_counter(id).0 -= n;
+                }
+            }
+            rt.cv.notify_all();
+            // (the others may all be paused already, and waited for these)
+            let _ = self.persist_pause_when_parked(rt);
+        }
+        started
     }
 
     /// work(runtime, lane): one worker (its live counts already taken)
@@ -1171,6 +1202,7 @@ impl Service {
         {
             let mut s = rt.lock();
             s.live_workers -= 1;
+            self.0.workers.fetch_sub(1, Ordering::SeqCst);
             let c = s.lane_counter(&lane_id);
             c.0 -= 1;
             if retired {
@@ -1205,17 +1237,18 @@ impl Service {
             let mut s = rt.lock();
             s.lane_plan = plan.clone();
             s.consuming = true;
-            match &plan {
-                Some(p) if !p.fallback => p.devices.iter().map(|(id, d)| (Some(lanes::Lane { id: id.clone(), device: d.clone() }), p.limits.get(id).copied().unwrap_or(0))).collect(),
-                _ => vec![(None, s.concurrency())],
-            }
+            let most = self.most_on_a_lane(&s);
+            let start = match &plan {
+                Some(p) if !p.fallback => p.devices.iter().map(|(id, d)| (Some(lanes::Lane { id: id.clone(), device: d.clone() }), p.limits.get(id).copied().unwrap_or(0).min(most))).collect(),
+                _ => vec![(None, s.concurrency().min(most))],
+            };
+            // (counted before the first one runs: see start_missing_workers)
+            self.count_workers(&mut s, &start);
+            start
         };
         let mut first_err = None;
-        let (mut wanted, mut started) = (0, 0);
-        for (lane, n) in start {
-            wanted += n;
-            started += (0..n).take_while(|_| self.add_worker(rt, lane.clone())).count();
-        }
+        let wanted: usize = start.iter().map(|(_, n)| n).sum();
+        let started = self.add_workers(rt, start);
         if wanted > 0 && started == 0 {
             // (none of its clips is converted: that is no job completed)
             first_err = Some(service_error("NO_THREADS"));
