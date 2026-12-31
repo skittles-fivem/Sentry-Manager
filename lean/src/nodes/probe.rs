@@ -1,6 +1,5 @@
-//! What the load simulator (`scale_tests`) measures with: the time spent per stage, and the caps
-//! looked past, so more nodes and clips at once can be measured than the app allows. Outside the
-//! tests there is nothing here: a mark holds nothing, and a cap is the cap.
+//! What the load simulator (`scale_tests`) measures with: the time spent per stage. Outside the
+//! tests there is nothing here: a mark holds nothing.
 
 /// The moment a stage began.
 pub struct Mark(#[cfg(test)] std::time::Instant);
@@ -22,16 +21,6 @@ impl Mark {
     }
 }
 
-/// `n`, a cap of the app's
-#[inline(always)]
-pub fn cap(n: i64) -> i64 {
-    #[cfg(test)]
-    if on::NO_CAPS.load(std::sync::atomic::Ordering::Relaxed) {
-        return 1_000_000;
-    }
-    n
-}
-
 #[cfg(test)]
 pub mod on {
     use std::collections::BTreeMap;
@@ -40,7 +29,6 @@ pub mod on {
     use std::time::Instant;
 
     static ON: AtomicBool = AtomicBool::new(false);
-    pub static NO_CAPS: AtomicBool = AtomicBool::new(false);
     /// per stage: how many, and their total and longest time in microseconds
     static STAGES: Mutex<BTreeMap<&'static str, (u64, u64, u64)>> = Mutex::new(BTreeMap::new());
 

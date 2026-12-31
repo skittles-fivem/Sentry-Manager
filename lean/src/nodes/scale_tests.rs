@@ -16,8 +16,11 @@
 //! TRANSPORT_ONLY=1: no job at all, only `Nodes::encode` for as many clips as a job would have in
 //! hand (the uploads, polls and downloads): what that part can do alone.
 //! OLD_NODES=1: the nodes do not know the request for all of a main's clips.
-//! POLL_MS: how often a clip's state is asked of its node. The app's caps on nodes, lanes and clips at
-//! once are looked past (nodes/probe.rs); its other limits are as they are.
+//! POLL_MS: how often a clip's state is asked of its node.
+//! VANISH=10 VANISH_AT=15: that many of the nodes, spread over them, are gone 15 s after the job began
+//! (0: before it begins) and do not come back. VANISH_HOW=dead: their connections are refused, as when
+//! the program has ended; without it they take connections and never answer, as a machine that hangs.
+//! The app's limits are as they are.
 
 use super::ctx::NodesCtx;
 use super::main_side::Nodes;
@@ -257,10 +260,10 @@ fn nodes_process() {
     let dir = PathBuf::from(dir);
     let encode = Duration::from_millis(env("ENCODE_MS", 5000));
     let (cert, key) = (std::fs::read(dir.join("tls/server.crt")).unwrap(), std::fs::read(dir.join("tls/server.key")).unwrap());
-    let nodes: Vec<Arc<SimNode>> = (0..env("NODES", 1)).map(|_| Arc::new(SimNode(Mutex::new(SimState { slots: 2, ..Default::default() })))).collect();
+    let nodes: Vec<Arc<SimNode>> = (0..env("SIM_NODES", 1)).map(|_| Arc::new(SimNode(Mutex::new(SimState { slots: 2, ..Default::default() })))).collect();
     let mut servers: Vec<Server> = vec![];
     let mut at = vec![];
-    for (i, n) in nodes.iter().enumerate() {
+    for (i, n) in nodes.iter().enumerate().map(|(i, n)| (i + env("SIM_FIRST", 0) as usize, n)) {
         let (n, name, result) = (n.clone(), format!("node-{}", i + 1), dir.join("result.mp4"));
         let ip = format!("127.0.{}.{}", 1 + i / 250, 1 + i % 250);
         let handler: Handler = Arc::new(move |r| n.handle(r, &name, encode, &result));
@@ -307,6 +310,20 @@ struct NodesProcess {
     dir: PathBuf,
 }
 impl NodesProcess {
+    /// A process with `count` nodes, the first of them named by `first`; its files are in `dir`.
+    fn start(dir: &Path, first: usize, count: usize) -> NodesProcess {
+        let child = Command::new(std::env::current_exe().unwrap()).args(["nodes::scale_tests::nodes_process", "--ignored", "--exact", "--nocapture"])
+            .env("SIM_DIR", dir).env("SIM_FIRST", first.to_string()).env("SIM_NODES", count.to_string())
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::inherit()).spawn().unwrap();
+        NodesProcess { child, dir: dir.to_path_buf() }
+    }
+    fn addresses(&self) -> Vec<Value> {
+        read_when_there(&self.dir.join("nodes.json")).as_array().unwrap().clone()
+    }
+    /// All its nodes are gone: they answer nothing any more, or (`dead`) refuse connections.
+    fn vanish(&self, dead: bool) {
+        unsafe { libc::kill(self.child.id() as i32, if dead { libc::SIGKILL } else { libc::SIGSTOP }) };
+    }
     fn stats(&mut self) -> Value {
         let f = self.dir.join("stats.json");
         let _ = std::fs::remove_file(&f);
@@ -468,7 +485,6 @@ fn transport_only(dir: &Path, nodes: &Nodes, process: &mut NodesProcess, count: 
 fn fleet() {
     let (count, at_once, clips, encode_ms, clip_bytes) = (env("NODES", 1) as usize, env("AT_ONCE", 8) as usize, env("CLIPS", 100) as usize, env("ENCODE_MS", 5000), env("CLIP_BYTES", 200_000) as usize);
     let (max_seconds, real) = (env("MAX_SECONDS", 60), env("REAL_CHECKS", 0) == 1);
-    super::probe::on::NO_CAPS.store(true, Ordering::SeqCst);
     let tmp = crate::converter::testutil::tempdir().unwrap();
     let dir = tmp.path().to_path_buf();
     super::tests::certs(&dir, "tls");
@@ -485,12 +501,23 @@ fn fleet() {
         std::fs::write(dir.join("result.mp4"), &clip[..clip.len() / 4]).unwrap();
     }
     let result_bytes = std::fs::metadata(dir.join("result.mp4")).unwrap().len();
-    let mut nodes_process = NodesProcess {
-        child: Command::new(std::env::current_exe().unwrap()).args(["nodes::scale_tests::nodes_process", "--ignored", "--exact", "--nocapture"]).env("SIM_DIR", &dir)
-            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::inherit()).spawn().unwrap(),
-        dir: dir.clone(),
-    };
-    let addresses = read_when_there(&dir.join("nodes.json"));
+    // (those that will vanish are a process of their own)
+    let gone = (env("VANISH", 0) as usize).min(count);
+    let mut nodes_process = NodesProcess::start(&dir, 0, count - gone);
+    let mut addresses = nodes_process.addresses();
+    let vanishing = (gone > 0).then(|| {
+        let d = dir.join("vanishing");
+        std::fs::create_dir_all(d.join("tls")).unwrap();
+        for f in ["tls/server.crt", "tls/server.key", "result.mp4"] {
+            std::fs::copy(dir.join(f), d.join(f)).unwrap();
+        }
+        let p = NodesProcess::start(&d, count - gone, gone);
+        for (i, a) in p.addresses().into_iter().enumerate() {
+            addresses.insert(i * count / gone, a);
+        }
+        p
+    });
+    let (vanish_at, dead) = (Duration::from_secs(env("VANISH_AT", 15)), std::env::var("VANISH_HOW").is_ok_and(|v| v == "dead"));
 
     // the clips, an hour old
     let rc = dir.join("footage/RecentClips");
@@ -508,7 +535,7 @@ fn fleet() {
     let ctx = Arc::new(SimCtx(Db::open(&dir.join("manager.db")).unwrap(), dir.clone(), Default::default()));
     let nodes = Nodes::new(ctx.clone(), Some("main-nas".into()), Some(env("POLL_MS", super::main_side::POLL_MS)));
     let t = Instant::now();
-    for a in addresses.as_array().unwrap() {
+    for a in &addresses {
         nodes.add(a, &json!(CODE)).unwrap();
     }
     let paired = t.elapsed();
@@ -563,6 +590,10 @@ fn fleet() {
     let config = json!({ "sourceRoot": dir.join("footage"), "destinationRoot": null, "codec": "h265", "profileId": "custom", "bitrateKbps": 250, "networkMode": "direct", "outputMode": "replace",
         "includedGroups": ["RecentClips", "SavedClips", "SentryClips"], "groupOrder": ["SavedClips", "SentryClips", "RecentClips"], "replacementConfirmed": true, "concurrency": at_once * count, "lanes": lanes, "verifyMode": "quick" });
 
+    let mut to_vanish = vanishing.as_ref();
+    if vanish_at.is_zero() {
+        to_vanish.take().into_iter().for_each(|p| p.vanish(dead));
+    }
     let load = || std::fs::read_to_string("/proc/loadavg").unwrap().split(' ').next().unwrap().to_string();
     let load_before = load();
     let before = nodes_process.stats();
@@ -570,6 +601,8 @@ fn fleet() {
     let (cpu0, tools0, machine0, t0) = (cpu_seconds(), cpu_of(libc::RUSAGE_CHILDREN), machine_seconds(), Instant::now());
     let id = conv.service.start(&config).unwrap();
     let (mut threads, mut rss, mut finished) = (0, 0, false);
+    // (memory mappings: the system has a limit of 65,530, and each thread's stack is one or two)
+    let mut maps = 0;
     // clips done at the end of each second
     let mut each_second = vec![0usize];
     let over = |s: &Value| ["completed", "failed", "cancelled"].contains(&s["state"].as_str().unwrap_or(""));
@@ -577,8 +610,12 @@ fn fleet() {
         std::thread::sleep(Duration::from_millis(100));
         threads = threads.max(status("Threads:"));
         rss = rss.max(status("VmRSS:"));
+        if t0.elapsed() >= vanish_at {
+            to_vanish.take().into_iter().for_each(|p| p.vanish(dead));
+        }
         while each_second.len() <= t0.elapsed().as_secs() as usize {
             each_second.push(done.load(Ordering::SeqCst));
+            maps = maps.max(std::fs::read("/proc/self/maps").map_or(0, |b| b.iter().filter(|c| **c == b'\n').count()));
         }
         if done.load(Ordering::SeqCst) >= clips || t0.elapsed().as_millis() % 1000 < 100 {
             if over(&Value::Object(conv.service.get_snap(&id).unwrap().head().clone())) {
@@ -610,6 +647,10 @@ fn fleet() {
     let from = to / 3;
     println!("  steady clips/s (s {from} to {to}): {:.1}; clips encoding on average {:.1} of {}; clips waiting at nodes {:.1}; nodes with a free place {:.1}", (each_second[to] - each_second[from]) as f64 / (to - from).max(1) as f64,
         sampled(3), count * at_once, sampled(1), sampled(2));
+    if gone > 0 {
+        println!("  {gone} nodes vanished {} s after the start ({}); what is said of nodes below, and most encoding, is of the {} others", vanish_at.as_secs(), if dead { "connections refused" } else { "no answer" }, count - gone);
+    }
+    println!("  most memory mappings {maps}");
     println!("  done each 5 s: {:?}; paired in {:.1} s; clips {clips} of {} bytes, result {result_bytes}", each_second.iter().step_by(5).collect::<Vec<_>>(), paired.as_secs_f64(), clip.len());
     println!("  a clip at its node (mean s): waited {:.2}, finished until fetched {:.2}, until deleted {:.2}; handshakes full {} resumed {}; requests {}", f(&after, "queueS"), f(&after, "untilFetchedS"), f(&after, "untilDeletedS"),
         f(&after, "full") - f(&before, "full"), f(&after, "resumed") - f(&before, "resumed"), after["requests"]);
