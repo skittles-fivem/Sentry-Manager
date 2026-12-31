@@ -330,27 +330,27 @@ fn keep_picture(thumbnails: &crate::thumbnails::Thumbnails, clip: &ReplacedClip)
     }
 }
 
-/// Which clips of a vehicle the footage list read as H.264, each only as long as the file has the
+/// The codec of each clip of a vehicle as the footage list read it, only as long as the file has the
 /// size and time it had then: an in-place conversion does not read their headers again. None when
 /// the list cannot be read.
-fn known_originals(catalog: &crate::catalog::Catalog, vehicle: &str, root: &std::path::Path) -> Option<crate::converter::service::KnownOriginal> {
+fn known_codecs(catalog: &crate::catalog::Catalog, vehicle: &str, root: &std::path::Path) -> Option<crate::converter::service::KnownCodec> {
     use std::hash::BuildHasher;
     // (the real path, as the converter finds its clips; kept as a number each, not as text: a car
     // has up to 100,000 clips and more. Two paths with one number would need the same size and
     // time as well)
     let root = std::fs::canonicalize(root).ok()?;
     let hasher = std::collections::hash_map::RandomState::new();
-    let mut known: HashMap<u64, (u64, f64)> = HashMap::new();
+    let mut known: HashMap<u64, (u64, f64, &'static str)> = HashMap::new();
     catalog
         .each_codec(vehicle, |rel, size, mtime_ms, codec| {
-            if codec == Some("h264") {
-                known.insert(hasher.hash_one(&*root.join(rel).to_string_lossy()), (size, mtime_ms));
+            if let Some(codec) = ["h264", "h265", "av1"].into_iter().find(|c| codec == Some(c)) {
+                known.insert(hasher.hash_one(&*root.join(rel).to_string_lossy()), (size, mtime_ms, codec));
             }
         })
         .ok()?;
     Some(Arc::new(move |clip: &Value| {
-        let (Some(path), Some(size), Some(mtime_ms)) = (clip["sourcePath"].as_str(), clip["sourceBytes"].as_u64(), clip["mtimeMs"].as_f64()) else { return false };
-        known.get(&hasher.hash_one(path)) == Some(&(size, mtime_ms))
+        let (Some(path), Some(size), Some(mtime_ms)) = (clip["sourcePath"].as_str(), clip["sourceBytes"].as_u64(), clip["mtimeMs"].as_f64()) else { return None };
+        known.get(&hasher.hash_one(path)).filter(|k| (k.0, k.1) == (size, mtime_ms)).map(|k| k.2)
     }))
 }
 
@@ -1052,12 +1052,12 @@ pub fn spawn(srv: &Arc<Server>) {
                 o.hold_discovered = Some(Arc::new(move |_config: &Value, discovered: &Value| {
                     w.upgrade().is_some_and(|srv| super::arrival::holds(&srv, discovered["sourcePath"].as_str().unwrap_or("")))
                 }));
-                // clips whose codec the footage list has already
+                // the codecs the footage list has already
                 let w = Arc::downgrade(&s);
-                o.known_originals = Some(Arc::new(move |config: &Value| {
+                o.known_codecs = Some(Arc::new(move |config: &Value| {
                     let srv = w.upgrade()?;
                     let v = vehicle_of(&srv, config["sourceRoot"].as_str()?)?;
-                    known_originals(&srv.app().catalog, &v.id, &v.root)
+                    known_codecs(&srv.app().catalog, &v.id, &v.root)
                 }));
                 // a helper server being benchmarked: no automatic conversion starts or resumes meanwhile
                 let w = Arc::downgrade(&s);
@@ -1274,21 +1274,21 @@ mod replaced_tests {
     }
 
     #[test]
-    fn a_clip_is_a_known_original_only_as_the_footage_list_read_it() {
+    fn a_clips_codec_is_known_only_as_the_footage_list_read_it() {
         let d = crate::converter::testutil::tempdir().unwrap();
         let root = std::fs::canonicalize(d.path()).unwrap();
         let cat = crate::catalog::Catalog::open(&root.join("catalog.sqlite")).unwrap();
         let row = |rel: &str, codec: Option<&str>| (rel.to_string(), 10u64, 1.5f64, codec.map(String::from));
         cat.update_codecs("v1", &[row("TeslaCam/a.mp4", Some("h264")), row("TeslaCam/b.mp4", Some("h265")), row("TeslaCam/c.mp4", None)], &[]).unwrap();
-        let known = known_originals(&cat, "v1", &root).unwrap();
+        let known = known_codecs(&cat, "v1", &root).unwrap();
         // (the job's folder may be one below the vehicle's: the clip's whole path counts)
         let clip = |rel: &str, size: u64, mtime: f64| known(&json!({ "sourcePath": root.join(rel), "sourceBytes": size, "mtimeMs": mtime }));
-        assert!(clip("TeslaCam/a.mp4", 10, 1.5));
-        assert!(!clip("TeslaCam/a.mp4", 11, 1.5) && !clip("TeslaCam/a.mp4", 10, 2.0), "changed since");
-        assert!(!clip("TeslaCam/b.mp4", 10, 1.5) && !clip("TeslaCam/c.mp4", 10, 1.5) && !clip("TeslaCam/d.mp4", 10, 1.5));
-        assert!(known_originals(&cat, "v1", &root.join("gone")).is_none(), "every header is read then");
+        assert_eq!((clip("TeslaCam/a.mp4", 10, 1.5), clip("TeslaCam/b.mp4", 10, 1.5)), (Some("h264"), Some("h265")));
+        assert_eq!((clip("TeslaCam/a.mp4", 11, 1.5), clip("TeslaCam/b.mp4", 10, 2.0)), (None, None), "changed since");
+        assert_eq!((clip("TeslaCam/c.mp4", 10, 1.5), clip("TeslaCam/d.mp4", 10, 1.5)), (None, None));
+        assert!(known_codecs(&cat, "v1", &root.join("gone")).is_none(), "every header is read then");
         rusqlite::Connection::open(root.join("catalog.sqlite")).unwrap().execute("DROP TABLE clip_codecs", []).unwrap();
-        assert!(known_originals(&cat, "v1", &root).is_none());
+        assert!(known_codecs(&cat, "v1", &root).is_none());
     }
 }
 

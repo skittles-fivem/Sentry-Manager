@@ -13,6 +13,7 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 ### Improved
 
 - Conversions with nodes are much faster on a server with hard disks. Each step of each clip waited for its own write to the disk, one after another for the whole job, so the more clips were under way, the longer the GPUs stood idle. The steps now share those writes.
+- A job that replaces originals finds its clips many times faster. Clips the footage list already knows as H.265 or AV1 are not opened again, and the others are checked several at a time instead of one after another.
 - Clips are prepared first for the GPU or node that has the fewest ready, so this server's own GPU no longer waits behind clips that would only queue on a node. Pause takes effect sooner too.
 - Encoder in Horizon, Flux and Aurora: shows how many clips are getting ready (read here, or sent to a node), and how many are being checked or saved. Before, such a job looked idle.
 

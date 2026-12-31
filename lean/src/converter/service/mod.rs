@@ -48,6 +48,10 @@ pub const MAX_RECORDED_ATTEMPTS: i64 = 3;
 pub const UNDER_SOURCE_SHARES: [f64; 2] = [0.85, 0.6];
 pub const QUICK_RETRY_LIMIT: u32 = 2;
 pub const SOURCE_READS_AT_ONCE: usize = 2;
+/// While a job finds its clips: the headers read at once (each a few small reads, most of it
+/// waiting for the disk), and how many clips the search may be ahead of what is done with them
+pub const HEADER_READS_AT_ONCE: usize = 12;
+pub const SEARCH_AHEAD: usize = 64;
 /// tidy_old_jobs: how long a finished job's record is kept, and how many are kept whatever their age
 pub const KEEP_JOBS_MS: i64 = 90 * 86_400_000;
 pub const KEEP_JOBS: usize = 50;
@@ -511,8 +515,8 @@ pub struct Options {
     pub on_spawn: Option<Arc<dyn Fn(&[String]) + Send + Sync>>,
     /// convertedIndex.js: clips known to be converted (only the real service has one)
     pub converted_index: Option<Arc<super::converted_index::ConvertedIndex>>,
-    /// clips the footage list already knows as H.264 (only the real service has it)
-    pub known_originals: Option<KnownOriginals>,
+    /// the codecs the footage list already knows of the clips (only the real service has it)
+    pub known_codecs: Option<KnownCodecs>,
     /// how long one MP4 header check may take before the clip takes the normal path
     pub header_check_timeout_ms: u64,
     /// resolveDevice(id): a lane's device from the devices the container has
@@ -559,7 +563,7 @@ impl Options {
             skip_discovered: None,
             on_spawn: None,
             converted_index: None,
-            known_originals: None,
+            known_codecs: None,
             header_check_timeout_ms: 20_000,
             resolve_device: None,
             default_device: None,
@@ -932,11 +936,11 @@ pub struct Inner {
     pub rests: Arc<super::rest_log::RestLog>,
 }
 
-/// Whether a discovered clip is known to be H.264 (not converted) as it is now.
-pub type KnownOriginal = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
+/// The codec a discovered clip is known to have as it is now ("h264": not converted).
+pub type KnownCodec = Arc<dyn Fn(&Value) -> Option<&'static str> + Send + Sync>;
 /// The lookup for a job's config, made once as its clips are searched for; None: every clip not in
 /// the converted index has its header read.
-pub type KnownOriginals = Arc<dyn Fn(&Value) -> Option<KnownOriginal> + Send + Sync>;
+pub type KnownCodecs = Arc<dyn Fn(&Value) -> Option<KnownCodec> + Send + Sync>;
 
 /// createConverterJobService
 #[derive(Clone)]

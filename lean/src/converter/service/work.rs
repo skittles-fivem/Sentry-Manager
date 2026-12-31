@@ -506,38 +506,14 @@ impl Service {
         };
         let signal = rt.signal();
         let mut failure: Option<Fail> = None;
-        let retry = |dir: &Path, op: &mut dyn FnMut() -> std::io::Result<Vec<std::fs::DirEntry>>| -> std::io::Result<Vec<std::fs::DirEntry>> {
-            let mut quick = 0;
-            loop {
-                match op() {
-                    Ok(v) => return Ok(v),
-                    Err(e) => {
-                        let code = super::super::owned::code_of(&e);
-                        if !tools::is_retryable(code) || rt.aborted() {
-                            return Err(e);
-                        }
-                        match self.wait_for_network(rt, &dir.to_string_lossy(), false, None, None, None, None) {
-                            Ok(true) => quick = 0,
-                            Ok(false) => {
-                                quick += 1;
-                                if quick > QUICK_RETRY_LIMIT {
-                                    return Err(e);
-                                }
-                            }
-                            Err(_) => return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "CANCELLED")),
-                        }
-                    }
-                }
-            }
-        };
         // a replace job settles leftover BACKUP- names of an earlier replace first (leftovers.rs)
         let replace = config.get("outputMode").and_then(Value::as_str) == Some("replace");
-        let tidy = |d: &super::super::scanner::TidyDir| -> bool { !stopped(rt) && !rt.aborted() && self.tidy_backups(rt, d) };
-        let tidy_ref: Option<super::super::scanner::Tidy> = if replace { Some(&tidy) } else { None };
-        // the clips the footage list already read as H.264: their headers are not read again
-        let originals = if replace { self.0.o.known_originals.as_ref().and_then(|f| f(&config)) } else { None };
+        // the clips whose codec the footage list has: their headers are not read again
+        let codecs = if replace { self.0.o.known_codecs.as_ref().and_then(|f| f(&config)) } else { None };
         let mut told = Instant::now();
-        let scan = super::super::scanner::scan_tidy(&config, Some(&signal), Some(&retry), tidy_ref, &mut |d| {
+        // (what is known when the search begins is not read ahead)
+        let begun_with = known.clone();
+        let mut look = |d: super::super::scanner::Discovered, read: Option<Reading>| -> bool {
             if stopped(rt) {
                 return false;
             }
@@ -586,7 +562,7 @@ impl Service {
             } else {
                 let mut found = d.value.clone();
                 found["ino"] = json!(d.ino);
-                self.converted_codec_of(rt, &found, originals.as_deref()).map(|_| "already-converted")
+                self.converted_codec_of(rt, &found, codecs.as_deref(), read).map(|_| "already-converted")
             };
             // (an automatic job is about new clips: one converted already is not listed in it. The
             // index has it now, so the next check does not count it as new either)
@@ -607,6 +583,82 @@ impl Service {
                 }
             }
             true
+        };
+        // The folders are listed and the headers read ahead, several at once, while the clips are
+        // looked at one by one in their order: on hard disks each header waits for the disk, and
+        // one after another a thousand clips took minutes.
+        let over = AtomicBool::new(false);
+        let (send, found) = std::sync::mpsc::sync_channel::<(super::super::scanner::Discovered, Option<Reading>)>(SEARCH_AHEAD);
+        let (ask, asked) = std::sync::mpsc::channel::<(Value, std::sync::mpsc::SyncSender<Option<String>>)>();
+        let asked = Mutex::new(asked);
+        let scan = std::thread::scope(|threads| {
+            for _ in 0..if replace { HEADER_READS_AT_ONCE } else { 0 } {
+                threads.spawn(|| loop {
+                    let next = asked.lock().unwrap_or_else(|p| p.into_inner()).recv();
+                    let Ok((clip, answer)) = next else { break };
+                    if over.load(Ordering::SeqCst) || stopped(rt) {
+                        continue;
+                    }
+                    let _ = answer.send(self.header_codec(rt, &clip));
+                });
+            }
+            let search = threads.spawn(|| {
+                let ask = ask;
+                let send = send;
+                let retry = |dir: &Path, op: &mut dyn FnMut() -> std::io::Result<Vec<std::fs::DirEntry>>| -> std::io::Result<Vec<std::fs::DirEntry>> {
+                    let mut quick = 0;
+                    loop {
+                        match op() {
+                            Ok(v) => return Ok(v),
+                            Err(e) => {
+                                let code = super::super::owned::code_of(&e);
+                                if !tools::is_retryable(code) || rt.aborted() {
+                                    return Err(e);
+                                }
+                                match self.wait_for_network(rt, &dir.to_string_lossy(), false, None, None, None, None) {
+                                    Ok(true) => quick = 0,
+                                    Ok(false) => {
+                                        quick += 1;
+                                        if quick > QUICK_RETRY_LIMIT {
+                                            return Err(e);
+                                        }
+                                    }
+                                    Err(_) => return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "CANCELLED")),
+                                }
+                            }
+                        }
+                    }
+                };
+                let tidy = |d: &super::super::scanner::TidyDir| -> bool { !stopped(rt) && !rt.aborted() && self.tidy_backups(rt, d) };
+                let tidy_ref: Option<super::super::scanner::Tidy> = if replace { Some(&tidy) } else { None };
+                let ahead = |d: &super::super::scanner::Discovered| -> Option<Reading> {
+                    let later = resume_after.as_ref().is_none_or(|after| super::super::scanner::compare_scan_paths(d.value["relativePath"].as_str().unwrap_or(""), after, &order) == std::cmp::Ordering::Greater);
+                    if !replace || d.value["kind"] != "video" || !later || begun_with.contains(&identity(&d.value)) || self.0.o.skip_discovered.as_ref().is_some_and(|skip| skip(&config, &d.value)) {
+                        return None;
+                    }
+                    let mut clip = d.value.clone();
+                    clip["ino"] = json!(d.ino);
+                    if self.0.o.converted_index.as_ref().is_some_and(|i| i.has(&clip).is_some()) || codecs.as_ref().is_some_and(|known| known(&clip).is_some()) {
+                        return None;
+                    }
+                    let (answer, read) = std::sync::mpsc::sync_channel(1);
+                    ask.send((clip, answer)).ok().map(|_| read)
+                };
+                super::super::scanner::scan_tidy(&config, Some(&signal), Some(&retry), tidy_ref, &mut |d| {
+                    let read = ahead(&d);
+                    send.send((d, read)).is_ok()
+                })
+            });
+            // (let go of when no more is to be looked at: the search then ends)
+            let found = found;
+            for (d, read) in found.iter() {
+                if !look(d, read) {
+                    over.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+            drop(found);
+            search.join().unwrap_or_else(|_| Err(super::super::error::CError::code("DISCOVERY_FAILED")))
         });
         let outcome = match (scan, failure) {
             (_, Some(f)) => Err(f),
@@ -705,13 +757,12 @@ impl Service {
         Ok(o)
     }
 
-    /// convertedCodecOf(runtime, discovered): 'h265' / 'av1' for a clip that
-    /// is converted already, from the index (no file access) or else from its
-    /// MP4 header; None leaves it to the normal path, as does anything
-    /// unexpected. A share that drops meanwhile is waited for. `original`: whether a clip is known
-    /// to be H.264 as it is now, so its header is not read (each clip is inspected before its
-    /// encode all the same, so a wrong yes only queues a clip that is skipped then).
-    pub fn converted_codec_of(&self, rt: &Arc<Runtime>, discovered: &Value, original: Option<&(dyn Fn(&Value) -> bool + Send + Sync)>) -> Option<String> {
+    /// convertedCodecOf(runtime, discovered): 'h265' / 'av1' for a clip that is converted already,
+    /// from the index or the footage list (`known`; no file access) or else from its MP4 header
+    /// (`read`: being read already); None leaves it to the normal path, as does anything unexpected.
+    /// Each clip is inspected before its encode all the same, so a wrong answer of an original only
+    /// queues a clip that is skipped then.
+    pub fn converted_codec_of(&self, rt: &Arc<Runtime>, discovered: &Value, known: Option<&(dyn Fn(&Value) -> Option<&'static str> + Send + Sync)>, read: Option<Reading>) -> Option<String> {
         if discovered["kind"] != "video" {
             return None;
         }
@@ -720,13 +771,26 @@ impl Service {
                 return Some(c);
             }
         }
-        if original.is_some_and(|known| known(discovered)) {
-            return None;
+        let codec = match known.and_then(|known| known(discovered)) {
+            Some(c) => Some(c.to_string()),
+            None => match read {
+                Some(read) => read.recv().ok().flatten(),
+                None => self.header_codec(rt, discovered),
+            },
+        };
+        let codec = codec.filter(|c| c == "h265" || c == "av1")?;
+        if let Some(index) = &self.0.o.converted_index {
+            index.add(discovered, &codec);
         }
+        Some(codec)
+    }
+
+    /// The codec of a clip from its MP4 header. A share that drops meanwhile is waited for.
+    fn header_codec(&self, rt: &Arc<Runtime>, discovered: &Value) -> Option<String> {
         let source = discovered["sourcePath"].as_str()?.to_string();
         let size = discovered["sourceBytes"].as_u64().unwrap_or(0);
         let mut quick = 0;
-        let codec = loop {
+        loop {
             if rt.aborted() {
                 return None;
             }
@@ -739,7 +803,7 @@ impl Service {
                 let _ = tx.send(tools.read_video_codec(&src, size, &signal));
             });
             match rx.recv_timeout(std::time::Duration::from_millis(self.0.o.header_check_timeout_ms)) {
-                Ok(Ok(c)) => break c,
+                Ok(Ok(c)) => return c,
                 Ok(Err(e)) => {
                     let code = super::super::owned::code_of(&e);
                     if !tools::is_retryable(code) || rt.aborted() {
@@ -758,12 +822,7 @@ impl Service {
                 }
                 Err(_) => return None,
             }
-        };
-        let codec = codec.filter(|c| c == "h265" || c == "av1")?;
-        if let Some(index) = &self.0.o.converted_index {
-            index.add(discovered, &codec);
         }
-        Some(codec)
     }
 
     /// rememberConverted(target, codec): the converted clip's new file goes
@@ -2306,6 +2365,9 @@ fn lost_source(e: &std::io::Error, source: &str) -> Option<Fail> {
     let code = super::super::owned::code_of(e);
     tools::is_retryable(code).then(|| Fail { path: Some(source.into()), path_role: Some("source".into()), ..Fail::code(code) })
 }
+
+/// A clip's header being read ahead (header_codec's answer).
+type Reading = std::sync::mpsc::Receiver<Option<String>>;
 
 /// takeReadSlot: originals read in full at once, for the whole service
 pub struct ReadSlot(Arc<(Mutex<usize>, Condvar)>);

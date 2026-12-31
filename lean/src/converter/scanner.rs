@@ -210,6 +210,40 @@ pub fn in_system_folder(rel: &str) -> bool {
     rel.rsplit_once('/').is_some_and(|(dirs, _)| dirs.split('/').any(crate::footage::should_skip_dir))
 }
 
+/// The files of a folder, looked at some ahead and several at once (each may wait for a disk).
+struct Looked<'a> {
+    dir: &'a Path,
+    files: Vec<String>,
+    next: usize,
+    found: HashMap<String, std::io::Result<fs::Metadata>>,
+}
+
+impl Looked<'_> {
+    const AHEAD: usize = 128;
+    const AT_ONCE: usize = 8;
+
+    /// fs::symlink_metadata of a file of the folder, asked for in the folder's order.
+    fn at(&mut self, name: &str) -> std::io::Result<fs::Metadata> {
+        if let Some(st) = self.found.remove(name) {
+            return st;
+        }
+        while self.next < self.files.len() && self.files[self.next] != name {
+            self.next += 1;
+        }
+        let some = &self.files[self.next..(self.next + Self::AHEAD).min(self.files.len())];
+        self.next += some.len();
+        if some.len() < 2 * Self::AT_ONCE {
+            return fs::symlink_metadata(self.dir.join(name));
+        }
+        let dir = self.dir;
+        self.found = std::thread::scope(|threads| {
+            let parts: Vec<_> = some.chunks(some.len().div_ceil(Self::AT_ONCE)).map(|part| threads.spawn(move || part.iter().map(|n| (n.clone(), fs::symlink_metadata(dir.join(n)))).collect::<Vec<_>>())).collect();
+            parts.into_iter().flat_map(|p| p.join().unwrap_or_default()).collect()
+        });
+        self.found.remove(name).unwrap_or_else(|| fs::symlink_metadata(dir.join(name)))
+    }
+}
+
 impl<'a> Walk<'a> {
     fn aborted(&self) -> bool {
         self.cancel.is_some_and(|c| c.load(AtOrd::SeqCst))
@@ -289,6 +323,7 @@ impl<'a> Walk<'a> {
                 }
             }
         }
+        let mut looked = Looked { dir, files: named.iter().filter(|(n, t)| t.is_file() && !n.starts_with('.') && unchanged.is_none()).map(|(n, _)| n.clone()).collect(), next: 0, found: HashMap::new() };
         for (name, t) in named {
             if self.aborted() {
                 return Err(cancelled());
@@ -354,7 +389,7 @@ impl<'a> Walk<'a> {
                 None => {
                     // (the folder's real path was checked before it was listed, and a link put in the
                     // clip's place is not followed: the clip is in that folder)
-                    let st = match fs::symlink_metadata(&child) {
+                    let st = match looked.at(&name) {
                         Ok(st) => st,
                         Err(e) if vanished(&e) || (dir != self.source_root && denied(&e, dir)) => continue,
                         Err(e) => return Err(io_err(e)),

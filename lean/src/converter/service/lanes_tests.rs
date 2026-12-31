@@ -134,6 +134,7 @@ pub struct FakeTools {
     pub timeline: Option<Timeline>,
     /// the clips whose header was read while clips were searched for
     pub header_reads: Arc<Mutex<Vec<String>>>,
+    pub header_takes: Duration,
 }
 impl Tools for FakeTools {
     fn inspect_video(&self, s: &str, _c: &Arc<AtomicBool>) -> CResult<Inspected> {
@@ -183,6 +184,7 @@ impl Tools for FakeTools {
     }
     fn read_video_codec(&self, source: &str, size: u64, cancel: &AtomicBool) -> std::io::Result<Option<String>> {
         self.header_reads.lock().unwrap().push(source.to_string());
+        std::thread::sleep(self.header_takes);
         if fs::read(source)?.starts_with(b"hvc1") {
             return Ok(Some("h265".into()));
         }
@@ -250,12 +252,14 @@ pub struct HarnessOptions {
     /// the free space beside the originals
     pub free_space: Option<u64>,
     pub clip_limit: Option<usize>,
-    pub known_originals: Option<super::KnownOriginals>,
+    pub known_codecs: Option<super::KnownCodecs>,
+    /// how long each header read of the search takes, and the most that ran at once
+    pub header_takes: Duration,
 }
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, untested: None, away: Default::default(), free_space: None, clip_limit: None, known_originals: None }
+        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, untested: None, away: Default::default(), free_space: None, clip_limit: None, known_codecs: None, header_takes: Duration::ZERO }
     }
 }
 
@@ -288,7 +292,7 @@ impl Harness {
         let probe = Arc::new(FakeProbe { works: o.works.clone(), calls: AtomicUsize::new(0), advertised: None });
         let planner = Arc::new(Planner::new(probe.clone(), "linux", "ffmpeg"));
         let header_reads = Arc::new(Mutex::new(vec![]));
-        let tools = Arc::new(FakeTools { planner: planner.clone(), ffmpeg: ffmpeg.to_string_lossy().to_string(), verify_ok: o.verify_ok, registry: OnceLock::new(), verified: Mutex::new(vec![]), timeline: o.timeline.clone(), header_reads: header_reads.clone() });
+        let tools = Arc::new(FakeTools { planner: planner.clone(), ffmpeg: ffmpeg.to_string_lossy().to_string(), verify_ok: o.verify_ok, registry: OnceLock::new(), verified: Mutex::new(vec![]), timeline: o.timeline.clone(), header_reads: header_reads.clone(), header_takes: o.header_takes });
         let tools2 = tools.clone();
         let devices = o.devices.clone();
         let resolved = Arc::new(Mutex::new(vec![]));
@@ -299,7 +303,7 @@ impl Harness {
         ro.tools = Some(tools);
         ro.encoders = Some(planner);
         ro.hold_discovered = o.hold_discovered.clone();
-        ro.known_originals = o.known_originals.clone();
+        ro.known_codecs = o.known_codecs.clone();
         let mut disc = Discovery::new(None);
         let dev3 = devices.clone();
         disc.fixed = Some(Arc::new(move || dev3.clone()));
@@ -758,24 +762,25 @@ fn a_decode_tier_is_left_out_after_three_clips_in_a_row_and_tried_again_an_hour_
 }
 
 #[test]
-fn an_in_place_job_does_not_read_the_headers_of_clips_known_as_h264() {
+fn an_in_place_job_does_not_read_the_headers_of_clips_whose_codec_is_known() {
     if !ok_ffmpeg() {
         return;
     }
     // (path, size, time) as the footage list knows them
-    let list: Arc<Mutex<Vec<(PathBuf, u64, f64)>>> = Default::default();
+    let list: Arc<Mutex<Vec<(PathBuf, u64, f64, &'static str)>>> = Default::default();
     let l = list.clone();
-    let known: super::KnownOriginals = Arc::new(move |_config: &Value| {
+    let known: super::KnownCodecs = Arc::new(move |_config: &Value| {
         let list = l.lock().unwrap().clone();
-        let is: super::KnownOriginal = Arc::new(move |clip: &Value| list.iter().any(|(p, size, at)| clip["sourcePath"] == json!(p) && clip["sourceBytes"] == json!(size) && clip["mtimeMs"].as_f64() == Some(*at)));
+        let is: super::KnownCodec = Arc::new(move |clip: &Value| list.iter().find(|(p, size, at, _)| clip["sourcePath"] == json!(p) && clip["sourceBytes"] == json!(size) && clip["mtimeMs"].as_f64() == Some(*at)).map(|k| k.3));
         Some(is)
     });
-    let h = Harness::new(HarnessOptions { clips: 4, hold: false, known_originals: Some(known), ..Default::default() });
+    let h = Harness::new(HarnessOptions { clips: 5, hold: false, known_codecs: Some(known), ..Default::default() });
     let clip = |i: usize| fs::canonicalize(h.dir.path().join("footage/RecentClips")).unwrap().join(clip_name(i));
     let at = |i: usize| crate::converter::jobstore::mtime_ms(&fs::metadata(clip(i)).unwrap());
-    // the first is known, the second changed since, the third is new, the fourth converted already
+    // the first is known, the second changed since, the third is new, the fourth converted already and
+    // the fifth known to be
     fs::write(clip(3), [&b"hvc1"[..], &[0u8; 3996]].concat()).unwrap();
-    *list.lock().unwrap() = vec![(clip(0), 4000, at(0)), (clip(1), 4000, at(1) - 1000.0)];
+    *list.lock().unwrap() = vec![(clip(0), 4000, at(0), "h264"), (clip(1), 4000, at(1) - 1000.0, "h264"), (clip(4), 4000, at(4), "h265")];
     let config = h.config(json!({ "sourceRoot": fs::canonicalize(h.dir.path().join("footage")).unwrap(), "outputMode": "replace", "destinationRoot": null, "replacementConfirmed": true }));
     let id = h.service().start(&config).unwrap();
     let job = h.finish_job(&id);
@@ -783,9 +788,9 @@ fn an_in_place_job_does_not_read_the_headers_of_clips_known_as_h264() {
     read.sort();
     assert_eq!(read, (1..4).map(|i| clip(i).to_string_lossy().into_owned()).collect::<Vec<_>>());
     let items = job["items"].as_array().unwrap();
-    assert_eq!(items.len(), 4);
+    assert_eq!(items.len(), 5);
     let skipped: Vec<&Value> = items.iter().filter(|i| i["resultCode"] == "already-converted").collect();
-    assert!(skipped.len() == 1 && skipped[0]["relativePath"].as_str().unwrap().ends_with(&clip_name(3)), "{job}");
+    assert!(skipped.len() == 2 && skipped.iter().zip([3, 4]).all(|(s, i)| s["relativePath"].as_str().unwrap().ends_with(&clip_name(i))), "{job}");
 }
 
 #[test]
@@ -1171,4 +1176,39 @@ fn another_clip_sends_the_speed_while_the_lead_is_not_encoding() {
         s.encodes.insert(at, live);
     }
     h.finish_job(&id);
+}
+
+/// The headers of the clips a job finds are read several at once; the clips are listed in their
+/// order all the same, and a Cancel in the middle ends the search.
+#[test]
+fn the_headers_of_a_search_are_read_several_at_once_and_the_clips_kept_in_order() {
+    if !ok_ffmpeg() {
+        return;
+    }
+    let h = Harness::new(HarnessOptions { clips: 100, hold: false, verify_ok: false, header_takes: Duration::from_millis(100), ..Default::default() });
+    let rc = h.dir.path().join("footage/RecentClips");
+    for i in 0..100 {
+        fs::write(rc.join(clip_name(i)), [&b"hvc1"[..], &[0u8; 3996]].concat()).unwrap();
+    }
+    let config = h.config(json!({ "outputMode": "replace", "destinationRoot": null, "replacementConfirmed": true }));
+    let at = Instant::now();
+    let id = h.service().start(&config).unwrap();
+    let job = h.finish_job(&id);
+    assert!(at.elapsed() < Duration::from_secs(5), "one after another they take 10 s: {:?}", at.elapsed());
+    assert_eq!(h.header_reads.lock().unwrap().len(), 100);
+    let names: Vec<String> = job["items"].as_array().unwrap().iter().map(|i| i["relativePath"].as_str().unwrap().rsplit('/').next().unwrap().to_string()).collect();
+    assert_eq!(names, (0..100).map(clip_name).collect::<Vec<_>>());
+    assert!(job["items"].as_array().unwrap().iter().all(|i| i["resultCode"] == "already-converted"));
+    // cancelled while it searches: the rest is not read
+    let at = Instant::now();
+    fs::remove_dir_all(h.dir.path().join("data/converter-index")).ok();
+    for i in 0..100 {
+        fs::write(rc.join(clip_name(i)), [&b"hvc1"[..], &[1u8; 3000]].concat()).unwrap();
+    }
+    let id = h.service().start(&config).unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    let job = h.service().cancel(&id).unwrap();
+    assert_eq!(job["state"], "cancelled");
+    assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+    assert!(h.header_reads.lock().unwrap().len() < 150);
 }
