@@ -1579,6 +1579,7 @@ impl Service {
                 return Ok(Snap::of(&rt.manifest()));
             }
             rt.lock().pause_requested = true;
+            self.0.feed.look_again();
             self.emit(&rt, "pause_requested", vec![]);
             Ok(Snap::of(&rt.manifest()))
         })
@@ -2032,6 +2033,7 @@ impl Service {
     }
 
     pub fn terminate_children(&self, rt: &Runtime) {
+        self.0.feed.look_again();
         let mut s = rt.lock();
         for c in s.children.values_mut() {
             if c.termination_requested {

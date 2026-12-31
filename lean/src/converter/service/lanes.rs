@@ -312,6 +312,7 @@ impl Service {
         if running() {
             rt.lock().lane_plan = None;
             self.start_missing_workers(rt);
+            self.0.feed.look_again();
         }
         Ok(Snap::of(&rt.manifest()))
     }
@@ -388,6 +389,7 @@ impl Service {
                 };
                 self.start_missing_workers(rt);
                 self.withdraw_from_nodes(rt);
+                self.0.feed.look_again();
                 if turned_on {
                     self.withdraw_cpu_waits(rt);
                 }
