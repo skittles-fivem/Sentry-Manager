@@ -7,7 +7,8 @@
 // leaves behind: an event's copies (one stamped a second later), an empty front file and a rear
 // file that is shorter than the others. Its drive runs over the top of an hour: the hours of the day
 // in Footage, one hour in the Viewer, its Export and the picture over the timeline are checked too
-// (checkHours; not for pages from before they were there). Where the days are a list beside or above the
+// (checkHours; not for pages from before they were there), and in Sentry and the original interface the
+// hour buttons after the clock setting changed while the Viewer is open. Where the days are a list beside or above the
 // open day, picking an older one must leave that list where it is (checkDays). With one camera large
 // Flux and Aurora ask for no more than two cameras of a clip, and all are back in the grid
 // (checkCameras). An account that may only watch opens the day in the original interface (checkWatcher).
@@ -42,12 +43,13 @@ const APP_ROOT = path.resolve(arg('app-root', REPO));
 const HAS_HOURS = fs.existsSync(path.join(APP_ROOT, 'web', 'dayHours.js'));
 
 const day = `#/viewer?day=${DAY}`;
-// footage: the address of the day in Footage (toggle: what opens it there); card: one of its recordings
+// footage: the address of the day in Footage (toggle: what opens it there); card: one of its recordings;
+// clock: the 24-hour clock setting, where the Viewer is a frame that stays open behind the other pages
 const INTERFACES = {
   original: { pages: ['overview', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'notifications', 'drives', 'account', 'sentryusb', 'health', 'settings'], day,
-    footage: '#/footage', toggle: `.day[data-day="${DAY}"] [data-toggle]`, card: '.recs .rec' },
+    footage: '#/footage', toggle: `.day[data-day="${DAY}"] [data-toggle]`, card: '.recs .rec', clock: { page: '#/settings', box: '#clock-24' } },
   sentry: { pages: ['overview', 'footage', 'encoder', 'activity', 'bin', 'notifications', 'drives', 'account', 'sentryusb', 'health', 'health/server', 'health/logs', 'settings', 'settings/cleanup'], day,
-    footage: `#/footage?from=${DAY}&to=${DAY}`, card: '.day-recs .recording' },
+    footage: `#/footage?from=${DAY}&to=${DAY}`, card: '.day-recs .recording', clock: { page: '#/settings/look', box: '[data-clock]' } },
   horizon: { pages: ['dashboard', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'alerts', 'drives', 'account', 'sentryusb', 'health', 'settings'], day,
     footage: `#/footage?day=${DAY}`, card: '#ft-tracks .track', days: '#ft-days' },
   flux: { pages: ['overview', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'notifications', 'drives', 'account', 'sentryusb', 'health', 'settings'], day,
@@ -367,7 +369,7 @@ async function checkWatcher({ name, base, browser, ask, wire, step }) {
  * when it can.
  */
 async function checkHours({ name, base, newPage, seen, step }) {
-  const { footage, toggle, card } = INTERFACES[name];
+  const { footage, toggle, card, clock } = INTERFACES[name];
   const opened = async () => {
     const page = await newPage();
     await page.goto(`${base}/${footage}`, { waitUntil: 'load' });
@@ -551,6 +553,26 @@ async function checkHours({ name, base, newPage, seen, step }) {
     const end = got[1].replace(/^0/, '');
     if (!got[0].replace(/^0/, '').startsWith(first) || !(end.startsWith(last) || end.startsWith(`${Number(HOUR) + 1}:00:0`))) throw new Error(`from "${got[0]}" to "${got[1]}", not from ${first} to the end of the hour`);
   });
+
+  // (for the interfaces that keep the Viewer in a frame while another page is open)
+  if (clock) {
+    for (const [on, want] of [[false, `${Number(HOUR) % 12 || 12} ${Number(HOUR) < 12 ? 'AM' : 'PM'}`], [true, `${HOUR}:00`]]) {
+      await step(`Viewer, open while the 24-hour clock is turned ${on ? 'on' : 'off'}`, async () => {
+        await page.evaluate((h) => { location.hash = h; }, clock.page);
+        await page.locator(clock.box).setChecked(on, { timeout: 10000 });
+        // (it is grey until the server has saved it)
+        await until('the clock saved', 10000, () => page.locator(clock.box).isEnabled());
+        await page.evaluate(() => { location.hash = '#/viewer'; });
+        const button = `[data-dh-hour="${Number(HOUR)}"]`;
+        let label = '';
+        await until(`the hour button "${want}"`, 15000, async () => {
+          const f = await frameWith(page, button);
+          label = f ? (await f.locator(button).first().textContent({ timeout: 1000 }).catch(() => '')).trim() : '';
+          return label === want;
+        }).catch((e) => { throw new Error(`${e.message}; it says "${label}"`); });
+      });
+    }
+  }
   await page.close();
 }
 

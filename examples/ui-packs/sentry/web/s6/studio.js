@@ -30,12 +30,14 @@ export function studioUrl(kind, vehicle, extra = {}, vehicleChanged = false) {
   });
   return `/studio/${kind === 'encoder' ? 'encoder' : 'index'}.html?${q}`;
 }
-export function showStudio(kind, vehicle, extra = {}, vehicleChanged = false) {
+/** h24: the 24-hour clock setting. The Viewer and Encoder read it when they load, so one opened with the other clock is opened again. */
+export function showStudio(kind, vehicle, extra = {}, vehicleChanged = false, h24 = false) {
   hideStudio();
   const url = studioUrl(kind, vehicle, extra, vehicleChanged);
   if (
     !frames[kind] ||
     frames[kind].dataset.vehicle !== vehicle?.id ||
+    frames[kind].dataset.timeFormat !== (h24 ? '24h' : '12h') ||
     vehicleChanged ||
     Object.keys(extra).length > 0
   ) {
@@ -44,6 +46,7 @@ export function showStudio(kind, vehicle, extra = {}, vehicleChanged = false) {
     wrap.className = 'frame-wrap';
     wrap.dataset.src = url;
     wrap.dataset.vehicle = vehicle?.id;
+    wrap.dataset.timeFormat = h24 ? '24h' : '12h';
     wrap.innerHTML = `<div class="studio-loading"><span>Opening ${kind === 'encoder' ? 'Encoder' : 'Viewer'}…</span><i></i><i></i><i></i></div><iframe title="Sentry Studio ${kind}" src="${esc(url)}" allow="fullscreen; clipboard-write"></iframe>`;
     document.getElementById('frames').append(wrap);
     frames[kind] = wrap;

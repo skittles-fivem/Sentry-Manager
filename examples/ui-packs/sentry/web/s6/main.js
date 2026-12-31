@@ -156,6 +156,7 @@ export async function render(vehicleChanged = false, { quiet = false } = {}) {
         current(),
         Object.fromEntries([...q].map(([k, v]) => [k === 'day' ? 'date' : k, v])),
         vehicleChanged === true,
+        state.h24,
       );
       if ([...q].length) history.replaceState(null, '', '#/' + key);
       return;
