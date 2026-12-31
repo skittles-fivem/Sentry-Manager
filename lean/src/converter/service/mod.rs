@@ -31,7 +31,8 @@ pub use encode::{parse_progress_line, Progress};
 use super::contracts;
 use super::error::CError;
 use super::jobstore::states::{ItemState, JobState, ReplacementPhase};
-use super::jobstore::{ItemIn, JobStore, Manifest, Patch};
+use super::jobstore::items::Items;
+use super::jobstore::{ClipsIn, ItemIn, JobStore, Manifest, Patch};
 use super::staging::{self, Tx};
 use crate::nodes::probe::mark;
 use serde_json::{json, Map, Value};
@@ -435,10 +436,10 @@ pub fn merge(item: &Value, changes: &Changes) -> Value {
     Value::Object(m)
 }
 
-/// the item list with one clip replaced
-pub fn with_item(current: &Manifest, id: &str, f: impl FnOnce(&Value) -> Value) -> Vec<ItemIn> {
-    let mut f = Some(f);
-    current.items.iter().map(|it| if it.id() == id { ItemIn::Raw((f.take().unwrap())(&it.value())) } else { ItemIn::Trusted(it.clone()) }).collect()
+/// the item list with one clip replaced (the others are not gone through)
+pub fn with_item(current: &Manifest, id: &str, f: impl FnOnce(&Value) -> Value) -> ClipsIn {
+    let set = current.items.position(id).map(|n| (n, f(&current.items[n].value()))).into_iter().collect();
+    ClipsIn::Few { of: current.items.clone(), set, add: vec![] }
 }
 
 /// The state a paused job's recovery record was taken in (recovery.fromState).
@@ -467,7 +468,7 @@ pub fn public_snapshot(m: &Manifest) -> Value {
 
 /// summaryOf(manifest): the snapshot without clips, the clip results counted
 pub fn summary_of(m: &Manifest) -> Value {
-    let mut snap = public_snapshot(&Manifest { top: m.top.clone(), items: Default::default() });
+    let mut snap = public_snapshot(&Manifest { top: m.top.clone(), config: m.config.clone(), items: Default::default() });
     let s = super::jobstore::summarize(m);
     for k in ["itemCounts", "progressClips", "itemTotal"] {
         snap[k] = s[k].clone();
@@ -667,7 +668,7 @@ impl std::ops::Deref for Event {
 pub struct Snap {
     /// every field but "items", in public_snapshot's order
     head: Map<String, Value>,
-    items: Arc<Vec<Arc<super::jobstore::Item>>>,
+    items: Items,
     /// the job's refusal details as they were when the snapshot was taken (FAILURE_DETAILS)
     details: HashMap<String, String>,
 }
@@ -675,11 +676,10 @@ pub struct Snap {
 impl Snap {
     pub fn of(m: &Manifest) -> Snap {
         let mut head = Map::new();
-        for (k, v) in &m.top {
-            if k == "items" || PRIVATE_SNAPSHOT_KEYS.contains(&k.as_str()) {
-                continue;
+        for (k, v) in m.fields() {
+            if !PRIVATE_SNAPSHOT_KEYS.contains(&k.as_str()) {
+                head.insert(k, v);
             }
-            head.insert(k.clone(), v.clone());
         }
         // (only when this process tidied something for the job: every other snapshot is as before)
         if let Some(c) = backup_cleanup_json(m.id()) {
@@ -1247,7 +1247,7 @@ impl Service {
                     p = p.set(k, v);
                 }
             }
-            Some(p.items(with_item(&s.manifest, item_id, |it| merge(it, &changes))))
+            Some(p.clips(with_item(&s.manifest, item_id, |it| merge(it, &changes))))
         })
     }
 
@@ -1280,17 +1280,17 @@ impl Service {
                 }
                 let items = match &item {
                     Some(_) => with_item(&s.manifest, &item_id, |it| merge(it, &changes)),
-                    None => s.manifest.items.iter().cloned().map(ItemIn::Trusted).collect(),
+                    None => ClipsIn::Few { of: s.manifest.items.clone(), set: vec![], add: vec![] },
                 };
                 *c2.lock().unwrap() = Some(comb.clone());
                 if phase.is_none() && (item_scope || !s.is_lead(&item_id)) {
-                    return Some(Patch::new().items(items));
+                    return Some(Patch::new().clips(items));
                 }
                 let mut p = Patch::new();
                 if let Some(ph) = &phase {
                     p = p.set("replacementPhase", ph.clone().into()).state(JobState::Replacing).set("activeItemId", json!(item_id));
                 }
-                Some(p.set("ownedPaths", Value::Object(comb.paths.clone())).set("ownedArtifacts", Value::Object(comb.arts.clone())).set("publicationArtifact", comb.publication.clone().unwrap_or(Value::Null)).items(items))
+                Some(p.set("ownedPaths", Value::Object(comb.paths.clone())).set("ownedArtifacts", Value::Object(comb.arts.clone())).set("publicationArtifact", comb.publication.clone().unwrap_or(Value::Null)).clips(items))
             })
             .map_err(|e| e.to_string())?;
             if let Some(c) = combined.lock().unwrap().take() {
@@ -2464,7 +2464,7 @@ pub(crate) mod snap_tests {
     /// publicSnapshot as it was written before Snap (the reference)
     pub(crate) fn reference_public_snapshot(m: &Manifest) -> Value {
         let mut out = Map::new();
-        for (k, v) in &m.top {
+        for (k, v) in &m.fields() {
             if k == "items" || PRIVATE_SNAPSHOT_KEYS.contains(&k.as_str()) {
                 continue;
             }
@@ -2591,7 +2591,7 @@ mod transition_cost {
         let store = JobStore::new(&root).unwrap();
         let m = snap_tests::job("x", n);
         let id = m.id().to_string();
-        let mut init = m.top.clone();
+        let mut init = m.fields();
         init.insert("items".into(), Value::Array(m.items.iter().map(|i| i.value().clone()).collect()));
         init.remove("revision");
         init.remove("schemaVersion");
@@ -2603,7 +2603,7 @@ mod transition_cost {
         for r in 0..k {
             let it = format!("item-{:06}", 6 + 7 * r);
             let items = with_item(&cur, &it, |v| merge(v, &vec![("state", Some(json!("skipped")))]));
-            cur = store.transition(&id, Patch::new().items(items)).unwrap();
+            cur = store.transition(&id, Patch::new().clips(items)).unwrap();
         }
         let per_items = t.elapsed().as_secs_f64() * 1000.0 / k as f64;
         let t = std::time::Instant::now();

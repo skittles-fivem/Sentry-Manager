@@ -31,7 +31,7 @@ fn bigjob_cost() {
     let store = JobStore::new(&root).unwrap();
     let id = {
         let m = snap_tests::job("x", n);
-        let mut init = m.top.clone();
+        let mut init = m.fields();
         init.insert("items".into(), Value::Array(m.items.iter().map(|i| i.value().clone()).collect()));
         init.remove("revision");
         init.remove("schemaVersion");
@@ -55,7 +55,7 @@ fn bigjob_cost() {
         let it = format!("item-{:06}", 6 + 7 * (r % (n / 7 - 1)));
         let t = Instant::now();
         let items = with_item(&cur, &it, |v| merge(v, &vec![("attempts", Some(json!(1 + r % 3)))]));
-        cur = store.transition(&id, Patch::new().items(items)).unwrap();
+        cur = store.transition(&id, Patch::new().clips(items)).unwrap();
         let took = ms(t);
         if r % 1000 == 999 {
             rewrites.push(took);

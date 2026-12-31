@@ -1202,3 +1202,117 @@ fn a_change_the_disk_lost_is_not_kept_by_a_later_one_of_the_same_number() {
     assert_eq!(quiet(&root).load("job-a").unwrap().unwrap().revision(), 3);
     fs::remove_dir_all(&root).unwrap();
 }
+
+/// A change of a few clips is the same job, and the same bytes on the disk, as the same change given
+/// with every clip of the job; and a job of blocks of clips is found, added up and written as one list.
+#[test]
+fn a_change_of_a_few_clips_is_the_change_of_the_whole_list() {
+    let (ra, rb) = (tmp("few"), tmp("whole"));
+    let (a, b) = (quiet(&ra), quiet(&rb));
+    let mut init = initial("job-a", (0..700).map(varied_clip).collect());
+    init["config"]["lanes"] = json!((0..8).map(|n| json!({ "device": format!("node:abc{n}/pci:0000:03:00.0"), "concurrency": 1 + n % 8 })).collect::<Vec<_>>());
+    init["config"]["concurrency"] = json!(36);
+    let mut m = a.create(&init).unwrap();
+    // (the same job in the other store, with clips of its own)
+    let mut twin = b.create(&init).unwrap();
+    let mut seed = 7u64;
+    let mut any = |n: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    };
+    for step in 0..300 {
+        let mut top = Patch::new();
+        if any(3) == 0 {
+            top = top.set("activeItemId", if any(2) == 0 { json!(m.items[any(m.items.len())].id()) } else { Value::Null });
+        }
+        if any(40) == 0 {
+            let mut c = m.config().clone();
+            c["concurrency"] = json!(8);
+            c["lanes"] = json!([{ "device": "cpu", "concurrency": 8 }]);
+            top = top.set("config", c);
+        }
+        let set: Vec<(usize, Value)> = if any(5) == 0 { vec![] } else {
+            let n = any(m.items.len());
+            let mut v = m.items[n].value();
+            v["attempts"] = json!(step % 4);
+            v["ownedPaths"] = json!({ "stagedSource": format!("/data/converter-temp/é {step}.mp4") });
+            vec![(n, v)]
+        };
+        let add: Vec<Value> = if any(20) == 0 { (0..1 + any(300)).map(|k| clip(m.items.len() + k)).collect() } else { vec![] };
+        let next = a.transition("job-a", top.clone().clips(ClipsIn::Few { of: m.items.clone(), set: set.clone(), add: add.clone() })).unwrap();
+        let same = b.transition("job-a", top.items(ClipsIn::Few { of: twin.items.clone(), set, add }.whole())).unwrap();
+        assert_eq!(next.to_json(), same.to_json(), "step {step}");
+        for of in [&next, &same] {
+            let (n, all) = (of.items.len(), of.items.iter().collect::<Vec<_>>());
+            assert_eq!((all.len(), of.items.size()), (n, &all.iter().fold(Budget::default(), |mut x, i| { x.plus(&i.budget); x })));
+            let at = any(n);
+            assert_eq!(of.items.position(all[at].id()), Some(at));
+            assert!(of.items.get(n).is_none() && Arc::ptr_eq(of.items.last().unwrap(), all[n - 1]));
+        }
+        assert_eq!(next.items.position("item-999999"), None);
+        assert_eq!(next.items.position(""), None);
+        (m, twin) = (next, same);
+    }
+    for f in [MANIFEST_NAME, JOURNAL_NAME] {
+        assert_eq!(fs::read(ra.join("job-a").join(f)).unwrap(), fs::read(rb.join("job-a").join(f)).unwrap(), "{f}");
+    }
+    assert_eq!(quiet(&ra).load("job-a").unwrap().unwrap().to_json(), m.to_json());
+    // every record says the whole of the job's own fields, its config too (an older version reads no less)
+    let journal = fs::read_to_string(ra.join("job-a").join(JOURNAL_NAME)).unwrap();
+    let last: Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+    assert_eq!(last["top"].to_string(), Value::Object(m.fields()).to_string());
+    assert_eq!(last["top"]["config"], *m.config());
+    // refused as with every clip given: another id in a clip's place, one that is there already, a step no clip makes
+    for (set, add) in [
+        (vec![(3, clip(4))], vec![]),
+        (vec![], vec![clip(5)]),
+        (vec![], vec![clip(9000), clip(9000)]),
+        (vec![(5, { let mut v = m.items[5].value(); v["state"] = json!("no such state"); v })], vec![]),
+        (vec![], vec![{ let mut v = clip(9000); v["state"] = json!("processing"); v }]),
+    ] {
+        let few = ClipsIn::Few { of: m.items.clone(), set, add };
+        let (x, y) = (a.transition("job-a", Patch::new().clips(few.clone())).unwrap_err(), b.transition("job-a", Patch::new().items(few.whole())).unwrap_err());
+        assert_eq!(x.code, y.code);
+    }
+    for d in [ra, rb] {
+        fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+/// Ids that do not go up from clip to clip (no job of this app has them): found, and told apart, by
+/// going through them.
+#[test]
+fn clips_whose_ids_are_in_no_order_are_found_and_told_apart() {
+    let root = tmp("no-order");
+    let store = quiet(&root);
+    let m = store.create(&initial("job-a", [3, 1, 2].into_iter().map(clip).collect())).unwrap();
+    assert_eq!([1, 2, 3, 4].map(|n| m.items.position(clip(n)["id"].as_str().unwrap())), [Some(1), Some(2), Some(0), None]);
+    let more = |v: Value| Patch::new().clips(ClipsIn::Few { of: m.items.clone(), set: vec![], add: vec![v] });
+    assert_eq!(store.transition("job-a", more(clip(3))).unwrap_err().code, "INVALID_MANIFEST");
+    assert_eq!(store.transition("job-a", more(clip(4))).unwrap().items.position("item-000005"), Some(3));
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// The disk did not take a change the service has made already: the next one, of another clip, writes
+/// the job as the service has it, the change before included.
+#[test]
+fn a_few_clips_changed_after_a_failed_flush_write_the_job_as_it_was_given() {
+    let root = tmp("few-failed");
+    let (store, m) = journaled(&root, "job-a", 3);
+    let works = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let w2 = works.clone();
+    *store.sync_of("job-a").hook.lock().unwrap() = Some(Box::new(move || w2.load(Ordering::SeqCst)));
+    let one = |m: &Manifest, at: usize, n: i64| {
+        let mut v = m.items[at].value();
+        v["attempts"] = json!(n);
+        Patch::new().clips(ClipsIn::Few { of: m.items.clone(), set: vec![(at, v)], add: vec![] })
+    };
+    let (made, change) = store.begin("job-a", one(&m, 0, 1)).unwrap();
+    assert_eq!(store.settle(change).unwrap_err().code, "MANIFEST_WRITE_FAILED");
+    works.store(true, Ordering::SeqCst);
+    store.transition("job-a", one(&made, 1, 2)).unwrap();
+    assert!(!journal_of(&root, "job-a").exists());
+    let read = quiet(&root).load("job-a").unwrap().unwrap();
+    assert_eq!([0, 1, 2].map(|n| read.items[n].value()["attempts"].as_i64().unwrap()), [1, 2, 0]);
+    fs::remove_dir_all(&root).unwrap();
+}

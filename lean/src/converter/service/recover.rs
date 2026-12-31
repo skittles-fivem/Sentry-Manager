@@ -504,7 +504,7 @@ impl Service {
                 Some(Patch::new().state(JobState::Waiting).set("activeItemId", Value::Null).set("recovery", Value::Null).set("counters", counters).set("summary", Value::Null).set("summaryDismissed", json!(false))
                     .set("ownedPaths", completed["ownedPaths"].clone()).set("ownedArtifacts", completed["ownedArtifacts"].clone())
                     .set("publicationArtifact", completed.get("publicationArtifact").cloned().unwrap_or(Value::Null)).set("replacementPhase", Value::Null)
-                    .items(with_item(&s.manifest, &item_id, |_| completed.clone())))
+                    .clips(with_item(&s.manifest, &item_id, |_| completed.clone())))
             })?;
             self.remember_converted(final_path, recovered.config()["codec"].as_str().unwrap_or("h265"));
             self.relaunch(rt);
@@ -553,7 +553,7 @@ impl Service {
                     Some(Patch::new().state(JobState::Waiting).set("activeItemId", Value::Null).set("recovery", Value::Null).set("counters", counters).set("summary", Value::Null).set("summaryDismissed", json!(false))
                         .set("ownedPaths", completed["ownedPaths"].clone()).set("ownedArtifacts", completed["ownedArtifacts"].clone())
                         .set("publicationArtifact", completed.get("publicationArtifact").cloned().unwrap_or(Value::Null)).set("replacementPhase", Value::Null)
-                        .items(with_item(&s.manifest, &item_id, |_| completed.clone())))
+                        .clips(with_item(&s.manifest, &item_id, |_| completed.clone())))
                 })?;
                 self.relaunch(rt);
                 self.emit(rt, "recovered", vec![]);
@@ -601,7 +601,7 @@ impl Service {
                 self.update(rt, |s| {
                     let ph = phase.clone().or_else(|| s.manifest.replacement_phase()).or(rp.clone());
                     let items = with_item(&s.manifest, &item_id, |i| merge(i, &vec![("resultCode", Some(json!(result)))]));
-                    Some(Patch::new().state(JobState::Paused).set("activeItemId", json!(item_id)).set("replacementPhase", ph.clone().map(Value::from).unwrap_or(Value::Null)).set("recovery", json!({ "fromState": JobState::Replacing, "phase": ph, "action": "manual-intervention" })).items(items))
+                    Some(Patch::new().state(JobState::Paused).set("activeItemId", json!(item_id)).set("replacementPhase", ph.clone().map(Value::from).unwrap_or(Value::Null)).set("recovery", json!({ "fromState": JobState::Replacing, "phase": ph, "action": "manual-intervention" })).clips(items))
                 })?;
                 Ok(())
             };

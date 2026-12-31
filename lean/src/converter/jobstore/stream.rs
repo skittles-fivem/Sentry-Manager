@@ -212,6 +212,6 @@ fn whole(top: Map<String, Value>, sink: Sink) -> Option<Manifest> {
     // the clip list: one node, its length and brackets
     b.add(&Budget { nodes: 1, string_units: 0, estimated: items.len() as u64 + 2 }).ok()?;
     b.add(&sink.raw).ok()?;
-    let (top, items) = normalize::normalize_top(&top, || Ok((Arc::new(items), false))).ok()?;
-    Some(Manifest { top, items })
+    let (top, config, items) = normalize::normalize_top(&top, None, || Ok((items.into(), false))).ok()?;
+    Some(Manifest { top, config, items })
 }

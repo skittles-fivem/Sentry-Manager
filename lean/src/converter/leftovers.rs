@@ -271,7 +271,7 @@ impl Owners {
     /// discovery is tidying (its own unfinished clips are in its hands).
     pub fn add_manifest(&mut self, m: &Manifest, calling: bool) {
         let id = m.id().to_string();
-        let top = Value::Object(m.top.clone());
+        let top = Value::Object(m.fields());
         self.collect(&top, &id);
         let replace = m.config().get("outputMode").and_then(Value::as_str) == Some("replace");
         let mut unsettled = !m.state().is_terminal() || non_empty(top.get("ownedPaths"));

@@ -5,8 +5,11 @@
 
 use super::super::contracts::{self, GROUPS, TIMING_PHASES};
 use super::super::error::CError;
+use super::items::Items;
 use super::states::{ArtifactState, ItemState, JobState, ReplacementPhase};
+use super::Config;
 use serde_json::{Map, Value};
+use std::sync::Arc;
 
 pub const MANIFEST_VERSION: i64 = 1;
 pub const LIMIT_BYTES: u64 = 64 * 1024 * 1024;
@@ -301,10 +304,19 @@ impl Budget {
     fn over(&self) -> bool {
         self.nodes > LIMIT_NODES || self.string_units > LIMIT_STRING_UNITS || self.estimated + self.nodes * 12 > LIMIT_BYTES
     }
-    pub fn add(&mut self, o: &Budget) -> R<()> {
+    /// (without a look at the limits: add, or a later add, does)
+    pub fn plus(&mut self, o: &Budget) {
         self.nodes += o.nodes;
         self.string_units += o.string_units;
         self.estimated += o.estimated;
+    }
+    pub fn minus(&mut self, o: &Budget) {
+        self.nodes -= o.nodes;
+        self.string_units -= o.string_units;
+        self.estimated -= o.estimated;
+    }
+    pub fn add(&mut self, o: &Budget) -> R<()> {
+        self.plus(o);
         if self.over() {
             return invalid();
         }
@@ -830,7 +842,7 @@ fn replacement_action_allowed(phase: &ReplacementPhase, action: &str) -> bool {
     super::super::recovery::phase_actions(phase).is_some_and(|a| a.contains(&action))
 }
 
-fn normalize_recovery(v: &Value, manifest: &Map<String, Value>) -> R<Value> {
+fn normalize_recovery(v: &Value, manifest: &Map<String, Value>, config: &Value) -> R<Value> {
     reject_unknown(v, &RECOVERY_FIELDS)?;
     let m = v.as_object().unwrap();
     let mut out = Map::new();
@@ -905,7 +917,7 @@ fn normalize_recovery(v: &Value, manifest: &Map<String, Value>) -> R<Value> {
             }
             if resume == JobState::Replacing {
                 let Some(p) = phase else { return invalid() };
-                if manifest_phase.as_ref() != Some(&p) || manifest["config"]["outputMode"] != "replace" {
+                if manifest_phase.as_ref() != Some(&p) || config["outputMode"] != "replace" {
                     return invalid();
                 }
             } else if phase.is_some() || manifest_phase.is_some() || replacement_owned {
@@ -957,7 +969,10 @@ fn normalize_timings(v: &Value) -> R<Value> {
 /// ignored here), `items` normalizes the clip list at the point Node does.
 /// `items` answers the clips, and whether they are known to have ids all different already
 /// (the clips of a job that was checked, each id where it was).
-pub fn normalize_top(top: &Map<String, Value>, items: impl FnOnce() -> R<(std::sync::Arc<Vec<std::sync::Arc<super::Item>>>, bool)>) -> R<(Map<String, Value>, std::sync::Arc<Vec<std::sync::Arc<super::Item>>>)> {
+///
+/// The config is given apart from the other fields of the job normalized, and is `known` (the one
+/// the job has already) when `top` holds none.
+pub fn normalize_top(top: &Map<String, Value>, known: Option<&Arc<Config>>, items: impl FnOnce() -> R<(Items, bool)>) -> R<(Map<String, Value>, Arc<Config>, Items)> {
     // rejectUnknownFields(value, TOP_FIELDS)
     for k in top.keys() {
         if !TOP_FIELDS.contains(&k.as_str()) {
@@ -986,10 +1001,13 @@ pub fn normalize_top(top: &Map<String, Value>, items: impl FnOnce() -> R<(std::s
     out.insert("id".into(), Value::String(id));
     out.insert("state".into(), Value::String(state_s));
     out.insert("revision".into(), safe_integer(get(top, "revision"), false)?);
-    out.insert("config".into(), normalize_config(get(top, "config"))?);
+    let config = match (top.get("config"), known) {
+        (None, Some(k)) => k.clone(),
+        _ => Arc::new(Config::new(normalize_config(get(top, "config"))?)?),
+    };
     // (items: placed after config when written)
     let (items, unique) = items()?;
-    if !unique {
+    if !unique && !items.all_differ() {
         let mut seen = super::IdKeySet::with_capacity_and_hasher(items.len(), Default::default());
         if !items.iter().all(|i| seen.insert(i.id_key())) {
             return invalid();
@@ -1036,13 +1054,13 @@ pub fn normalize_top(top: &Map<String, Value>, items: impl FnOnce() -> R<(std::s
     optional(&mut out, top, "timings", normalize_timings)?;
     if let Some(r) = top.get("recovery") {
         if !r.is_null() {
-            let rec = normalize_recovery(r, &out)?;
+            let rec = normalize_recovery(r, &out, config.value())?;
             out.insert("recovery".into(), rec);
         }
     }
     let active = out.get("activeItemId").and_then(Value::as_str).map(str::to_string);
     if let Some(a) = &active {
-        if !items.iter().any(|i| i.id() == a) {
+        if items.position(a).is_none() {
             return invalid();
         }
     }
@@ -1053,7 +1071,7 @@ pub fn normalize_top(top: &Map<String, Value>, items: impl FnOnce() -> R<(std::s
     if state == JobState::PausedNetwork && resume_state != Some(JobState::Waiting) && active.is_none() {
         return invalid();
     }
-    let output_mode = out["config"]["outputMode"].as_str().unwrap_or("").to_string();
+    let output_mode = config.value()["outputMode"].as_str().unwrap_or("").to_string();
     let phase = out.get("replacementPhase").and_then(Value::as_str).map(ReplacementPhase::parse);
     if state == JobState::Replacing && (phase.is_none() || output_mode != "replace") {
         return invalid();
@@ -1085,5 +1103,5 @@ pub fn normalize_top(top: &Map<String, Value>, items: impl FnOnce() -> R<(std::s
         return invalid();
     }
     check_publication(&out)?;
-    Ok((out, items))
+    Ok((out, config, items))
 }

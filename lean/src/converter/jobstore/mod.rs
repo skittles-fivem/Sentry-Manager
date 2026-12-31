@@ -9,6 +9,7 @@
 //! again (Node: its frozen, trusted items).
 
 pub mod bodies;
+pub mod items;
 pub mod normalize;
 mod stream;
 pub mod states;
@@ -18,6 +19,7 @@ mod tests;
 use super::error::CError;
 use super::recovery::{self, Facts};
 use bodies::{Batch, Bodies};
+use items::Items;
 use normalize::{assert_safe_job_id, is_safe_id, is_sensitive_field, is_windows_reserved, se, Budget, TOP_FIELDS};
 use states::{ItemState, JobState, ReplacementPhase};
 use serde_json::{Map, Value};
@@ -39,6 +41,19 @@ pub const SUMMARY_NAME: &str = "summary.json";
 const REMOVED_PREFIX: &str = ".removed-";
 pub const JOURNAL_LIMIT_RECORDS: u64 = 1000;
 pub const JOURNAL_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
+/// a big job's journal at most (a reader, this one's or an older version's, takes LIMIT_BYTES)
+const JOURNAL_MOST_BYTES: u64 = 48 * 1024 * 1024;
+
+/// How many changes a job's journal takes before the job file is written whole again: more for a
+/// job with many clips, whose file takes longer to write while every change waits (of a big job a
+/// few clips are written again for each change, not dozens).
+fn journal_records(clips: usize) -> u64 {
+    JOURNAL_LIMIT_RECORDS.max(clips as u64 / 4)
+}
+/// ... and how long it gets (a change is about 4 KB, and more with a long list of lanes).
+fn journal_bytes(clips: usize) -> u64 {
+    JOURNAL_LIMIT_BYTES.max(clips as u64 * 4096).min(JOURNAL_MOST_BYTES)
+}
 const DIRECTORY_SYNC_UNSUPPORTED: [&str; 6] = ["EISDIR", "EINVAL", "EPERM", "EACCES", "ENOSYS", "ENOTSUP"];
 
 /// Where a clip's record is: in a `Bodies` file (once the store keeps it there), or in
@@ -335,32 +350,68 @@ impl ItemIn {
     fn resolve(&self, bodies: Option<&Arc<Bodies>>) -> R<Arc<Item>> {
         match self {
             ItemIn::Trusted(i) | ItemIn::Checked(i, _) => Ok(i.clone()),
-            ItemIn::Raw(v) => {
-                let i = Item::normalize(v)?;
-                if let Some(b) = bodies {
-                    i.keep_in(b);
-                }
-                Ok(i)
-            }
+            ItemIn::Raw(v) => Self::new(v, bodies),
         }
+    }
+    /// A clip of new content, kept in `bodies`.
+    fn new(v: &Value, bodies: Option<&Arc<Bodies>>) -> R<Arc<Item>> {
+        let i = Item::normalize(v)?;
+        if let Some(b) = bodies {
+            i.keep_in(b);
+        }
+        Ok(i)
     }
 }
 
-/// A validated job: its fields (normalized, in Node's order) and its clips.
+/// A job's config, normalized, with its JSON and its size: a job with many nodes has a long list
+/// of lanes in it, which is neither checked nor put into words again by a change that leaves it.
+#[derive(Debug)]
+pub struct Config {
+    value: Value,
+    json: String,
+    budget: Budget,
+}
+
+impl Config {
+    fn new(value: Value) -> R<Config> {
+        let mut budget = Budget::default();
+        budget.walk(&value, 1)?;
+        Ok(Config { json: serde_json::to_string(&value).unwrap(), budget, value })
+    }
+    pub fn value(&self) -> &Value {
+        &self.value
+    }
+}
+
+/// A validated job: its fields (normalized, in Node's order), its config and its clips.
 #[derive(Debug, Clone)]
 pub struct Manifest {
+    /// every field but its config and its clips
     pub top: Map<String, Value>,
+    /// shared, as its clips are
+    pub config: Arc<Config>,
     /// its clips, shared: a copy of the job (the runtime's, the store's last written, each
     /// snapshot's) is not a copy of its clip list
-    pub items: Arc<Vec<Arc<Item>>>,
+    pub items: Items,
 }
 
 impl Manifest {
     pub fn get(&self, key: &str) -> Option<&Value> {
-        self.top.get(key)
+        if key == "config" { Some(self.config()) } else { self.top.get(key) }
     }
     pub fn str(&self, key: &str) -> Option<&str> {
         self.top.get(key).and_then(Value::as_str)
+    }
+    /// Its fields with the config where it is written (a copy).
+    pub fn fields(&self) -> Map<String, Value> {
+        let mut out = Map::with_capacity(self.top.len() + 1);
+        for (k, v) in &self.top {
+            out.insert(k.clone(), v.clone());
+            if k == CONFIG_AFTER {
+                out.insert("config".into(), self.config().clone());
+            }
+        }
+        out
     }
     pub fn id(&self) -> &str {
         self.str("id").unwrap_or("")
@@ -376,10 +427,10 @@ impl Manifest {
         self.top.get("revision").and_then(Value::as_i64).unwrap_or(0)
     }
     pub fn config(&self) -> &Value {
-        self.top.get("config").unwrap_or(&Value::Null)
+        &self.config.value
     }
     pub fn item(&self, id: &str) -> Option<&Arc<Item>> {
-        self.items.iter().find(|i| i.id() == id)
+        self.items.position(id).map(|n| &self.items[n])
     }
     pub fn active_item(&self) -> Option<&Arc<Item>> {
         self.str("activeItemId").and_then(|a| self.item(a))
@@ -400,17 +451,12 @@ impl Manifest {
         };
         let mut items_written = false;
         for (k, v) in &self.top {
-            if k == "items" {
-                continue;
-            }
             push(if items_written { &mut tail } else { &mut head }, k, &serde_json::to_string(v).unwrap());
-            if k == "config" {
+            if k == CONFIG_AFTER {
+                push(&mut head, "config", &self.config.json);
                 push(&mut head, "items", "[");
                 items_written = true;
             }
-        }
-        if !items_written {
-            push(&mut head, "items", "[");
         }
         tail.push('}');
         (head, tail)
@@ -428,15 +474,34 @@ impl Manifest {
         out.push_str(&tail);
         out
     }
+    /// JSON.stringify(fields())
+    fn fields_json(&self) -> String {
+        let mut out = String::with_capacity(self.config.json.len() + 1024);
+        for (k, v) in &self.top {
+            out.push(if out.is_empty() { '{' } else { ',' });
+            out.push_str(&serde_json::to_string(k).unwrap());
+            out.push(':');
+            out.push_str(&serde_json::to_string(v).unwrap());
+            if k == CONFIG_AFTER {
+                out.push_str(",\"config\":");
+                out.push_str(&self.config.json);
+            }
+        }
+        out.push('}');
+        out
+    }
     /// The whole manifest as one value (a copy).
     pub fn to_value(&self) -> Value {
         serde_json::from_str(&self.to_json()).unwrap()
     }
 }
 
-fn items_json(items: &[Arc<Item>]) -> String {
+/// The field of a job its config follows (normalize_top always writes it).
+const CONFIG_AFTER: &str = "revision";
+
+fn items_json<'a>(items: impl Iterator<Item = &'a Arc<Item>>) -> String {
     let mut s = String::from("[");
-    for (i, it) in items.iter().enumerate() {
+    for (i, it) in items.enumerate() {
         if i > 0 {
             s.push(',');
         }
@@ -447,12 +512,44 @@ fn items_json(items: &[Arc<Item>]) -> String {
 }
 
 /// A change of a job (store.transition's patch): top-level fields, and the
-/// whole clip list when it changes. `Value::Null` clears a field where Node's
+/// clips when they change. `Value::Null` clears a field where Node's
 /// `null` does.
 #[derive(Debug, Clone, Default)]
 pub struct Patch {
     pub top: Map<String, Value>,
-    pub items: Option<Vec<ItemIn>>,
+    pub items: Option<ClipsIn>,
+}
+
+/// The clips of a change: the whole list, or a few clips of a list that is otherwise as it was
+/// (`few`: neither the store nor the caller then goes through the others).
+#[derive(Debug, Clone)]
+pub enum ClipsIn {
+    All(Vec<ItemIn>),
+    Few {
+        /// the list they are changes of
+        of: Items,
+        /// a clip by its place, with the id it has there
+        set: Vec<(usize, Value)>,
+        /// clips after the last
+        add: Vec<Value>,
+    },
+}
+
+impl ClipsIn {
+    /// The whole list, each clip as it is to be.
+    fn whole(self) -> Vec<ItemIn> {
+        match self {
+            ClipsIn::All(v) => v,
+            ClipsIn::Few { of, set, add } => {
+                let mut all: Vec<ItemIn> = of.iter().cloned().map(ItemIn::Trusted).collect();
+                for (n, v) in set {
+                    all[n] = ItemIn::Raw(v);
+                }
+                all.extend(add.into_iter().map(ItemIn::Raw));
+                all
+            }
+        }
+    }
 }
 
 impl Patch {
@@ -467,18 +564,23 @@ impl Patch {
     pub fn state(self, s: JobState) -> Patch {
         self.set("state", s.into())
     }
-    pub fn items(mut self, items: Vec<ItemIn>) -> Patch {
-        self.items = Some(items);
+    /// The whole clip list.
+    pub fn items(self, items: Vec<ItemIn>) -> Patch {
+        self.clips(ClipsIn::All(items))
+    }
+    pub fn clips(mut self, clips: ClipsIn) -> Patch {
+        self.items = Some(clips);
         self
     }
     /// The patch as a value (for kill-point hooks in tests): items as given.
     pub fn to_value(&self) -> Value {
         let mut m = self.top.clone();
-        if let Some(items) = &self.items {
+        if let Some(items) = self.items.clone() {
             m.insert(
                 "items".into(),
                 Value::Array(
                     items
+                        .whole()
                         .iter()
                         .map(|i| match i {
                             ItemIn::Trusted(t) | ItemIn::Checked(t, _) => t.value(),
@@ -497,14 +599,14 @@ impl Patch {
 pub fn normalize_manifest(value: &Value) -> R<Manifest> {
     normalize::preflight(value)?;
     let Some(m) = value.as_object() else { return Err(se("INVALID_MANIFEST")) };
-    let (top, items) = normalize::normalize_top(m, || {
+    let (top, config, items) = normalize::normalize_top(m, None, || {
         let Some(list) = m.get("items").and_then(Value::as_array) else { return Err(se("INVALID_MANIFEST")) };
         if list.len() > normalize::LIMIT_ITEMS {
             return Err(se("INVALID_MANIFEST"));
         }
-        Ok((Arc::new(list.iter().map(Item::normalize).collect::<R<Vec<_>>>()?), false))
+        Ok((list.iter().map(Item::normalize).collect::<R<Items>>()?, false))
     })?;
-    Ok(Manifest { top, items })
+    Ok(Manifest { top, config, items })
 }
 
 /// The clips of a merged change (`normalize_parts`).
@@ -514,21 +616,35 @@ enum Parts<'a> {
     /// keeps each clip's id at its place (the same list or one with clips changed in place)
     /// cannot break, so it is not checked again
     Given(&'a [ItemIn], Option<&'a Manifest>),
+    /// a few clips changed or added in the job (whose list the change was made on)
+    Few(&'a Manifest, &'a [(usize, Value)], &'a [Value]),
     /// the clips of `current` unchanged (the same clips, already checked)
     Same(&'a Manifest),
 }
 
-/// normalizeManifest of a merged change: `top` with `items`, where items the
-/// store made are trusted (their measured budget is added, not walked). A clip made of new
+impl<'a> Parts<'a> {
+    /// The job the change is of.
+    fn current(&self) -> Option<&'a Manifest> {
+        match self {
+            Parts::Given(_, c) => *c,
+            Parts::Few(c, ..) | Parts::Same(c) => Some(c),
+        }
+    }
+}
+
+/// normalizeManifest of a merged change: `top` (with no config: the one of the job it changes) with
+/// `items`, where items the store made are trusted (their measured budget is added, not walked). A clip made of new
 /// content is kept in `bodies`.
 fn normalize_parts(top: &Map<String, Value>, parts: Parts, bodies: Option<&Arc<Bodies>>) -> R<Manifest> {
     let count = match &parts {
         Parts::Given(i, _) => i.len(),
+        Parts::Few(m, _, add) => m.items.len() + add.len(),
         Parts::Same(m) => m.items.len(),
     };
+    let known = parts.current().filter(|_| !top.contains_key("config")).map(|m| &m.config);
     // preflightManifest of { ...top, items }
     let mut b = Budget { nodes: 1, string_units: 0, estimated: 0 };
-    let keys = top.len() + if top.contains_key("items") { 0 } else { 1 };
+    let keys = top.len() + usize::from(!top.contains_key("items")) + usize::from(known.is_some());
     b.estimated += keys as u64 + 2;
     // a key costs its string, not a node
     let key_cost = |k: &str| -> R<Budget> {
@@ -539,6 +655,10 @@ fn normalize_parts(top: &Map<String, Value>, parts: Parts, bodies: Option<&Arc<B
     };
     if !top.contains_key("items") {
         b.add(&key_cost("items")?)?;
+    }
+    if let Some(c) = known {
+        b.add(&key_cost("config")?)?;
+        b.add(&c.budget)?;
     }
     for (k, v) in top {
         b.add(&key_cost(k)?)?;
@@ -567,32 +687,64 @@ fn normalize_parts(top: &Map<String, Value>, parts: Parts, bodies: Option<&Arc<B
                 }
             }
         }
-        Parts::Same(m) => {
-            for t in m.items.iter() {
-                b.add(&t.budget)?;
+        Parts::Few(m, set, add) => {
+            // (the clips there were as one sum, without those that are replaced)
+            let mut all = *m.items.size();
+            for (n, _) in set.iter() {
+                all.minus(&m.items[*n].budget);
+            }
+            b.add(&all)?;
+            for v in set.iter().map(|(_, v)| v).chain(add.iter()) {
+                let mut x = Budget::default();
+                x.walk(v, 2)?;
+                b.add(&x)?;
             }
         }
+        Parts::Same(m) => b.add(m.items.size())?,
     }
-    let (top, items) = normalize::normalize_top(top, || match parts {
+    let (top, config, items) = normalize::normalize_top(top, known, || match parts {
         Parts::Same(m) => Ok((m.items.clone(), true)),
+        Parts::Few(m, set, add) => {
+            let make = |v: &Value| ItemIn::new(v, bodies);
+            let mut items = m.items.clone();
+            for (n, v) in set {
+                let item = make(v)?;
+                // (a clip keeps its id: they stay all different)
+                if item.id() != items[*n].id() {
+                    return Err(se("INVALID_MANIFEST"));
+                }
+                items.put(*n, item);
+            }
+            // (looked for among the clips there are only where the ids do not go up)
+            let mut unique = true;
+            let add = add.iter().map(|v| {
+                let item = make(v)?;
+                unique &= items.all_below(item.id());
+                Ok(item)
+            }).collect::<R<Vec<_>>>()?;
+            unique &= add.windows(2).all(|w| w[0].id() < w[1].id());
+            items.extend(add);
+            Ok((items, unique))
+        }
         Parts::Given(items, current) => {
             let items: Vec<Arc<Item>> = items.iter().map(|i| i.resolve(bodies)).collect::<R<_>>()?;
             // (each clip's id where the job, whose ids are all different, had it: still all different)
             let unique = current.is_some_and(|c| c.items.len() == items.len() && c.items.iter().zip(&items).all(|(a, b)| Arc::ptr_eq(a, b) || a.id() == b.id()));
-            Ok((Arc::new(items), unique))
+            Ok((items.into(), unique))
         }
     })?;
-    Ok(Manifest { top, items })
+    Ok(Manifest { top, config, items })
 }
 
 /// The moves a change makes (`JobState::to`, `ItemState::to`): the job's
 /// state, each clip it changes, and each clip it adds (queued, or skipped
 /// when it is converted already). A clip handed back unchanged is not
-/// looked at again. The refused clip's id is in `path`.
-fn check_moves(current: &Manifest, next: &Manifest) -> R<()> {
+/// looked at again (nor looked for, where `changed` has the places of those that are not). The
+/// refused clip's id is in `path`.
+fn check_moves(current: &Manifest, next: &Manifest, changed: Option<&[usize]>) -> R<()> {
     current.state().to(next.state())?;
     let mut by_id: Option<HashMap<&str, &Arc<Item>>> = None;
-    for (i, item) in next.items.iter().enumerate() {
+    for (i, item) in places(next, changed) {
         // (the same clip at the same place: not looked into)
         if current.items.get(i).is_some_and(|c| Arc::ptr_eq(c, item)) {
             continue;
@@ -600,6 +752,8 @@ fn check_moves(current: &Manifest, next: &Manifest) -> R<()> {
         let at = current.items.get(i).filter(|c| c.id() == item.id());
         let before = match at {
             Some(c) => Some(c),
+            // (one added: no clip of the job has its id, as was seen when the change was put together)
+            None if changed.is_some() => None,
             None => by_id.get_or_insert_with(|| current.items.iter().map(|c| (c.id(), c)).collect()).get(item.id()).copied(),
         };
         let to = item.state();
@@ -614,6 +768,14 @@ fn check_moves(current: &Manifest, next: &Manifest) -> R<()> {
         }
     }
     Ok(())
+}
+
+/// A job's clips with their places: those at `changed`, or all of them.
+fn places<'a>(m: &'a Manifest, changed: Option<&'a [usize]>) -> Box<dyn Iterator<Item = (usize, &'a Arc<Item>)> + 'a> {
+    match changed {
+        Some(c) => Box::new(c.iter().map(|n| (*n, &m.items[*n]))),
+        None => Box::new(m.items.iter().enumerate()),
+    }
 }
 
 // ---- files -------------------------------------------------------------------
@@ -1781,14 +1943,18 @@ impl JobStore {
 
     /// `kept`: the last revision on the disk. A record says it (`s`) when others before it may not
     /// be there yet; one without it was written with every earlier one on the disk.
-    fn journal_record(current: &Manifest, next: &Manifest, kept: i64) -> Option<String> {
+    ///
+    /// The config is in every record, though few change it: a record is all there is of the job's own
+    /// fields when it is the last one, and the versions before this one refuse a job without it. Only
+    /// its words are written again, not worked out.
+    fn journal_record(current: &Manifest, next: &Manifest, changed: Option<&[usize]>, kept: i64) -> Option<String> {
         if next.items.len() < current.items.len() {
             return None;
         }
         let mut set = String::from("[");
         let mut n = 0;
-        for (i, cur) in current.items.iter().enumerate() {
-            let nx = &next.items[i];
+        for (i, nx) in places(next, changed) {
+            let Some(cur) = current.items.get(i) else { break };
             if Arc::ptr_eq(nx, cur) {
                 continue;
             }
@@ -1802,12 +1968,11 @@ impl JobStore {
             set.push_str(&format!("[{},{}]", i, nx.json()));
         }
         set.push(']');
-        let add = &next.items[current.items.len()..];
         let s = if kept < current.revision() { format!("\"s\":{kept},") } else { String::new() };
-        let mut line = format!("{{\"r\":{},{s}\"top\":{},\"set\":{}", next.revision(), serde_json::to_string(&next.top).unwrap(), set);
-        if !add.is_empty() {
+        let mut line = format!("{{\"r\":{},{s}\"top\":{},\"set\":{}", next.revision(), next.fields_json(), set);
+        if next.items.len() > current.items.len() {
             line.push_str(",\"add\":");
-            line.push_str(&items_json(add));
+            line.push_str(&items_json(next.items.after(current.items.len())));
         }
         line.push_str("}\n");
         Some(line)
@@ -1906,18 +2071,29 @@ impl JobStore {
                 top.insert(k.clone(), v.clone());
             }
             top.insert("revision".into(), Value::from(current.revision() + 1));
-            let next = match &patch.items {
-                Some(i) => normalize_parts(&top, Parts::Given(i, Some(&current)), self.home(id).as_ref())?,
-                None => normalize_parts(&top, Parts::Same(&current), None)?,
+            // (the places of the clips changed and added, where they are known)
+            let mut changed: Option<Vec<usize>> = Some(vec![]);
+            let next = match patch.items {
+                // (their list is not the one last written: every clip counts as the change has it)
+                Some(i) if !matches!(&i, ClipsIn::Few { of, .. } if of.is(&current.items)) => {
+                    changed = None;
+                    normalize_parts(&top, Parts::Given(&i.whole(), Some(&current)), self.home(id).as_ref())?
+                }
+                Some(ClipsIn::Few { set, add, .. }) => {
+                    changed = Some(set.iter().map(|(n, _)| *n).chain((0..add.len()).map(|n| current.items.len() + n)).collect());
+                    normalize_parts(&top, Parts::Few(&current, &set, &add), self.home(id).as_ref())?
+                }
+                _ => normalize_parts(&top, Parts::Same(&current), None)?,
             };
-            if let Err(e) = check_moves(&current, &next) {
+            let changed = changed.as_deref();
+            if let Err(e) = check_moves(&current, &next, changed) {
                 super::say::warn_each("refused-change", format!("[CONVERTER] A change of job {} was refused: {}{}", id, e.message, e.path.as_deref().map(|p| format!(" (clip {p:?})")).unwrap_or_default()));
                 return Err(e);
             }
             let paths = self.ensure_job_directory(id)?;
-            let line = journal.filter(|j| j.records < JOURNAL_LIMIT_RECORDS).and_then(|_| Self::journal_record(&current, &next, sync.lock().kept));
+            let line = journal.filter(|j| j.records < journal_records(next.items.len())).and_then(|_| Self::journal_record(&current, &next, changed, sync.lock().kept));
             let written = match (&line, journal) {
-                (Some(l), Some(j)) if j.bytes + l.len() as u64 <= JOURNAL_LIMIT_BYTES => {
+                (Some(l), Some(j)) if j.bytes + l.len() as u64 <= journal_bytes(next.items.len()) => {
                     Self::append_journal(&sync, &paths, l, j.bytes, next.revision())?;
                     Some(JournalState { records: j.records + 1, bytes: j.bytes + l.len() as u64 })
                 }
@@ -2084,12 +2260,7 @@ fn own_all(holder: &Map<String, Value>, owned: &mut Map<String, Value>) {
 
 /// summarize(manifest): all of it but its clip list, the clip results counted.
 pub fn summarize(m: &Manifest) -> Value {
-    let mut out = Map::new();
-    for (k, v) in &m.top {
-        if k != "items" {
-            out.insert(k.clone(), v.clone());
-        }
-    }
+    let mut out = m.fields();
     out.insert("items".into(), Value::Array(vec![]));
     let mut owned = Map::new();
     own_all(&m.top, &mut owned);

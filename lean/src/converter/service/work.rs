@@ -497,12 +497,7 @@ impl Service {
             // (the ids to queue are taken first, so the clips themselves go to the store without
             // a copy: a quarter of a big job's clips at a time)
             let queued: Vec<String> = batch.iter().filter(|it| item_state(it) == ItemState::Queued).map(|it| it["id"].as_str().unwrap().to_string()).collect();
-            self.update(rt, move |s| {
-                let mut items: Vec<ItemIn> = Vec::with_capacity(s.manifest.items.len() + batch.len());
-                items.extend(s.manifest.items.iter().cloned().map(ItemIn::Trusted));
-                items.extend(batch.into_iter().map(ItemIn::Raw));
-                Some(Patch::new().items(items))
-            })?;
+            self.update(rt, move |s| Some(Patch::new().clips(ClipsIn::Few { of: s.manifest.items.clone(), set: vec![], add: batch })))?;
             if self.0.o.discovery_batch_size > 1 {
                 *last_flush = (self.0.o.now)();
             }
@@ -1468,7 +1463,7 @@ impl Service {
             let finished = merge(&s.item(&id).unwrap_or(Value::Null), &completed);
             let counters = contracts::add_completed_file(s.manifest.get("counters").unwrap_or(&Value::Null), &finished);
             let items = with_item(&s.manifest, &id, |_| finished.clone());
-            Some(Patch::new().state(JobState::Waiting).set("activeItemId", Value::Null).set("ownedPaths", Value::Null).set("ownedArtifacts", Value::Null).set("publicationArtifact", Value::Null).set("counters", counters).items(items))
+            Some(Patch::new().state(JobState::Waiting).set("activeItemId", Value::Null).set("ownedPaths", Value::Null).set("ownedArtifacts", Value::Null).set("publicationArtifact", Value::Null).set("counters", counters).clips(items))
         })?;
         Ok(())
     }
@@ -2307,7 +2302,7 @@ impl Service {
                 let finished = merge(&was, &completed);
                 let counters = contracts::add_completed_file(s.manifest.get("counters").unwrap_or(&Value::Null), &finished);
                 let items = with_item(&s.manifest, &id, |_| finished.clone());
-                Some(p.set("counters", counters).items(items))
+                Some(p.set("counters", counters).clips(items))
             }, || {
                 // (the next clip's save may begin: its own records follow this one)
                 if slot_ms == 0 {
@@ -2345,7 +2340,7 @@ impl Service {
                 }
             }
             let timings = contracts::add_item_timings(s.manifest.get("timings"), &phases);
-            Some(Patch::new().set("timings", timings).items(with_item(&s.manifest, &id, |it| merge(it, &changes))))
+            Some(Patch::new().set("timings", timings).clips(with_item(&s.manifest, &id, |it| merge(it, &changes))))
         });
         Self::set_ownership(rt, &id, retained);
         let mut fields = vec![
