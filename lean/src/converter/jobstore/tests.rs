@@ -1316,3 +1316,24 @@ fn a_few_clips_changed_after_a_failed_flush_write_the_job_as_it_was_given() {
     assert_eq!([0, 1, 2].map(|n| read.items[n].value()["attempts"].as_i64().unwrap()), [1, 2, 0]);
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn the_clips_of_a_cancelled_job_end_without_the_job_being_written_whole_for_each() {
+    let root = tmp("cancelled-in-hand");
+    let (store, m) = journaled(&root, "job-a", 6);
+    let end = |m: &Manifest, at: usize| ClipsIn::Few { of: m.items.clone(), set: vec![(at, { let mut v = m.items[at].value(); v["state"] = json!("cancelled"); v })], add: vec![] };
+    let whole = |root: &Path| fs::metadata(root.join("job-a").join(MANIFEST_NAME)).unwrap().ino();
+    let was = whole(&root);
+    let mut now = m;
+    for at in 0..5 {
+        now = store.transition("job-a", Patch::new().state(JobState::Cancelled).clips(end(&now, at))).unwrap();
+    }
+    assert_eq!(whole(&root), was, "each is one line of the journal");
+    assert!(store.last_written.lock().unwrap().contains_key("job-a"));
+    assert_eq!(quiet(&root).load("job-a").unwrap().unwrap().to_json(), now.to_json());
+    // with the last one it has ended, and nothing of it is kept
+    now = store.transition("job-a", Patch::new().state(JobState::Cancelled).clips(end(&now, 5))).unwrap();
+    assert!(!store.last_written.lock().unwrap().contains_key("job-a") && !store.homes.lock().unwrap().contains_key("job-a") && !store.syncs.lock().unwrap().contains_key("job-a"));
+    assert_eq!(quiet(&root).load("job-a").unwrap().unwrap().to_json(), now.to_json());
+    fs::remove_dir_all(&root).unwrap();
+}

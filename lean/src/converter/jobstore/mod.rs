@@ -2146,13 +2146,16 @@ impl JobStore {
                     next.items[*n].keep_in(&home);
                 }
             }
+            // (a job that is cancelled has a change for each clip in hand still to come, thousands with
+            // many nodes: with nothing kept of it each read the job back and wrote it whole)
+            let ended = next.state().is_terminal() && !(next.state() == JobState::Cancelled && next.items.iter().any(|i| i.state().is_in_flight()));
             match written {
-                Some(w) if !next.state().is_terminal() => self.remember_written(id, &paths, &next, w),
+                Some(w) if !ended => self.remember_written(id, &paths, &next, w),
                 _ => {
                     self.last_written.lock().unwrap().remove(id);
                 }
             }
-            if next.state().is_terminal() {
+            if ended {
                 // (its clips stay where they are kept for as long as a copy of the job holds them)
                 self.homes.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
                 // (the change made now still holds its own until it is on the disk)
