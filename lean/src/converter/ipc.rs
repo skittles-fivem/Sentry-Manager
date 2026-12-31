@@ -1246,17 +1246,22 @@ impl Bridge {
         Ok(())
     }
 
-    /// checkLaneEncoders(config, devices): a lane on a GPU that cannot encode the codec is refused
+    /// checkLaneEncoders(config, devices): a lane on a GPU that cannot encode the codec is refused.
+    /// Not a node that is off (what it can is not known: the job goes on without it until it is back),
+    /// and with only nodes converting not one whose CPU encodes what its GPU cannot.
     fn check_lane_encoders(&self, config: &Value) -> R<()> {
         let Some(lanes) = config["lanes"].as_array() else { return Ok(()) };
         let Some(devices) = self.extras().devices else { return Ok(()) };
         // (lanes are not checked against a list without the paired nodes)
         let Ok(known) = devices() else { return fail("OPERATION_FAILED") };
-        let list = known["devices"].as_array().cloned().unwrap_or_default();
+        let list: std::collections::HashMap<&str, &Value> = known["devices"].as_array().into_iter().flatten().filter_map(|d| Some((d["id"].as_str()?, d))).collect();
+        let codec = config["codec"].as_str().unwrap_or("");
+        let only_nodes = contracts::lanes_total_here(&config["lanes"]) == 0;
         for lane in lanes {
-            let Some(d) = list.iter().find(|d| d["id"] == lane["device"]) else { continue };
-            let codec = config["codec"].as_str().unwrap_or("");
-            if lane["concurrency"].as_i64().unwrap_or(0) > 0 && d["encoders"].get(codec).is_some_and(Value::is_null) {
+            let Some(d) = lane["device"].as_str().and_then(|id| list.get(id)) else { continue };
+            let off = d["kind"] == "node" && d["online"] == json!(false);
+            let on_its_cpu = only_nodes && d["cpuFallback"][codec].as_str().is_some_and(|e| !e.is_empty());
+            if lane["concurrency"].as_i64().unwrap_or(0) > 0 && !off && !on_its_cpu && d["encoders"].get(codec).is_some_and(Value::is_null) {
                 let name: String = d["name"].as_str().filter(|n| !n.is_empty()).or(d["id"].as_str()).unwrap_or("").chars().take(128).collect();
                 return fail_with("DEVICE_UNSUPPORTED", json!({ "device": name, "codec": codec }));
             }
@@ -1874,6 +1879,38 @@ mod tests {
         set("completed", 9);
         assert_eq!(ask(), (1, 9));
         assert_eq!(ask(), (0, 9));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// "Set all nodes" gives also the nodes that are off their number: Start takes it. One whose GPU
+    /// cannot, but whose CPU does it, is taken while only nodes convert (else its clips come here).
+    #[test]
+    fn a_start_takes_nodes_that_are_off_and_those_whose_cpu_does_the_codec() {
+        let base = std::env::temp_dir().join(format!("lean-start-off-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("allowed/src")).unwrap();
+        let caps = capabilities(&json!({ "separatePublication": "native-atomic", "ownershipCleanup": "atomic-expected-ownership", "replacement": "available" }));
+        let bridge = Bridge::new(Arc::new(Fake::default()), Arc::new(Guard(base.clone())), caps);
+        let node = |id: &str, online: bool, h265: Value| json!({ "id": id, "kind": "node", "name": id, "online": online, "encoders": { "h265": h265, "av1": null } });
+        let mut on_cpu = node("node:cccccccccccc@pci:0000:01:00.0", true, json!("hevc_nvenc"));
+        on_cpu["cpuFallback"] = json!({ "h265": "libx265", "av1": "libsvtav1" });
+        let devices = json!([{ "id": "cpu", "kind": "cpu", "name": "CPU", "encoders": { "h265": "libx265", "av1": "libsvtav1" } }, node("node:aaaaaaaaaaaa", true, json!("hevc_nvenc")), node("node:bbbbbbbbbbbb", false, Value::Null), on_cpu]);
+        bridge.set_extras(Extras { devices: Some(Arc::new(move || Ok(json!({ "devices": devices })))), auto: None, benchmark: None });
+        let start = |codec: &str, lanes: &[&str]| {
+            let lanes: Vec<Value> = lanes.iter().map(|d| json!({ "device": d, "concurrency": 8 })).collect();
+            bridge.invoke("start", Some(json!({
+                "sourceRoot": base.join("allowed/src"), "destinationRoot": null, "codec": codec, "profileId": "balanced", "networkMode": "direct",
+                "outputMode": "replace", "includedGroups": ["RecentClips"], "replacementConfirmed": true, "lanes": lanes
+            })), None)
+        };
+        let (on, off, cpu_does) = ("node:aaaaaaaaaaaa", "node:bbbbbbbbbbbb", "node:cccccccccccc@pci:0000:01:00.0");
+        for (codec, lanes) in [("h265", vec![on, off]), ("h265", vec!["cpu", off]), ("av1", vec![off, cpu_does])] {
+            let r = start(codec, &lanes);
+            assert_eq!(r["ok"], true, "{codec} {lanes:?}: {r}");
+        }
+        for (lanes, named) in [(vec![off, on], on), (vec!["cpu", cpu_does], cpu_does)] {
+            let r = start("av1", &lanes);
+            assert_eq!((&r["error"]["code"], &r["error"]["details"]["device"]), (&json!("DEVICE_UNSUPPORTED"), &json!(named)), "{r}");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

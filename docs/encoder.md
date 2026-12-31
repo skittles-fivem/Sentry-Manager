@@ -381,10 +381,10 @@ own rows set to **Off** nothing here can take it, so the node encodes it on
 its **CPU** instead: at most two such clips at once, and only while the node
 has the memory for it (the others wait their turn). The clip then shows the
 CPU encoder (libx265 or libsvtav1), and the logs of both servers say so. This
-needs the same build on the node. It is for automatic conversion and for a GPU
-that fails during a conversion: one you start yourself is still refused while
-the node's GPU is known not to encode the chosen codec (set a number on the
-node's CPU row for that).
+needs the same build on the node. While one of this server's own rows is on, a
+conversion you start yourself is refused if a node's GPU is known not to encode
+the chosen codec (set that row to 0, or a number on the node's CPU row). A node
+that is off is never a reason to refuse one: what it can encode is not known.
 
 A node tests each GPU with a short encode before it uses it, also while it
 converts. A GPU that fails that test is tested again after a minute, then after
