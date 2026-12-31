@@ -3,6 +3,7 @@
 
 import { scope, clientId } from './core.js';
 import { errorWords } from '/web/clipFailure.js';
+import { manyAtWork, workWords } from '/web/nodeFleet.js';
 
 export const ACTIVE = new Set([
   'discovering',
@@ -344,6 +345,7 @@ export const currentSnapshot = () => live.snap;
 /** Hardware comes from /api/stats.encoder, never the numeric clip counter. */
 export function hardwareLabel(snapshot, encoder) {
   if (encoder?.jobId !== snapshot?.id) return '';
+  if (manyAtWork(encoder)) return workWords(encoder);
   const devices = encoder.devices?.length
     ? encoder.devices
     : encoder.device

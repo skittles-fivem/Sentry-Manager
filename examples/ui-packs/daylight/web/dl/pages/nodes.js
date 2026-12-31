@@ -3,8 +3,10 @@
 
 import { api, esc, enc, icon, plural, when, chip, emptyState, details, confirmDialog, promptDialog, toast, fail, busy, liveDraw } from '../core.js';
 import { state } from '../state.js';
+import { nodesHtml, wireNodes, FEW } from '/web/nodeFleet.js';
 
 let saving = false;
+const FLEET = { key: 'dl:nodes', noun: { one: 'helper', many: 'helpers' }, classes: { btn: 'btn btn-sm' } };
 const once = (fn) => async (...a) => {
   if (saving) return;
   saving = true;
@@ -17,7 +19,7 @@ export async function render(ctx) {
   let benches = {};
   const load = async () => {
     data = await api('/api/nodes');
-    benches = Object.fromEntries(await Promise.all(data.nodes.map(async (n) => [n.id, (await api(`/api/nodes/${enc(n.id)}/benchmark`).catch(() => ({}))).benchmark || null])));
+    benches = Object.fromEntries(data.nodes.map((n) => [n.id, n.benchmark || null]));
   };
   await load();
   if (!ctx.alive()) return;
@@ -78,7 +80,7 @@ export async function render(ctx) {
     view.innerHTML = `<div class="page">
       <div class="page-head"><div><h1>Helper servers</h1><p class="lede">Other computers running Sentry Manager can convert clips for this one (these are called Nodes). They never get your passwords and never touch your footage directly.</p></div></div>
       <section><h2 style="margin-bottom:14px">Helpers this server uses</h2>
-        ${data.nodes.length ? `<ul class="grid grid-2" style="padding:0;margin:0">${data.nodes.map(nodeCard).join('')}</ul>` : emptyState({ art: 'nodes', title: 'No helpers yet', text: 'Pair another server below and conversions get faster.' })}
+        ${data.nodes.length > FEW ? `<div class="card">${nodesHtml(data.nodes, (n) => `<ul style="padding:0;margin:0;list-style:none">${nodeCard(n)}</ul>`, FLEET)}</div>` : data.nodes.length ? `<ul class="grid grid-2" style="padding:0;margin:0">${data.nodes.map(nodeCard).join('')}</ul>` : emptyState({ art: 'nodes', title: 'No helpers yet', text: 'Pair another server below and conversions get faster.' })}
         <form class="card section stack" id="add-node"><h3>Pair a helper</h3>
           <p class="muted small">On the other server, open Settings → Helper servers → “Let another server use this one” → Show pairing code.</p>
           <div class="form-grid"><label class="field"><span>Its address</span><input class="input" name="address" placeholder="192.168.1.30 or nas.local:9000" autocomplete="off" autocapitalize="none" spellcheck="false" required></label>
@@ -96,6 +98,7 @@ export async function render(ctx) {
           : '<p class="muted">This server runs without its own HTTPS (TLS_MODE=off), so it can’t help another server: the main server must be able to check its certificate.</p>'}
       </div></section></div>`;
     wire();
+    wireNodes(view, FLEET.key, draw);
   };
   const refresh = async () => { try { await load(); } catch (err) { return fail(err); } if (ctx.alive()) draw(); return undefined; };
   const nodeOf = (id) => data.nodes.find((n) => n.id === id);

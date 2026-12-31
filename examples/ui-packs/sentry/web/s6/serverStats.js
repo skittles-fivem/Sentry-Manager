@@ -1,6 +1,7 @@
 import { plural } from './format.js';
 // Drawing helpers retained from Original so all measurements remain reachable.
 import { esc } from './core.js';
+import { nodeRows } from '/web/nodeFleet.js';
 
 const fin = (n) => typeof n === 'number' && Number.isFinite(n);
 const clampPct = (n) => Math.max(0, Math.min(100, Math.round((fin(n) ? n : 0) * 10) / 10));
@@ -331,15 +332,20 @@ function serversPower(p, energy) {
         'not measured',
     );
   const rows = [['This server', line(p.totalW, p.cpuW, p.gpuW, p.cpuUnavailable)]];
-  for (const n of p.nodes)
-    rows.push([
+  const nodes = nodeRows(
+    's6:power',
+    p.nodes,
+    (n) => [
       n.name,
       !n.online
         ? '<span class="muted">offline</span>'
         : fin(n.totalW) || CPU_NA_SHORT[n.cpuUnavailable]
           ? line(n.totalW, n.cpuW, n.gpuW, n.cpuUnavailable)
           : '<span class="muted">unknown</span>',
-    ]);
+    ],
+    (list) => ndKv(list, ' nd-kv-servers'),
+  );
+  rows.push(...nodes.rows);
   const reporting =
     fin(c.reporting) && fin(c.servers) && c.reporting < c.servers
       ? ` (${c.reporting} of ${c.servers} reporting)`
@@ -354,6 +360,7 @@ function serversPower(p, energy) {
       ],
       ' nd-kv-servers',
     ) +
+    nodes.fold +
     '</div>'
   );
 }

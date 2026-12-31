@@ -13,7 +13,8 @@ import {
   $, $$, esc, icon, api, invoke, state, current, footageRoot, bytes, plural, pct, num, dur, when, ago, fin, ring, meter, toast,
   confirmDialog, openDialog, store, empty, liveDraw, watts, hourName, clockPref
 } from '../core.js';
-import { splitDevices, deviceLabel, laneValue, jobLanes, groupMemory, groupBodyId, wireGroups } from '../nodelanes.js';
+import { manyAtWork, serversAtWork, drawServers, nodesLine } from '/web/nodeFleet.js';
+import { splitDevices, deviceLabel, laneValue, jobLanes, groupMemory, groupBodyId, wireGroups, clampLane, foldGroups } from '../nodelanes.js';
 import { follow, onBenchmark, streamReady, counts, Pace, ACTIVE, PAUSED, STATE_TEXT, CODEC, PROFILES, GROUPS, explain, apply, refreshCurrent } from '../conv.js';
 
 const LANE_COLORS = ['#46f0a8', '#9b7dff', '#2fd6d8', '#e86ee0', '#ffd27a', '#8fd0ff'];
@@ -82,7 +83,7 @@ export default {
       const active = snap && ACTIVE.has(snap.state);
       // the lanes from /api/stats; until it answers, one light per clip at work
       const busyNow = snap ? (snap.progress?.encodingNow ?? c.working) : 0;
-      const workers = enc?.workers?.length ? enc.workers : Array.from({ length: busyNow }, (_, i) => ({ itemId: `w${i}` }));
+      const workers = enc?.workers?.length ? enc.workers : Array.from({ length: Math.min(64, busyNow) }, (_, i) => ({ itemId: `w${i}` }));
       const devs = [...new Set(workers.map((w) => w.node || w.deviceId || w.device || (w.hardware ? 'gpu' : 'cpu')))];
       const lanesHtml = (active ? workers : []).map((w, i) => {
         const key = w.node || w.deviceId || w.device || (w.hardware ? 'gpu' : 'cpu');
@@ -132,7 +133,7 @@ export default {
           <div class="stat"><span class="stat-label">Time left</span><span class="stat-val">${active && !paused ? dur(p.leftMs) : '—'}</span><span class="muted tiny">started ${esc(when(snap.createdAt))}</span></div>
           <div class="stat"><span class="stat-label">${cfg.outputMode === 'separate' ? 'Copies smaller by' : 'Saved'}</span><span class="stat-val">${bytes(saved)}</span><span class="muted tiny">${src ? `${pct((saved / src) * 100)} of ${bytes(src)}` : ''}</span></div>
           <div class="stat"><span class="stat-label">Working now</span><span class="stat-val">${prog.encodingNow ?? c.working}</span><span class="muted tiny">${prog.waitingOnNode || prog.preparing || prog.finishing ? [prog.waitingOnNode ? `${plural(prog.waitingOnNode, 'clip')} waiting on nodes` : '', prog.preparing ? `${prog.preparing} getting ready` : '', prog.finishing ? `${prog.finishing} being checked or saved` : ''].filter(Boolean).join(' · ') : enc?.run?.wh ? `${num(enc.run.wh, 1)} Wh so far${enc.run.nodeWh > 0 ? ` (${num(enc.run.nodeWh, 1)} on nodes)` : ''}` : ''}</span></div>
-          ${power?.combined && power.nodes?.length ? `<div class="stat"><span class="stat-label">All servers</span><span class="stat-val">${watts(power.combined.totalW)}</span><span class="muted tiny">${esc([`this ${fin(power.totalW) ? Math.round(power.totalW) : '—'}`, ...power.nodes.map((n) => `${n.name} ${n.online && fin(n.totalW) ? Math.round(n.totalW) : n.online ? '?' : 'off'}`)].join(' · '))}</span></div>` : ''}
+          ${power?.combined && power.nodes?.length ? `<div class="stat"><span class="stat-label">All servers</span><span class="stat-val">${watts(power.combined.totalW)}</span><span class="muted tiny">${esc([`this ${fin(power.totalW) ? Math.round(power.totalW) : '—'}`, ...nodesLine(power.nodes, (n) => `${n.name} ${n.online && fin(n.totalW) ? Math.round(n.totalW) : n.online ? '?' : 'off'}`)].join(' · '))}</span></div>` : ''}
           <div class="stat"><span class="stat-label">Problems</span><span class="stat-val" style="${c.failed ? 'color:var(--bad)' : ''}">${c.failed}</span><span class="muted tiny">${c.skipped ? `${c.skipped} skipped` : ''}</span></div>
         </div>`;
       const ctrlHtml = `        ${active && !lanes ? `<div class="row" style="margin-top:18px"><span class="small">Conversions at once</span><div class="stepper" role="group" aria-label="Conversions at once"><button class="btn ghost" type="button" data-conc="-1" aria-label="Fewer at once">−</button><output id="conc">${cfg.concurrency || 1}</output><button class="btn ghost" type="button" data-conc="1" aria-label="More at once">+</button></div></div>` : ''}
@@ -148,11 +149,12 @@ export default {
         </div>
         ${snap.error?.code ? `<p class="note bad" style="margin-top:14px">${esc(explain(snap.error))}</p>` : ''}
         ${backupCleanupHtml(snap.backupCleanup, esc, 'backup-cleanup')}`;
-      const shape = JSON.stringify([snap.id, active ? (paused ? 'paused' : 'run') : snap.state, lanes, cfg.concurrency, c.failed > 0, snap.error?.code || '', snap.backupCleanup || null]);
+      const shape = JSON.stringify([snap.id, devices.length, active ? (paused ? 'paused' : 'run') : snap.state, lanes, cfg.concurrency, c.failed > 0, snap.error?.code || '', snap.backupCleanup || null]);
       if (shape !== liveShape || !$('#live-ctrl', el)) {
         liveShape = shape;
         el.innerHTML = `<div id="live-head">${headHtml}</div><div id="live-stats">${statsHtml}</div><div id="live-ctrl">${ctrlHtml}</div>`;
         wireGroups(el, groupMem);
+        foldLanes(el, true);
       } else {
         $('#live-head', el).innerHTML = headHtml;
         $('#live-stats', el).innerHTML = statsHtml;
@@ -162,17 +164,17 @@ export default {
     function laneSteppers(lanes, live) {
       const devs = devices.length ? devices : lanes.map((l) => ({ id: l.device, name: l.device }));
       const running = jobLanes(devs, lanes);
-      const valueOf = (d) => (live ? running.get(d.id) || 0 : laneNext(d));
+      const valueOf = (d) => clampLane(devAnswer, d, live ? running.get(d.id) || 0 : laneNext(d));
       const scope = live ? 'live' : 'next';
       let color = 0;
       const row = (d, label) => `<div class="lane-row" style="--c:${LANE_COLORS[color++ % LANE_COLORS.length]}"><span class="swatch"></span><span><b>${esc(label)}</b>${d.encoders ? `<br><span class="muted tiny">${d.deviceId === 'cpu' ? 'its CPU cores · slower than a GPU' : ['h265', 'av1'].filter((k) => d.encoders?.[k]).map((k) => CODEC[k]).join(' · ') || (d.online === false ? 'offline' : 'no hardware encoder')}</span>` : ''}</span>
-          <div class="stepper" role="group" aria-label="${esc(d.name || d.id)}: conversions at once"><button class="btn ghost" type="button" data-lane="${esc(d.id)}" data-step="-1" data-live="${live ? 1 : 0}" aria-label="Fewer">−</button><output data-lane-value>${valueOf(d)}</output><button class="btn ghost" type="button" data-lane="${esc(d.id)}" data-step="1" data-live="${live ? 1 : 0}" aria-label="More">+</button></div></div>`;
+          <div class="stepper" role="group" aria-label="${esc(d.name || d.id)}: conversions at once"><button class="btn ghost" type="button" data-lane="${esc(d.id)}" data-step="-1" data-live="${live ? 1 : 0}" aria-label="Fewer">−</button><output data-lane-value="${esc(d.id)}">${valueOf(d)}</output><button class="btn ghost" type="button" data-lane="${esc(d.id)}" data-step="1" data-live="${live ? 1 : 0}" aria-label="More">+</button></div></div>`;
       const { own, nodes } = splitDevices(devs);
       // each node that lists its GPUs: a constellation of its own, opened from its header
       const groups = nodes.map((g) => {
-        const total = g.devices.reduce((n, d) => n + (Number(valueOf(d)) || 0), 0);
+        const total = g.devices.reduce((n, d) => n + valueOf(d), 0);
         const c = LANE_COLORS[color % LANE_COLORS.length];
-        return `<div class="lane-group${g.online ? '' : ' offline'}${total ? '' : ' is-off'}" style="--c:${c}" data-group-box>
+        return `<div class="lane-group${g.online ? '' : ' offline'}${total ? '' : ' is-off'}" style="--c:${c}" data-group-box data-nf-name="${esc(g.name)}" data-nf-off="${g.online ? 0 : 1}">
           <button type="button" class="lane-group-h" data-node-group="${scope}|${esc(g.key)}" aria-expanded="false" aria-controls="${groupBodyId(scope, g.key)}">
             <span class="swatch"></span><span class="lane-group-n"><b>${esc(g.name)}</b><span class="muted tiny">${g.online ? 'Online' : 'Offline: check it under Nodes'} · ${plural(g.devices.length, 'device')}</span></span>
             <span class="chip lane-group-t" data-group-total>${total ? `${total} at once` : 'Off'}</span><span class="chev" aria-hidden="true">${icon('right')}</span></button>
@@ -188,6 +190,32 @@ export default {
         if (out) out.textContent = n ? `${n} at once` : 'Off';
         box.classList.toggle('is-off', n === 0);
       });
+      folds.get(root)?.refresh();
+    }
+    // many nodes: folded, with one number for all of them
+    const folds = new Map();
+    function foldLanes(root, live) {
+      folds.set(root, foldGroups(root, `aurora:${live ? 'live' : 'next'}`, {
+        answer: () => devAnswer, codec: () => (live ? snap?.config?.codec : form.codec),
+        done: (text) => toast(text), classes: { input: 'input', btn: 'btn', field: 'field' },
+        set: async (ids, n) => {
+          if (live) return setLive(new Map(ids.map((id) => [id, n])));
+          for (const id of ids) form.lanes[id] = n;
+          saveForm();
+          for (const o of root.querySelectorAll('[data-lane-value]')) if (ids.includes(o.dataset.laneValue)) o.textContent = n;
+          groupTotals(root);
+          cpuNote();
+        }
+      }));
+    }
+    /** The running job's numbers with those of `changed` (device → number); false when the server refused. */
+    async function setLive(changed) {
+      const running = jobLanes(devices, window.SentryVehicleEncoding.deviceLanes(snap.config, devAnswer));
+      for (const [id, n] of changed) running.set(id, n);
+      const lanes = [...running].map(([device, n]) => ({ device, concurrency: clampLane(devAnswer, { id: device }, n) }));
+      const r = await invoke('setLanes', { jobId: snap.id, lanes });
+      if (r.ok) apply(r.value); else toast(explain(r.error), 'bad');
+      return r.ok;
     }
 
     // ---------- lanes (from /api/stats) ----------
@@ -197,6 +225,12 @@ export default {
       const active = snap && ACTIVE.has(snap.state);
       panel.hidden = !active || !workers.length;
       if (panel.hidden) return;
+      // (many nodes, or more clips than there is a row for: a line for each server)
+      if (manyAtWork(enc)) {
+        $('#lanes-sub', body).textContent = '';
+        drawServers($('#lanes', body), serversAtWork(enc, { lanes: snap.config?.lanes, devices, power }), { key: 'aurora:servers', classes: { input: 'input', btn: 'btn sm' } });
+        return;
+      }
       const keys = [...new Set(workers.map((w) => w.node || w.deviceId || w.device || (w.hardware ? 'gpu' : 'cpu')))];
       $('#lanes-sub', body).textContent = (enc.devices || []).map((d) => `${d.name || 'CPU'}: ${d.workers}${fin(d.video) ? ` · video ${pct(d.video)}` : ''}`).join(' · ');
       $('#lanes', body).innerHTML = workers.map((w) => {
@@ -277,7 +311,7 @@ export default {
       if (form.keepOffTarget && !['custom', 'quality'].includes(form.profileId)) cfg.keepOffTarget = true;
       if (form.keepLarger && ['custom', 'quality'].includes(form.profileId)) cfg.keepLarger = true;
       if (multiDevice()) {
-        const lanes = devices.map((d) => ({ device: d.id, concurrency: Number(laneNext(d)) })).filter((l) => l.concurrency > 0);
+        const lanes = devices.map((d) => ({ device: d.id, concurrency: clampLane(devAnswer, d, laneNext(d)) })).filter((l) => l.concurrency > 0);
         if (!lanes.length) throw new Error('Set at least one device to convert.');
         cfg.lanes = lanes;
       } else cfg.concurrency = Math.max(1, Math.min(64, Number(form.concurrency) || 1));
@@ -336,6 +370,7 @@ export default {
           ${busy ? `<p class="muted small" id="f-busy" role="status">A conversion is running${runVeh ? ` (${esc(runVeh.name)})` : ''}. Start this one when it finishes, or turn on Automatic conversion for this vehicle below.</p>` : ''}
         </form>`;
       wireGroups(panel, groupMem);
+      foldLanes(panel, false);
       showSaved(v);
       cpuNote();
     }
@@ -545,14 +580,10 @@ export default {
         const delta = Number(lane.dataset.step);
         if (lane.dataset.live === '1' && snap) {
           const running = jobLanes(devices, window.SentryVehicleEncoding.deviceLanes(snap.config, devAnswer));
-          const cur = devices.map((d) => ({ device: d.id, concurrency: running.get(d.id) || 0 }));
-          const row = cur.find((l) => l.device === id) || (cur.push({ device: id, concurrency: 0 }), cur[cur.length - 1]);
-          row.concurrency = Math.max(0, Math.min(64, row.concurrency + delta));
-          const r = await invoke('setLanes', { jobId: snap.id, lanes: cur });
-          if (r.ok) apply(r.value); else toast(explain(r.error), 'bad');
+          await setLive(new Map([[id, clampLane(devAnswer, { id }, (running.get(id) || 0) + delta)]]));
         } else {
           const d = devices.find((x) => x.id === id) || { id };
-          form.lanes[id] = Math.max(0, Math.min(64, Number(laneNext(d)) + delta));
+          form.lanes[id] = clampLane(devAnswer, d, laneNext(d) + delta);
           saveForm();
           lane.parentElement.querySelector('output').textContent = form.lanes[id];
           groupTotals($('#start-panel', body));

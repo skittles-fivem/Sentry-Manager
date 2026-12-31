@@ -596,6 +596,10 @@
       ])));
   }
 
+  // web/nodeFleet.js: pages with many nodes (null until one is opened)
+  let fleet = null;
+  const loadFleet = () => import('/web/nodeFleet.js').then((m) => { fleet = m; });
+
   /**
    * Nodes' power with this server's (/api/stats power.combined and
    * power.nodes): the total of every server that reports, then a line per
@@ -607,10 +611,14 @@
     const split = (cpu, gpu) => [fin(cpu) && `CPU ${Math.round(cpu)}`, fin(gpu) && `GPU ${Math.round(gpu)}`].filter(Boolean).join(' · ');
     const line = (total, cpu, gpu, na) => esc([fin(total) ? watts(total) : '', split(cpu, gpu)].filter(Boolean).join(' · ') || 'not measured');
     const rows = [['This server', line(p.totalW, p.cpuW, p.gpuW, p.cpuUnavailable)]];
-    for (const n of p.nodes) rows.push([n.name, !n.online ? '<span class="muted">offline</span>' : fin(n.totalW) || CPU_NA_SHORT[n.cpuUnavailable] ? line(n.totalW, n.cpuW, n.gpuW, n.cpuUnavailable) : '<span class="muted">unknown</span>']);
+    // (of more nodes than a few, one row for all of them that opens to each)
+    if (p.nodes.length > 8 && !fleet) loadFleet();
+    const row = (n) => [n.name, !n.online ? '<span class="muted">offline</span>' : fin(n.totalW) || CPU_NA_SHORT[n.cpuUnavailable] ? line(n.totalW, n.cpuW, n.gpuW, n.cpuUnavailable) : '<span class="muted">unknown</span>'];
+    const nodes = fleet ? fleet.nodeRows('original:power', p.nodes, row, (list) => ndKv(list, ' nd-kv-servers')) : { rows: p.nodes.length > 8 ? [] : p.nodes.map(row), fold: '' };
+    rows.push(...nodes.rows);
     const reporting = fin(c.reporting) && fin(c.servers) && c.reporting < c.servers ? ` (${c.reporting} of ${c.servers} reporting)` : ` (${plural(c.servers || p.nodes.length + 1, 'server')})`;
     return `<div class="nd-servers">${ndBig(fin(c.totalW) ? watts(c.totalW) : '—', esc(`all servers${reporting}`))}`
-      + ndKv([...rows, ['All servers today', energy(c.todayWh, c.todayCost)], ['All servers this week', energy(c.weekWh, c.weekCost)]], ' nd-kv-servers') + '</div>';
+      + ndKv([...rows, ['All servers today', energy(c.todayWh, c.todayCost)], ['All servers this week', energy(c.weekWh, c.weekCost)]], ' nd-kv-servers') + nodes.fold + '</div>';
   }
 
   // why a server's CPU watts are missing (/api/stats power.cpuUnavailable)
@@ -2304,10 +2312,16 @@
   // (server/nodes.js), and this one can encode for another (server/nodeWorker.js).
   // Clips go over HTTPS to the paired certificate only; nodes never get share
   // passwords and never touch footage.
-  pages.nodes = async () => {
+  let nodesFollow = 0;
+  // (`again`: what was read last, drawn again)
+  pages.nodes = async (again = null) => {
     const seq = renderSeq;
-    const [{ nodes, worker }, { vehicles: cars = [] }] = await Promise.all([api('/api/nodes'), api('/api/vehicles').catch(() => ({ vehicles: [] }))]);
-    const benches = Object.fromEntries(await Promise.all(nodes.map(async (n) => [n.id, (await api(`/api/nodes/${encodeURIComponent(n.id)}/benchmark`).catch(() => ({}))).benchmark || null])));
+    const got = again || await Promise.all([api('/api/nodes'), api('/api/vehicles').catch(() => ({ vehicles: [] }))]);
+    const [{ nodes, worker }, { vehicles: cars = [] }] = got;
+    const benches = Object.fromEntries(nodes.map((n) => [n.id, n.benchmark || null]));
+    // (more than fit a page: folded, a line each)
+    const many = nodes.length > 8;
+    if (many && !fleet) await loadFleet();
     if (seq !== renderSeq) return;
     const benchRunning = Object.values(benches).some((b) => b?.state === 'running');
     const benchPanel = (n) => {
@@ -2350,12 +2364,13 @@
     const nodeEncoders = (n) => (Array.isArray(n.devices) && n.devices.length
       ? n.devices.map((d) => `<span class="words"><b>${esc(d.name)}</b><br><span class="muted">${encodersText(d.encoders)}</span></span>`).join('<br>')
       : encodersText(n.encoders));
-    const nodeRows = nodes.map((n) => `<tr>
+    const nodeRow = (n) => `<tr>
         <td class="words"><b>${esc(n.name)}</b><br><span class="muted small mono">${esc(n.address)}</span></td>
         <td>${n.online ? '<span class="chip green"><span class="dot ok"></span>Online</span>' : `<span class="chip red"><span class="dot bad"></span>Offline</span><br><span class="muted small words">${esc(n.error || '')}</span>`}</td>
         <td class="small">${nodeEncoders(n)}</td>
         <td class="small">${benches[n.id]?.state === 'running' ? 'a benchmark is running' : n.online && n.slots ? (n.encoding === null ? `${n.busy ?? 0} of ${n.slots} busy` : `${n.encoding} of ${n.slots} converting${n.busy > n.encoding ? ` · ${n.busy - n.encoding} waiting` : ''}`) : '—'}</td>
-        <td class="actions">${n.online && !benches[n.id] ? `<button class="btn sm" data-bench-start="${esc(n.id)}" data-codec="h265"${benchRunning ? ' disabled' : ''}>Benchmark</button>${n.encoders?.av1 ? `<button class="btn sm" data-bench-start="${esc(n.id)}" data-codec="av1"${benchRunning ? ' disabled' : ''}>Benchmark AV1</button>` : ''}` : ''}<button class="btn sm" data-rename-node="${esc(n.id)}">Rename</button><button class="btn sm" data-address-node="${esc(n.id)}">Change address</button><button class="btn sm" data-remove-node="${esc(n.id)}">Remove</button></td></tr>${carsPanel(n)}${trustPanel(n)}${benchPanel(n)}`).join('');
+        <td class="actions">${n.online && !benches[n.id] ? `<button class="btn sm" data-bench-start="${esc(n.id)}" data-codec="h265"${benchRunning ? ' disabled' : ''}>Benchmark</button>${n.encoders?.av1 ? `<button class="btn sm" data-bench-start="${esc(n.id)}" data-codec="av1"${benchRunning ? ' disabled' : ''}>Benchmark AV1</button>` : ''}` : ''}<button class="btn sm" data-rename-node="${esc(n.id)}">Rename</button><button class="btn sm" data-address-node="${esc(n.id)}">Change address</button><button class="btn sm" data-remove-node="${esc(n.id)}">Remove</button></td></tr>${carsPanel(n)}${trustPanel(n)}${benchPanel(n)}`;
+    const nodesTable = (rows) => `<table class="table" style="margin-top:14px"><thead><tr><th>Node</th><th>Status</th><th>Encoders</th><th>Clips</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
     const pairing = worker.pairing;
     const mins = pairing ? Math.max(1, Math.round((pairing.expiresAt - Date.now()) / 60000)) : 0;
     const mainRows = worker.mains.map((m) => `<tr>
@@ -2367,7 +2382,7 @@
     page.innerHTML = head('Your archive workspace', 'Settings') + settingsBar('nodes') + `
       <div class="card"><h2>Nodes this server uses</h2>
         <p class="muted" style="margin-top:6px">Other servers running Sentry Manager can encode clips for this one. This server reads each clip, sends it to the node over HTTPS and checks the encoded file before it saves anything, as with its own GPUs. Nodes never get your share passwords and never touch the footage.</p>
-        ${nodes.length ? `<table class="table" style="margin-top:14px"><thead><tr><th>Node</th><th>Status</th><th>Encoders</th><th>Clips</th><th></th></tr></thead><tbody>${nodeRows}</tbody></table>
+        ${nodes.length ? `${many ? `<div style="margin-top:14px">${fleet.nodesHtml(nodes, (n) => nodesTable(nodeRow(n)), { key: 'original:nodes', classes: { btn: 'btn sm' } })}</div>` : nodesTable(nodes.map(nodeRow).join(''))}
           <p class="muted small" style="margin-top:10px">Each node is a group under <a href="#/encoder">Encoder</a> → Parallel conversions: open it to pick which of its GPUs (and its CPU) convert, and how many clips each converts at once.</p>` : '<p style="margin-top:12px">No nodes yet.</p>'}
         <form id="node-add" class="form" style="margin-top:18px">
           <label class="field">Node address<input class="input" name="address" placeholder="192.168.1.30 or nas.local:9000" autocomplete="off" required></label>
@@ -2394,6 +2409,7 @@
         ` : '<p class="muted" style="margin-top:6px">This server runs without its own HTTPS (TLS_MODE=off), so it cannot be a node: a main server must be able to check its certificate.</p>'}
       </div>`;
 
+    if (many) fleet.wireNodes(page, 'original:nodes', () => pages.nodes(got));
     $('node-add').onsubmit = async (e) => {
       e.preventDefault();
       const f = new FormData(e.target);
@@ -2456,10 +2472,11 @@
         if (seq !== renderSeq || !location.hash.startsWith('#/settings/nodes')) return;
         // (nor a node address or pairing code typed and not sent yet)
         const typed = [...page.querySelectorAll('input[name="address"], input[name="code"]')].some((input) => input.value);
-        if (document.hidden || typed || document.activeElement?.matches?.('input, select, textarea')) setTimeout(follow, every);
+        if (document.hidden || typed || document.activeElement?.matches?.('input, select, textarea')) nodesFollow = setTimeout(follow, every);
         else render();
       };
-      setTimeout(follow, every);
+      clearTimeout(nodesFollow);
+      nodesFollow = setTimeout(follow, every);
     }
     // one node change at a time: a second click while one saves would work
     // from the list as it was before the first

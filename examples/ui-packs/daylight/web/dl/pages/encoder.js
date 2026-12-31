@@ -12,7 +12,8 @@ import { fillServerClock } from '/web/serverClock.js';
 import { api, esc, enc, icon, bytes, plural, pct, duration, meter, chip, emptyState, details, kv, confirmDialog, modal, toast, fail, busy, invoke, store, ago, fin, liveDraw, hourOpts, clockPref } from '../core.js';
 import { state, vehicle, setVehicle, vehiclePicker, vehicleById } from '../state.js';
 import { go } from '../app.js';
-import { splitDevices, deviceLabel, savedLane, jobLanes, groupMemory, groupBodyId, wireGroups } from '../nodelanes.js';
+import { manyAtWork, serversAtWork, drawServers, nodesLine } from '/web/nodeFleet.js';
+import { splitDevices, deviceLabel, savedLane, jobLanes, groupMemory, groupBodyId, wireGroups, clampLane, foldGroups } from '../nodelanes.js';
 import { follow, counts, workingMs, Pace, ACTIVE, PAUSED, STATE_WORDS, CODEC_WORD, PROFILE_WORD, GROUP_WORD, GROUPS, describe, applySnapshot, onBenchmark, streamReady } from '../convert.js';
 
 const footageOf = (v) => v.studioRoot || v.root;
@@ -67,7 +68,7 @@ function laneCounts() {
   const saved = store.get('lanes', null);
   const out = new Map();
   // (a helper's number saved before it listed its devices is its main device's now)
-  for (const d of info.devices?.lanes || []) out.set(d.id, savedLane(saved, d) ?? 0);
+  for (const d of info.devices?.lanes || []) out.set(d.id, clampLane(info.answer, d, savedLane(saved, d) ?? 0));
   if (![...out.values()].some((n) => n > 0) && info.devices) {
     const first = info.devices.defaultDevice || info.devices.lanes.find((d) => d.kind !== 'cpu')?.id || 'cpu';
     out.set(first, defaultConcurrency());
@@ -93,6 +94,7 @@ const deviceName = (d) => (d.kind === 'cpu' || d.id === 'cpu' ? 'Processor (CPU)
 const helperDeviceName = (d) => (d.deviceId === 'cpu' ? 'Processor (CPU)' : deviceLabel(d));
 // which helpers are open under "Clips at once", per browser
 const groupMem = groupMemory(store, 'nodeGroups');
+const HELPERS = { one: 'helper', many: 'helpers' };
 
 // ---------- the guided flow's choices ----------
 function lastChoices() {
@@ -160,6 +162,7 @@ async function overview(ctx) {
   let auto = null;
   let autoOpen = false;
   let drawn = false;
+  let encoder = null; // /api/stats encoder block while converting
   let power = null; // /api/stats while converting: energy so far, and every server's power with helpers
 
   const jobCard = () => {
@@ -207,7 +210,7 @@ async function overview(ctx) {
       ${snap.state === 'paused_network' ? `<div class="note note-warn">${icon('network')}<span>The footage share dropped off the network. Converting carries on by itself once it’s back.</span></div>` : ''}
       ${snap.cleanupPendingCount ? `<div class="note note-warn">${icon('info')}<span>${plural(snap.cleanupPendingCount, 'file')} still need a cleanup step. They are safe; the space comes back once it’s done.</span></div>` : ''}
       ${backupCleanupHtml(snap.backupCleanup, esc, 'note note-info backup-cleanup')}
-      ${active ? liveParallel(snap) : ''}
+      <div id="job-lanes"></div><div id="job-servers"></div>
       <div class="row">
         ${active ? (paused ? `<button class="btn btn-primary" type="button" data-cmd="resume">${icon('play')} Resume</button>` : `<button class="btn btn-primary" type="button" data-cmd="pause">${icon('pause')} Pause</button>`)
           + `<button class="btn" type="button" data-cmd="cancel">${icon('close')} Stop</button>${c.failed ? `<button class="btn" type="button" data-cmd="retryFailed">${icon('refresh')} Try the failed clips again now</button>` : ''}`
@@ -230,6 +233,7 @@ async function overview(ctx) {
   const liveParallel = (s) => {
     if (info.devices) {
       const running = jobLanes(info.devices.lanes, s.config?.lanes);
+      for (const d of info.devices.lanes) if (running.has(d.id)) running.set(d.id, clampLane(info.answer, d, running.get(d.id)));
       return `<div><h3 style="margin-bottom:4px">Clips at once</h3><p class="muted small">Changes apply right away. Clips already converting finish first.</p>
         ${laneRows((d) => running.get(d.id) ?? 0, 'live')}${cpuLimitHtml({ codec: s.config?.codec, profileId: s.config?.profileId, concurrency: s.config?.concurrency, lanes: s.config?.lanes })}</div>`;
     }
@@ -247,7 +251,7 @@ async function overview(ctx) {
     return own.map((d) => laneRow(d, countOf(d), scope)).join('') + nodes.map((g) => {
       const total = g.devices.reduce((n, d) => n + countOf(d), 0);
       const id = groupBodyId(scope, g.key);
-      return `<div class="lane-group${total ? '' : ' is-off'}${g.online ? '' : ' offline'}" data-group-box>
+      return `<div class="lane-group${total ? '' : ' is-off'}${g.online ? '' : ' offline'}" data-group-box data-nf-name="${esc(g.name)}" data-nf-off="${g.online ? 0 : 1}">
         <button type="button" class="lane-group-head" data-node-group="${scope}|${esc(g.key)}" aria-expanded="false" aria-controls="${id}">
           <span class="grow"><b>Helper server: ${esc(g.name)}</b><br><span class="muted small">${g.online ? `${plural(g.devices.length, 'device')} · tap to choose which ones convert` : 'Offline: check it under Helper servers'}</span></span>
           <span class="lane-group-total" data-group-total>${total ? `${total} at once` : 'Off'}</span><span class="lane-group-chev" aria-hidden="true">${icon('next')}</span></button>
@@ -257,14 +261,14 @@ async function overview(ctx) {
   const laneRow = (d, n, scope, shown = deviceName(d)) => `<div class="lane"><div class="grow"><b>${esc(shown)}</b><br><span class="muted small">${d.kind === 'node' && d.online === false ? 'Offline: check it under Helper servers' : d.kind === 'cpu' || d.id === 'cpu' ? 'Slower, but always there' : d.deviceId === 'cpu' ? 'Its processor: slower, but always there' : esc(Object.entries(d.encoders || {}).filter(([, e]) => e).map(([c, e]) => `${CODEC_WORD[c] || c}: ${e}`).join(' · '))}</span></div>
     <div class="stepper" role="group" aria-label="${esc(d.kind === 'node' && d.nodeName ? `${d.nodeName}, ${shown}` : shown)}: clips at once">
       <button type="button" data-lane="${esc(d.id)}" data-scope="${scope}" data-d="-1" aria-label="Fewer"${n <= 0 ? ' disabled' : ''}>${icon('minus')}</button>
-      <output>${n === 0 ? 'Off' : n}</output>
+      <output data-lane-value>${n === 0 ? 'Off' : n}</output>
       <button type="button" data-lane="${esc(d.id)}" data-scope="${scope}" data-d="1" aria-label="More">${icon('plus')}</button></div></div>`;
 
   const nextParallel = () => {
     if (info.devices) {
       const counts2 = laneCounts();
       return `<div class="card"><h2>Clips at once</h2><p class="muted" style="margin:6px 0 10px">How many clips each device converts at the same time, for the next conversion. A speed test finds the best number.</p>
-        ${laneRows((d) => counts2.get(d.id) || 0, 'next')}${cpuLimitHtml(parallelConfig())}
+        <div id="next-lanes">${laneRows((d) => counts2.get(d.id) || 0, 'next')}</div>${cpuLimitHtml(parallelConfig())}
         <div class="actions"><a class="btn btn-soft btn-sm" href="#/encoder/speed-test">${icon('speed')} Find the best numbers</a></div></div>`;
     }
     return `<div class="card"><div class="row-between"><div><h2>Clips at once</h2><p class="muted" style="margin-top:6px">For the next conversion. More is faster when the server has room to spare.</p></div>${stepper('next-conc', defaultConcurrency())}</div>
@@ -327,7 +331,7 @@ async function overview(ctx) {
     if (drawn && typing) {
       // only the job card while the owner picks something
       const job = view.querySelector('#job-slot');
-      if (job) { job.innerHTML = jobCard(); wireJob(); }
+      if (job) { paintJob(job); wireJob(); }
       return;
     }
     const focusId = document.activeElement?.id;
@@ -340,6 +344,8 @@ async function overview(ctx) {
       <div class="grid grid-2 section">${nextParallel()}${autoCard()}</div>
     </div>`;
     drawn = true;
+    lanesHtml = null;
+    paintJob(view.querySelector('#job-slot'), () => {});
     wire();
     showSaved();
     if (focusId) document.getElementById(focusId)?.focus({ preventScroll: true });
@@ -372,9 +378,37 @@ async function overview(ctx) {
   let chain = Promise.resolve();
   const live = (fn) => { chain = chain.then(fn).catch((err) => toast(describe(err), { kind: 'bad' })); };
 
+  // the running job's numbers per device: drawn again only when they change, and what is typed there stays
+  let lanesHtml = '';
+  const paintJob = (slot, draw = () => { slot.innerHTML = jobCard(); }) => {
+    const [had, servers] = ['#job-lanes', '#job-servers'].map((id) => slot.querySelector(id));
+    const typing = [had, servers].some((x) => x?.contains(document.activeElement)) ? document.activeElement : null;
+    draw();
+    const [box, list] = ['#job-lanes', '#job-servers'].map((id) => slot.querySelector(id));
+    if (!box) return;
+    const html = snap && ACTIVE.has(snap.state) ? liveParallel(snap) : '';
+    if (had && html === lanesHtml) box.replaceWith(had); else box.innerHTML = html;
+    lanesHtml = html;
+    // many helpers: a line for each, with what it converts now
+    if (html && manyAtWork(encoder)) {
+      if (servers) list.replaceWith(servers);
+      drawServers(servers || list, serversAtWork(encoder, { lanes: snap.config?.lanes, devices: info.answer?.devices, power: power?.stats }), { key: 'dl:servers', noun: HELPERS, classes: { input: 'input', btn: 'btn btn-sm' } });
+    }
+    if (typing?.isConnected) typing.focus({ preventScroll: true });
+  };
   const wireJob = () => {
     view.querySelectorAll('[data-cmd]').forEach((b) => { b.onclick = () => command(b.dataset.cmd, b); });
     wireGroups(view, groupMem);
+    const fold = (box, scope, codec, set) => foldGroups(box, `dl:${scope}`, { answer: () => info.answer, codec, set, done: (text) => toast(text), noun: HELPERS, classes: { input: 'input', btn: 'btn btn-sm', field: 'field' } });
+    fold(view.querySelector('#job-lanes'), 'live', () => snap?.config?.codec, (ids, n) => setLive(new Map(ids.map((id) => [id, n]))));
+    fold(view.querySelector('#next-lanes'), 'next', () => lastChoices().codec, (ids, n) => {
+      const map = laneCounts();
+      for (const id of ids) map.set(id, n);
+      if (![...map.values()].some((x) => x > 0)) { toast('At least one device has to be on.'); return false; }
+      saveLanes(map);
+      draw();
+      return true;
+    });
     view.querySelectorAll('[data-step="live-conc"]').forEach((b) => {
       b.onclick = () => {
         const n = Math.max(1, Math.min(CONC_MAX, (Number(snap?.config?.concurrency) || 1) + Number(b.dataset.d)));
@@ -384,21 +418,31 @@ async function overview(ctx) {
     });
     view.querySelectorAll('[data-lane][data-scope="live"]').forEach((b) => {
       b.onclick = () => {
-        const cur = jobLanes(info.devices?.lanes, snap?.config?.lanes);
-        if (!cur.size && snap?.config?.concurrency) {
-          const def = info.devices?.defaults?.[snap.config.codec] || info.devices?.defaultDevice;
-          if (def) cur.set(def, Number(snap.config.concurrency));
-        }
-        const n = Math.max(0, Math.min(CONC_MAX, (cur.get(b.dataset.lane) || 0) + Number(b.dataset.d)));
-        cur.set(b.dataset.lane, n);
-        const lanes = [...cur].filter(([, x]) => x > 0).map(([device, concurrency]) => ({ device, concurrency }));
-        if (!lanes.length) return toast('At least one device has to keep converting.');
-        const id = snap.id;
-        live(async () => { applySnapshot(await invoke('setLanes', { jobId: id, lanes })); toast('Changed. Clips already converting finish first.'); });
-        return undefined;
+        const now = runningLanes().get(b.dataset.lane) || 0;
+        setLive(new Map([[b.dataset.lane, now + Number(b.dataset.d)]])).then((ok) => ok && toast('Changed. Clips already converting finish first.'));
       };
     });
   };
+  // the running job's numbers per device (a plain number is the default device's)
+  const runningLanes = () => {
+    const cur = jobLanes(info.devices?.lanes, snap?.config?.lanes);
+    if (!cur.size && snap?.config?.concurrency) {
+      const def = info.devices?.defaults?.[snap.config.codec] || info.devices?.defaultDevice;
+      if (def) cur.set(def, Number(snap.config.concurrency));
+    }
+    return cur;
+  };
+  /** The running job's numbers with those of `changed` (device → number): whether the server took them. */
+  const setLive = (changed) => new Promise((done) => {
+    const cur = runningLanes();
+    for (const [id, n] of changed) cur.set(id, n);
+    const lanes = [...cur].map(([device, n]) => ({ device, concurrency: clampLane(info.answer, { id: device }, n) })).filter((l) => l.concurrency > 0);
+    if (!lanes.length) { toast('At least one device has to keep converting.'); done(false); return; }
+    const { id } = snap;
+    live(async () => {
+      try { applySnapshot(await invoke('setLanes', { jobId: id, lanes })); done(true); } catch (err) { done(false); throw err; }
+    });
+  });
   const wire = () => {
     wireJob();
     view.querySelector('#vehicle-pick')?.addEventListener('change', (e) => { setVehicle(e.target.value); draw(); });
@@ -413,7 +457,7 @@ async function overview(ctx) {
     view.querySelectorAll('[data-lane][data-scope="next"]').forEach((b) => {
       b.onclick = () => {
         const map = laneCounts();
-        map.set(b.dataset.lane, Math.max(0, Math.min(CONC_MAX, (map.get(b.dataset.lane) || 0) + Number(b.dataset.d))));
+        map.set(b.dataset.lane, clampLane(info.answer, { id: b.dataset.lane }, (map.get(b.dataset.lane) || 0) + Number(b.dataset.d)));
         if (![...map.values()].some((n) => n > 0)) return toast('At least one device has to be on.');
         saveLanes(map);
         draw();
@@ -540,7 +584,7 @@ async function overview(ctx) {
     const focused = slot.contains(document.activeElement) ? document.activeElement : null;
     const key = focused && (focused.dataset.cmd ? `[data-cmd="${focused.dataset.cmd}"]` : focused.dataset.step ? `[data-step="${focused.dataset.step}"][data-d="${focused.dataset.d}"]` : focused.dataset.lane ? `[data-lane="${CSS.escape(focused.dataset.lane)}"][data-d="${focused.dataset.d}"]` : focused.dataset.nodeGroup ? `[data-node-group="${CSS.escape(focused.dataset.nodeGroup)}"]` : null);
     const open = openDetails(slot);
-    slot.innerHTML = jobCard();
+    paintJob(slot);
     reopenDetails(slot, open);
     wireJob();
     if (key) slot.querySelector(key)?.focus({ preventScroll: true });
@@ -552,17 +596,18 @@ async function overview(ctx) {
     const st = await api('/api/stats').catch(() => null);
     if (!st) return;
     const p = st.power || {};
+    encoder = st.encoder || null;
     const all = p.combined && p.nodes?.length ? p.combined : null;
     power = {
-      jobId: st.encoder?.jobId || null, run: st.encoder?.run || null, all,
-      split: all ? [`This server ${fin(p.totalW) ? Math.round(p.totalW) : '—'} W`, ...p.nodes.map((n) => `${n.name} ${!n.online ? 'offline' : fin(n.totalW) ? `${Math.round(n.totalW)} W` : 'unknown'}`)].join(' · ') : ''
+      jobId: st.encoder?.jobId || null, run: st.encoder?.run || null, all, stats: p,
+      split: all ? [`This server ${fin(p.totalW) ? Math.round(p.totalW) : '—'} W`, ...nodesLine(p.nodes, (n) => `${n.name} ${!n.online ? 'offline' : fin(n.totalW) ? `${Math.round(n.totalW)} W` : 'unknown'}`, { noun: HELPERS })].join(' · ') : ''
     };
   };
   ctx.every(5000, async () => {
     await readPower();
     // the times (working for, time left) move on between updates
     const slot = view.querySelector('#job-slot');
-    if (slot && snap && ACTIVE.has(snap.state) && !slot.contains(document.activeElement)) liveDraw(slot, () => { const o = openDetails(slot); slot.innerHTML = jobCard(); reopenDetails(slot, o); wireJob(); }, 'dl:job-slot');
+    if (slot && snap && ACTIVE.has(snap.state) && !slot.contains(document.activeElement)) liveDraw(slot, () => { const o = openDetails(slot); paintJob(slot); reopenDetails(slot, o); wireJob(); }, 'dl:job-slot');
     if (auto && (auto.settings?.enabled || PAUSED.has(snap?.state))) { const a = await invoke('getAuto').catch(() => null); if (freshPause(snap, a)) liveDraw(view.querySelector('#job-slot'), updateSlot, 'dl:job-slot'); if (a && JSON.stringify(a.status) !== JSON.stringify(auto.status)) { auto = a; const card = view.querySelector('#auto'); if (card && !card.contains(document.activeElement)) liveDraw(view.firstElementChild || view, () => ctx.alive() && draw(), 'dl:encoder'); } }
   });
   ctx.on('vehicle', draw);

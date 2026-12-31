@@ -3,6 +3,7 @@
 // for another ("let another server use this one").
 
 import { $, $$, esc, icon, api, state, plural, when, toast, confirmDialog, promptDialog, empty, store, liveDraw } from '../core.js';
+import { nodesHtml, wireNodes } from '/web/nodeFleet.js';
 
 export default {
   title: 'Nodes',
@@ -16,8 +17,9 @@ export default {
     let saving = false;
 
     async function load() {
-      const [{ nodes, worker }, cars] = await Promise.all([api('/api/nodes'), Promise.resolve(state.vehicles)]);
-      const benches = Object.fromEntries(await Promise.all(nodes.map(async (n) => [n.id, (await api(`/api/nodes/${encodeURIComponent(n.id)}/benchmark`).catch(() => ({}))).benchmark || null])));
+      const { nodes, worker } = await api('/api/nodes');
+      const cars = state.vehicles;
+      const benches = Object.fromEntries(nodes.map((n) => [n.id, n.benchmark || null]));
       return { nodes, worker, cars, benches };
     }
 
@@ -79,7 +81,9 @@ export default {
         timer = setTimeout(follow, 6000); // (asked again: the server may only be restarting)
         return;
       }
-      if (dead) return;
+      if (!dead) paint(d);
+    }
+    function paint(d) {
       const running = Object.values(d.benches).some((b) => b?.state === 'running');
       const typed = $$('#pair-form input', body).some((i) => i.value);
       const keepAddr = $('#n-addr', body)?.value || '';
@@ -87,7 +91,7 @@ export default {
       body.innerHTML = `<div class="grid2" style="align-items:start">
         <section class="panel"><div class="panel-head"><h2>Nodes this server uses</h2><span class="chip">${plural(d.nodes.length, 'node')}</span></div>
           <p class="lead">Other servers running Sentry Manager can encode clips for this one. Each clip goes to the node over HTTPS and is checked here before anything is saved. Nodes never get share passwords and never touch the footage.</p>
-          <div style="margin-top:16px">${d.nodes.length ? d.nodes.map((n) => nodeHtml(n, d, running)).join('') : empty('No nodes yet', 'Pair one below.')}</div>
+          <div style="margin-top:16px">${d.nodes.length ? nodesHtml(d.nodes, (n) => nodeHtml(n, d, running), { key: 'aurora:nodes', classes: { btn: 'btn sm' } }) : empty('No nodes yet', 'Pair one below.')}</div>
           ${d.nodes.length ? `<p class="muted small" style="margin-top:12px">Each node is a constellation in the Encoder: open it to pick which of its GPUs (and its CPU) convert, and how many clips each takes at once.</p><div class="actions start"><a class="btn sm" href="#/encoder">${icon('orbit')} Encoder</a></div>` : ''}
           <form id="pair-form" class="form" style="margin-top:18px" novalidate>
             <h3 class="full">Pair a node</h3>
@@ -101,6 +105,7 @@ export default {
         $('#n-addr', body).value = keepAddr;
         $('#n-code', body).value = keepCode;
       }
+      wireNodes(body, 'aurora:nodes', () => paint(d));
       clearTimeout(timer);
       if (d.nodes.length || running || d.worker.pairing) timer = setTimeout(follow, running ? 2500 : 6000);
     }

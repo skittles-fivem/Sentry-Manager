@@ -6,9 +6,13 @@ const ACTIVE_STATES = new Set([
 const PIPELINE_ORDER = ['discover', 'encode', 'verify', 'save'];
 const GROUPS = ['RecentClips', 'SavedClips', 'SentryClips'];
 const DEFAULT_GROUP_ORDER = ['SavedClips', 'SentryClips', 'RecentClips'];
-// Mirrors CONCURRENCY_MIN/MAX/FALLBACK in lean/src/converter/contracts.rs (the server).
+// Mirrors CONCURRENCY_MIN/MAX/FALLBACK in lean/src/converter/contracts.rs (the server): one
+// device, and a job without lanes. All devices together have no such limit.
 const MIN_CONCURRENCY = 1;
 const MAX_CONCURRENCY = 64;
+// More paired nodes than this are folded, with one number for all of them
+// (FEW of web/nodeFleet.js, which is loaded only then)
+const FEW_NODES = 8;
 const LISTED_CONCURRENCY = 10; // higher values use the Custom box
 const DEFAULT_CONCURRENCY = 5;
 const CONCURRENCY_STORAGE_KEY = 'converterConcurrency';
@@ -144,6 +148,11 @@ function deviceEncoder(device, codec) {
 
 // 'node:<id>' for any lane of a node ('node:<id>@<its GPU or cpu>', or the
 // whole node), else null
+// web/nodeFleet.js, from the server (null where it cannot be had: the nodes are then all shown)
+async function loadFleet() {
+    try { return await import('/web/nodeFleet.js'); } catch (_) { return null; }
+}
+
 function nodeKeyOfLane(id) {
     const match = /^(node:[^@]+)(?:@.+)?$/.exec(String(id || ''));
     return match ? match[1] : null;
@@ -986,9 +995,15 @@ function createFootageConverterController(options = {}) {
         return laneDevices?.find((device) => isNodeDeviceLane(device) && device.isDefault === true && nodeKeyOfLane(device.id) === id)?.id || null;
     }
 
+    // The most clips at once on a device (a node's takes fewer than this server's)
+    function mostAtOnce(device) {
+        const limits = devicesAnswer?.limits;
+        return Math.min(MAX_CONCURRENCY, (device?.kind === 'node' ? limits?.nodeDevice : limits?.device) || MAX_CONCURRENCY);
+    }
+
     // What a row really sends: 0 while its device can't encode the codec
     function laneCount(device) {
-        return laneSupported(device) ? laneCounts.get(device.id) ?? 0 : 0;
+        return laneSupported(device) ? Math.min(mostAtOnce(device), laneCounts.get(device.id) ?? 0) : 0;
     }
 
     function activeLanes() {
@@ -999,6 +1014,10 @@ function createFootageConverterController(options = {}) {
     function lanesSum(lanes) {
         return lanes.reduce((sum, lane) => sum + lane.concurrency, 0);
     }
+
+    // web/nodeFleet.js once more nodes are paired than FEW_NODES, and what it folded
+    let fleet = null;
+    let nodesFold = null;
 
     // The same lanes in any order give the same key
     function lanesKey(lanes) {
@@ -1032,7 +1051,6 @@ function createFootageConverterController(options = {}) {
         const lanes = activeLanes();
         const concurrency = lanesSum(lanes);
         if (concurrency === 0) throw apiError('LANES_EMPTY');
-        if (concurrency > MAX_CONCURRENCY) throw apiError('LANES_TOO_MANY');
         if (lanes.length === 1 && lanes[0].device === defaultFor(selectedCodec())) return { concurrency };
         return { concurrency, lanes };
     }
@@ -1120,9 +1138,9 @@ function createFootageConverterController(options = {}) {
                     : message('laneCantEncode', "Can't encode {codec}", { codec: CODEC_LABELS[codec] || codec }));
             parts.row.classList?.toggle('is-off', count === 0);
             parts.row.classList?.toggle('is-unsupported', !supported);
-            // the total never drops to nothing or goes past the limit
+            // the total never drops to nothing, and no device goes past its limit
             setDisabled(parts.minus, !supported || count === 0 || total <= 1);
-            setDisabled(parts.plus, !supported || count >= MAX_CONCURRENCY || total >= MAX_CONCURRENCY);
+            setDisabled(parts.plus, !supported || count >= mostAtOnce(device));
         }
         // each node: online or not, and its clips at once on all of its devices
         for (const parts of laneGroups.values()) {
@@ -1138,6 +1156,7 @@ function createFootageConverterController(options = {}) {
             parts.group.classList?.toggle('is-off', count === 0);
             parts.group.classList?.toggle('is-offline', !online);
         }
+        nodesFold?.refresh();
         setText(elements.lanesTotal, total > 0
             ? message('lanesTotal', '{count} at once in total. Each GPU takes its next clip when it is free, so a faster one converts more of them.', { count: total })
             : message('lanesNone', 'Nothing is set to convert: turn on a GPU or the CPU.'));
@@ -1213,15 +1232,36 @@ function createFootageConverterController(options = {}) {
         laneGroups.clear();
         // this server's GPUs, nodes that list no devices and the CPU as rows;
         // then each node that lists its GPUs as a group
-        const rows = laneDevices.filter((device) => !isNodeDeviceLane(device)).map((device) => laneRow(doc, device, device.label));
+        // (of many nodes also those that list no devices)
+        const many = fleet !== null;
+        const grouped = (device) => (many ? device.kind === 'node' : isNodeDeviceLane(device));
+        const rows = laneDevices.filter((device) => !grouped(device)).map((device) => laneRow(doc, device, device.label));
         const nodes = new Map();
-        for (const device of laneDevices.filter(isNodeDeviceLane)) {
+        for (const device of laneDevices.filter(grouped)) {
             const key = nodeKeyOfLane(device.id);
             if (!nodes.has(key)) nodes.set(key, []);
             nodes.get(key).push(device);
         }
         const groups = [...nodes].map(([key, devices]) => buildNodeGroup(doc, key, devices));
         elements.lanes.replaceChildren(...rows, ...groups, ...(elements.lanesTotal ? [elements.lanesTotal] : []));
+        nodesFold = fleet && fleet.foldNodes(elements.lanes, {
+            key: 'studio:lanes', t: message, classes: { input: 'converter-select', btn: 'converter-benchmark-action', field: '' },
+            rows: [...laneGroups.values()].map((parts) => ({ el: parts.group, name: parts.devices[0].nodeName || parts.devices[0].label, off: !parts.devices.some((device) => device.online !== false) })),
+            total: (group) => [...laneGroups.values()].find((parts) => parts.group === group).devices.reduce((sum, device) => sum + laneCount(device), 0),
+            devices: () => laneDevices, codec: laneCodec, most: mostAtOnce({ kind: 'node' }), done: (text) => notify(text),
+            set: (ids, count) => {
+                if (count === 0 && !activeLanes().some((lane) => !ids.includes(lane.device))) {
+                    notify(message('lanesNone', 'Nothing is set to convert: turn on a GPU or the CPU.'));
+                    return false;
+                }
+                for (const id of ids) laneCounts.set(id, count);
+                lastStepAt = Date.now();
+                rememberLanes();
+                renderLanes();
+                liveLanes();
+                return true;
+            }
+        });
     }
 
     // A row: the device's name (shown) and its − n + stepper.
@@ -1263,8 +1303,8 @@ function createFootageConverterController(options = {}) {
         if (!device || !laneSupported(device)) return;
         const current = laneCount(device);
         const total = lanesSum(activeLanes());
-        const next = Math.min(MAX_CONCURRENCY, Math.max(0, current + delta));
-        if (next === current || (delta > 0 && total >= MAX_CONCURRENCY) || (delta < 0 && total <= 1)) return;
+        const next = Math.min(mostAtOnce(device), Math.max(0, current + delta));
+        if (next === current || (delta < 0 && total <= 1)) return;
         laneCounts.set(id, next);
         lastStepAt = Date.now();
         rememberLanes();
@@ -1316,7 +1356,11 @@ function createFootageConverterController(options = {}) {
     }
 
     function lanesNotice(lanes) {
-        const parts = lanes.map((lane) => message('lanesLiveEntry', '{count} on {device}', { count: lane.concurrency, device: laneLabel(lane.device) }));
+        const nodes = new Map();
+        for (const { device, concurrency } of fleet ? lanes.filter((lane) => nodeKeyOfLane(lane.device)) : []) nodes.set(nodeKeyOfLane(device), (nodes.get(nodeKeyOfLane(device)) || 0) + concurrency);
+        const single = nodes.size > FEW_NODES ? lanes.filter((lane) => !nodeKeyOfLane(lane.device)) : lanes;
+        const parts = single.map((lane) => message('lanesLiveEntry', '{count} on {device}', { count: lane.concurrency, device: laneLabel(lane.device) }));
+        if (nodes.size > FEW_NODES) parts.push(fleet.numbersWords([...nodes.values()], { t: message }));
         return message('lanesLive', 'Now {lanes}. Clips already converting finish first.', { lanes: joinList(parts, message('lanesAnd', 'and')) });
     }
 
@@ -1327,7 +1371,7 @@ function createFootageConverterController(options = {}) {
         if (!snapshot?.id || !ACTIVE_STATES.has(snapshot.state) || !rowsShown()) return;
         const lanes = activeLanes();
         const total = lanesSum(lanes);
-        if (total === 0 || total > MAX_CONCURRENCY) return;
+        if (total === 0) return;
         const key = lanesKey(lanes);
         if (key === (requestedLanes ?? lanesKey(lanesOfConfig(snapshot.config) || []))) return;
         requestedLanes = key;
@@ -1375,6 +1419,8 @@ function createFootageConverterController(options = {}) {
         const cpu = listed.find((device) => device.id === 'cpu') || { id: 'cpu', kind: 'cpu', name: 'CPU (software encoder)', encoders: {} };
         const devices = [...gpus, cpu];
         const labels = deviceLabels(devices);
+        const paired = new Set(devices.filter((device) => device.kind === 'node').map((device) => nodeKeyOfLane(device.id))).size;
+        fleet = paired > FEW_NODES ? await loadFleet() : null;
         laneDevices = devices.map((device, index) => ({ ...device, label: labels[index] }));
         const known = (id) => (laneDevices.some((device) => device.id === id) ? id : null);
         defaultDevice = known(answer.defaultDevice);
@@ -1707,7 +1753,7 @@ function createFootageConverterController(options = {}) {
         setDisabled(elements.pauseButton, !active || paused || snapshot?.state === 'paused_network');
         setDisabled(elements.resumeButton, !paused);
         setDisabled(elements.cancelButton, !active);
-        setDisabled(elements.retryButton, failedItems.length === 0 || !(active || ['completed', 'failed'].includes(snapshot?.state)));
+        setDisabled(elements.retryButton, stateCount('failed') === 0 || !(active || ['completed', 'failed'].includes(snapshot?.state)));
         renderGroupOrder(false);
         renderPipeline();
         renderSummary(items);
@@ -2597,7 +2643,6 @@ function createFootageConverterController(options = {}) {
             RECOVERY_REQUIRED: ['errorRecoveryRequired', 'This job stopped in the middle of replacing an original. Resume it to finish safely.'],
             INVALID_MANIFEST: ['errorInvalidManifest', "This job's saved record couldn't be updated. Use Cancel to set it aside."],
             LANES_EMPTY: ['errorLanesEmpty', 'Turn on a GPU or the CPU under Parallel conversions first.'],
-            LANES_TOO_MANY: ['errorLanesTooMany', 'Up to {max} conversions at once in total.'],
             INVALID_LANES: ['errorInvalidLanes', "These GPU settings can't be used. Reload the page and set them again."]
         };
         if (error?.code === 'DEVICE_UNSUPPORTED') {
@@ -2607,7 +2652,6 @@ function createFootageConverterController(options = {}) {
                 codec: CODEC_LABELS[codec] || codec
             });
         }
-        if (error?.code === 'LANES_TOO_MANY') return message(...labels.LANES_TOO_MANY, { max: MAX_CONCURRENCY });
         if (error?.code === 'NETWORK_ERROR') return message('errorNetwork', "Couldn't reach Sentry Manager. If the browser warned about this site's certificate, reload the page and continue past it, or install the certificate authority from Settings › Security & HTTPS.");
         if (error?.code === 'HTTP_ERROR') return message('errorHttp', 'Sentry Manager answered {status}. Try again; if it keeps happening, look in Health › Logs.', { status: error.status || '?' });
         return labels[error?.code]

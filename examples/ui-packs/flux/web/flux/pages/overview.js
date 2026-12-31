@@ -4,6 +4,7 @@ import { TimeChart, HeatStrip, C, PALETTE, coreBars } from '../charts.js';
 import { split, seg, wireSeg, meter, chip } from '../ui.js';
 import { alertButton, wireAlertButtons } from '../alertgo.js';
 import { fullIn } from '/web/fullIn.js';
+import { nodeRows, manyAtWork, clipsAtWork, workWords } from '/web/nodeFleet.js';
 import '/web/units.js';
 
 // temperatures in the one unit choice (web/units.js): °F with miles, °C with kilometres
@@ -221,16 +222,17 @@ export default {
       // with nodes: all servers together up top, then a row per server
       const all = p.combined && (p.nodes || []).length ? p.combined : null;
       const split = (w, c, g, na) => [fin(w) ? watts(w) : null, fin(c) ? `cpu ${watts(c)}` : null, fin(g) ? `gpu ${watts(g)}` : null].filter(Boolean).join(' · ') || 'not measured';
+      const nodes = all && nodeRows('flux:power', p.nodes, (n) => [n.name, !n.online ? 'offline' : fin(n.totalW) || CPU_NA_SHORT[n.cpuUnavailable] ? split(n.totalW, n.cpuW, n.gpuW, n.cpuUnavailable) : 'unknown', n.online && fin(n.totalW) ? '' : 'faint'], (list) => `<dl class="kv tight">${kv(list)}</dl>`);
       $('#power-big').textContent = all ? watts(all.totalW) : watts(tot);
       const why = CPU_NA[p.cpuUnavailable] || '';
       $('#power-sub').textContent = all ? `all servers · ${all.reporting}/${all.servers} reporting` : p.cpuSource || p.gpuSource ? `measured · ${[p.cpuSource, p.gpuSource].filter(Boolean).join(' + ')}` : why ? CPU_NA_SHORT[p.cpuUnavailable] : 'no power sensor readable';
       const perHour = fin(tot) && fin(s.price?.now) ? (tot / 1000) * s.price.now : null;
       $('#power-kv').innerHTML = (all ? kv([
         ['this server', split(tot, p.cpuW, p.gpuW, p.cpuUnavailable)],
-        ...p.nodes.map((n) => [n.name, !n.online ? 'offline' : fin(n.totalW) || CPU_NA_SHORT[n.cpuUnavailable] ? split(n.totalW, n.cpuW, n.gpuW, n.cpuUnavailable) : 'unknown', n.online && fin(n.totalW) ? '' : 'faint']),
+        ...nodes.rows,
         ['all today', `${energy(all.todayWh)}${fin(all.todayCost) ? ` · ${money(all.todayCost, cur)}` : ''}`],
         ['all this week', `${energy(all.weekWh)}${fin(all.weekCost) ? ` · ${money(all.weekCost, cur)}` : ''}`]
-      ]) + '<dt class="kv-sep">this server</dt><dd class="kv-sep"></dd>' : '') + kv([
+      ]) + (nodes.fold ? `<dd class="kv-note">${nodes.fold}</dd>` : '') + '<dt class="kv-sep">this server</dt><dd class="kv-sep"></dd>' : '') + kv([
         ['CPU package', fin(p.cpuW) ? watts(p.cpuW) : null], ['GPU', fin(p.gpuW) ? watts(p.gpuW) : null], ['whole chip', fin(p.chipW) ? watts(p.chipW) : null],
         ['today', `${energy(p.todayWh)}${fin(p.todayCost) ? ` · ${money(p.todayCost, cur)}` : ''}`],
         ['this week', `${energy(p.weekWh)}${fin(p.weekCost) ? ` · ${money(p.weekCost, cur)}` : ''}`],
@@ -281,9 +283,9 @@ export default {
       const e = s.encoder;
       $('#ov-enc-card').hidden = !e;
       if (e) {
-        $('#ov-enc').innerHTML = `<div class="kv tight"><dt>state</dt><dd>${chip(e.state || 'idle', e.running ? 'cyan' : 'amber')}</dd><dt>lanes</dt><dd class="num">${e.workers.length} / ${e.concurrency ?? '—'}</dd>
+        $('#ov-enc').innerHTML = `<div class="kv tight"><dt>state</dt><dd>${chip(e.state || 'idle', e.running ? 'cyan' : 'amber')}</dd><dt>lanes</dt><dd class="num">${clipsAtWork(e).toLocaleString()} / ${(e.concurrency ?? '—').toLocaleString()}</dd>
           <dt>device</dt><dd>${esc(e.device ? `${e.device.encoder}${e.device.gpuName ? ` · ${e.device.gpuName}` : ''}` : '—')}</dd><dt>clips</dt><dd class="num">${num(e.run?.clips)}</dd><dt>smaller by</dt><dd class="num">${bytes(e.run?.savedB)}</dd></div>
-          ${e.workers.map((w) => `<div class="lane-mini"><span class="mono ell" title="${esc(w.relativePath)}">${esc(String(w.relativePath || '').split('/').pop())}</span>${meter(w.durationUs ? (w.outTimeUs / w.durationUs) * 100 : 0, 'cyan')}<span class="num">${fin(w.fps) ? `${w.fps} fps` : ''}</span></div>`).join('')}`;
+          ${manyAtWork(e) ? `<p class="small">${esc(workWords(e))}</p>` : e.workers.map((w) => `<div class="lane-mini"><span class="mono ell" title="${esc(w.relativePath)}">${esc(String(w.relativePath || '').split('/').pop())}</span>${meter(w.durationUs ? (w.outTimeUs / w.durationUs) * 100 : 0, 'cyan')}<span class="num">${fin(w.fps) ? `${w.fps} fps` : ''}</span></div>`).join('')}`;
       }
       // storage
       $('#ov-fs').innerHTML = (s.filesystems || []).map((f) => {
@@ -322,7 +324,7 @@ export default {
         s?.power?.combined && s.power.nodes?.length
           ? k('Power', watts(s.power.combined.totalW), `all servers · this one ${watts(tot)}`)
           : k('Power', watts(tot), s?.power?.todayWh ? `${energy(s.power.todayWh)} today` : 'no sensor'),
-        k('Encoder', s?.encoder ? (s.encoder.running ? 'running' : s.encoder.state || 'idle') : 'idle', s?.encoder ? `${s.encoder.workers.length} lanes busy` : 'no job', s?.encoder?.running ? 'hot' : '', state.admin ? '#/encoder' : '')
+        k('Encoder', s?.encoder ? (s.encoder.running ? 'running' : s.encoder.state || 'idle') : 'idle', s?.encoder ? `${clipsAtWork(s.encoder).toLocaleString()} lanes busy` : 'no job', s?.encoder?.running ? 'hot' : '', state.admin ? '#/encoder' : '')
       ].join('');
     }
 

@@ -79,6 +79,20 @@ function deviceLine(d) {
     return `<div class="nd-dev${hot ? ' hot' : ''}" title="${esc(text)}">${esc(text)}</div>`;
 }
 
+// More nodes than this are summed, each behind "Each node" (FEW of web/nodeFleet.js)
+const FEW_NODES = 8;
+
+// Many nodes converting: this server's devices as always, one line for all the
+// nodes, and a line for each of them that opens (memo.nodesOpen keeps it so).
+function fleetLines(devices, servers, memo) {
+    const nodes = servers.filter((s) => s.id);
+    const sum = (key) => nodes.reduce((n, s) => n + (fin(s[key]) ? s[key] : 0), 0);
+    const words = (s) => [`${group(s.encoding)} converting`, s.waiting ? `${group(s.waiting)} waiting there` : '', fin(s.fps) ? `${group(s.fps)} fps` : ''].filter(Boolean).join(' · ');
+    const own = devices.filter((d) => !String(d.id ?? '').startsWith('node:')).map(deviceLine).join('');
+    const all = `${group(nodes.length)} nodes · ${words({ encoding: sum('encoding'), waiting: sum('waiting'), fps: sum('fps') })}`;
+    return `${own}<div class="nd-dev">${esc(all)}</div><details class="nd-each"${memo?.nodesOpen ? ' open' : ''}><summary>Each node</summary><div class="nd-each-list" tabindex="0">${nodes.map((s) => `<div class="nd-dev" title="${esc(`${s.name} · ${words(s)}`)}">${esc(`${s.name} · ${words(s)}`)}</div>`).join('')}</div></details>`;
+}
+
 // these drivers report the video engine's use whenever a clip runs
 const VIDEO_VENDORS = new Set(['amd', 'intel', 'nvidia']);
 
@@ -90,7 +104,7 @@ const VIDEO_VENDORS = new Set(['amd', 'intel', 'nvidia']);
  * the panel's height go too).
  */
 export function panelMemory() {
-    return { view: null, tiles: new Set(), devices: new Map(), cpuMeasured: null, videoLabel: null, fresh: false };
+    return { view: null, tiles: new Set(), devices: new Map(), cpuMeasured: null, videoLabel: null, fresh: false, nodesOpen: false };
 }
 
 function remember(memo, view) {
@@ -108,6 +122,8 @@ export function renderHardware(stats, memo = null) {
     const enc = stats.encoder && typeof stats.encoder === 'object' ? stats.encoder : null;
     const gpus = Array.isArray(stats.gpus) ? stats.gpus.filter(Boolean) : [];
     const workers = Array.isArray(enc?.workers) ? enc.workers.filter(Boolean) : [];
+    // (the answer names the first ones only; the count is of all of them)
+    const converting = fin(enc?.workerCount) ? enc.workerCount : workers.length;
     const device = enc?.device || null;
 
     // idle (or paused): one line with the device the conversions use
@@ -151,8 +167,8 @@ export function renderHardware(stats, memo = null) {
     // clips (each one is checked and saved before the next starts); short
     // words, so the chip is no wider than "3 at once"
     const scanning = !enc?.state || enc.state === 'discovering';
-    const atOnce = `${Math.max(workers.length, fin(enc.concurrency) ? enc.concurrency : 0)} at once`;
-    chips.push(fitChip(workers.length ? `${workers.length} at once` : scanning ? 'scanning…' : 'saving…', [atOnce, 'scanning…', 'saving…']));
+    const atOnce = `${group(Math.max(converting, fin(enc.concurrency) ? enc.concurrency : 0))} at once`;
+    chips.push(fitChip(converting ? `${group(converting)} at once` : scanning ? 'scanning…' : 'saving…', [atOnce, 'scanning…', 'saving…']));
 
     // A tile shows its number, or keeps its place with '—' once it has been
     // shown (the video engine of a GPU that reports one: always).
@@ -184,8 +200,11 @@ export function renderHardware(stats, memo = null) {
     // with nodes: every server's power together (this one and each node that reports)
     const combined = power.combined && Array.isArray(power.nodes) && power.nodes.length ? power.combined : null;
     if (combined) {
-        const servers = [['This server', power.totalW, true], ...power.nodes.map((n) => [n.name, n.online ? n.totalW : null, n.online])];
-        const split = servers.map(([name, w, on]) => `${esc(name)} ${fin(w) ? Math.round(w) : on ? '—' : 'offline'}`).join(' · ');
+        const servers = [['This server', power.totalW, true], ...(power.nodes.length > FEW_NODES ? [] : power.nodes.map((n) => [n.name, n.online ? n.totalW : null, n.online]))];
+        const off = power.nodes.filter((n) => !n.online).length;
+        const nodesW = power.nodes.reduce((sum, n) => sum + (n.online && fin(n.totalW) ? n.totalW : 0), 0);
+        const split = [...servers.map(([name, w, on]) => `${esc(name)} ${fin(w) ? Math.round(w) : on ? '—' : 'offline'}`),
+            power.nodes.length > FEW_NODES ? `${group(power.nodes.length)} nodes ${group(nodesW)}${off ? ` (${group(off)} offline)` : ''}` : ''].filter(Boolean).join(' · ');
         tile('servers', fin(combined.totalW) && `<div><span>All servers</span><b>${watts(combined.totalW)}</b><small title="${esc(split.replace(/&[^;]+;/g, ''))}">${split}</small></div>`,
             '<div><span>All servers</span><b>—</b><small>&nbsp;</small></div>');
     }
@@ -223,7 +242,8 @@ export function renderHardware(stats, memo = null) {
     if (fin(run.cost)) eff.push(['Cost so far', money(run.cost, stats.price?.currency)]);
 
     // one line per device: Intel Arc A380 · hevc_qsv · 3 converting · video 72%
-    const lines = several ? devices.map(deviceLine).join('') : '';
+    const servers = Array.isArray(enc.servers) ? enc.servers : [];
+    const lines = servers.length > FEW_NODES ? fleetLines(devices, servers, memo) : several ? devices.map(deviceLine).join('') : '';
 
     return `<div class="nd-hw-head"><h3>Hardware</h3>${chips.join('')}</div>`
         + (lines ? `<div class="nd-devices">${lines}</div>` : '')
@@ -284,7 +304,10 @@ export function startHardwarePanel({ doc = document, win = window, fetchImpl = (
         waiting = null;
         // unchanged numbers leave the DOM (and a hovered title) alone
         if (html !== last) {
+            // (the opened list of nodes stays where it was scrolled to)
+            const at = panel.querySelector?.('.nd-each-list')?.scrollTop || 0;
             panel.innerHTML = html;
+            if (at) panel.querySelector('.nd-each-list')?.scrollTo(0, at);
             last = html;
         }
         panel.hidden = !html;
@@ -298,6 +321,8 @@ export function startHardwarePanel({ doc = document, win = window, fetchImpl = (
     // gives the column back to the run's progress, until a later poll has
     // numbers again (encoderPage.css: .nd-hw-off).
     const unavailable = (on) => panel.classList?.toggle?.('nd-hw-off', on);
+    // (toggle does not bubble)
+    panel.addEventListener?.('toggle', (e) => { memo.nodesOpen = e.target.open === true; }, true);
     const catchUp = () => {
         if (waiting !== null && !selecting()) show(waiting);
     };

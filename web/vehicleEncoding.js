@@ -29,7 +29,7 @@
     INVALID_BITRATE: 'Enter a bitrate from 0.25 to 100 Mbps.',
     INVALID_GROUP_SELECTION: 'Pick at least one kind of clip.',
     INVALID_CONCURRENCY: 'Clips at once: a number from 1 to 64.',
-    INVALID_LANES: 'These device numbers can’t be used: 1 to 64 clips at once in total, on up to 16 devices.',
+    INVALID_LANES: 'These device numbers can’t be used: 1 to 64 clips at once on each device.',
     INVALID_AUTO_WINDOW: 'The time window needs a start and an end that differ.',
     SOURCE_READ_ONLY: 'This vehicle’s folder is read-only for this server, so its originals can’t be replaced. Give the server write access to it, or choose a separate folder.',
     SOURCE_UNAVAILABLE: 'The vehicle’s footage can’t be reached right now (is the share connected?).',
@@ -37,6 +37,10 @@
     CONVERTER_STARTING: 'The Encoder is still starting. Try again in a moment.',
     TOO_MANY_AUTO_SOURCES: 'Too many vehicles have saved settings.'
   };
+
+  // web/nodeFleet.js: the words and the folded list for many nodes (none outside a browser)
+  let fleet = null;
+  const fleetReady = typeof document === 'undefined' ? null : import('/web/nodeFleet.js').then((m) => { fleet = m; }).catch(() => {});
 
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const label = (list, id) => (list.find((x) => x[0] === id) || [])[1];
@@ -99,6 +103,11 @@
   }
   function devicesWords(config, devices) {
     if (usesLanes(config)) {
+      const nodes = new Map();
+      for (const l of config.lanes) if (nodeOf(l.device)) nodes.set(nodeOf(l.device), (nodes.get(nodeOf(l.device)) || 0) + l.concurrency);
+      if (fleet && nodes.size > fleet.FEW) {
+        return [...config.lanes.filter((l) => !nodeOf(l.device)).map((l) => `${deviceName(l.device, devices)}: ${l.concurrency} at once`), fleet.numbersWords([...nodes.values()])].join(' · ');
+      }
       return config.lanes.map((l) => `${deviceName(l.device, devices)}: ${l.concurrency} at once`).join(' · ');
     }
     const n = Number(config.concurrency) || 1;
@@ -375,7 +384,7 @@
       const [vs, st, caps, devs, limits, clocks, chosen] = await Promise.all([
         vehicles(), send('getAuto'), send('getCapabilities').catch(() => ({})), send('devices').catch(() => null),
         import('/web/cpuLimits.js').catch(() => null), import('/web/serverClock.js').catch(() => null),
-        typeof opts.h24 === 'function' ? null : chosenClock()
+        typeof opts.h24 === 'function' ? null : chosenClock(), fleetReady
       ]);
       opts.scope?.check();
       cars = vs; state = st; replaceOk = caps?.replacement === 'available';
@@ -415,6 +424,7 @@
           // (a number typed before the list came is a change, not what the form opened with)
           const typed = !usesLanes(draft) && draft.concurrency !== draft._opened?.concurrency;
           part.innerHTML = devicesPart(draft, savedFor(state, folderOf(car)));
+          foldMany(form);
           if (draft._opened) Object.assign(draft._opened, { lanes: typed ? null : openedLanes(form), codec: draft.codec });
           sync(form);
         } catch (_) { /* this page was left */ }
@@ -504,6 +514,17 @@
         </form></section>`;
     }
 
+    /** The most clips at once on a device (a node's takes fewer than this server's). */
+    const most = (id) => (nodeOf(id) ? devicesAnswer?.limits?.nodeDevice : devicesAnswer?.limits?.device) || 64;
+    /** Many nodes: folded, with one number for all of them (nothing to do for a few). */
+    let fold = null;
+    function foldMany(form) {
+      fold = fleet?.foldNodes(form.querySelector('[data-ve-devs]'), {
+        key: 've:lanes', devices: () => devices || [], codec: () => new FormData(form).get('codec') || 'h265', most: most('node:'),
+        set: (ids, n) => { form.querySelectorAll('[data-ve-lane]').forEach((i) => { if (ids.includes(i.dataset.veLane)) i.value = n; }); sync(form); },
+        done: (text) => toast(text), classes: { input: k.input, btn: k.btn, field: `${k.field} ve-field` }
+      });
+    }
     /** One device to choose from needs no rows: its number has the device's name. */
     const oneDevice = () => (devices?.length === 1 ? devices[0] : null);
     // the editor's devices: a number for each, by server. `_typed`: what was typed, when it is drawn again
@@ -514,8 +535,8 @@
       const typed = c._typed || {};
       const box = (g) => {
         const rows = g.rows.map((r) => ({ ...r, count: typed[r.id] ?? r.count }));
-        return `<div class="ve-node" role="group" aria-label="${esc(g.name)}"><div class="ve-node-h"><b>${esc(g.name)}</b>${g.node ? `<span>node · ${g.online ? 'online' : 'not reachable now'}</span>` : ''}</div>
-          <div class="ve-devs">${rows.map((r) => `<label class="${k.field} ve-field"><span>${esc(r.label)}</span><input class="${k.input}" type="number" name="lane" data-ve-lane="${esc(r.id)}" min="0" max="64" inputmode="numeric" value="${Number(r.count) || 0}"></label>`).join('')}</div></div>`;
+        return `<div class="ve-node" role="group" aria-label="${esc(g.name)}"${g.node ? ` data-nf-name="${esc(g.name)}" data-nf-off="${g.online ? 0 : 1}"` : ''}><div class="ve-node-h"><b>${esc(g.name)}</b>${g.node ? `<span>node · ${g.online ? 'online' : 'not reachable now'}</span>` : ''}</div>
+          <div class="ve-devs">${rows.map((r) => `<label class="${k.field} ve-field"><span>${esc(r.label)}</span><input class="${k.input}" type="number" name="lane" data-ve-lane="${esc(r.id)}" data-lane-value min="0" max="${most(r.id)}" inputmode="numeric" value="${Math.min(most(r.id), Number(r.count) || 0)}"></label>`).join('')}</div></div>`;
       };
       const perDevice = groups.length
         ? `<div data-ve-show="lanes" class="ve-form"${small ? ' hidden' : ''}><p class="ve-hint">How many clips each one converts at once. 0 is off.</p>${groups.map(box).join('')}</div>`
@@ -527,7 +548,7 @@
     /** The numbers per device as the form has them ({ id: number }), null without such rows. */
     function rowsIn(form) {
       const rows = [...form.querySelectorAll('[data-ve-lane]')];
-      return rows.length ? Object.fromEntries(rows.map((i) => [i.dataset.veLane, Math.max(0, Math.min(64, Math.round(Number(i.value) || 0)))])) : null;
+      return rows.length ? Object.fromEntries(rows.map((i) => [i.dataset.veLane, Math.max(0, Math.min(most(i.dataset.veLane), Math.round(Number(i.value) || 0)))])) : null;
     }
     const lanesFrom = (rows) => Object.entries(rows).filter(([, n]) => n > 0).map(([device, concurrency]) => ({ device, concurrency }));
 
@@ -596,13 +617,14 @@
       el.innerHTML = `<div class="ve">${intro}${cars.length ? `<div class="ve-cards">${cars.map(card).join('')}</div>` : `<p class="ve-empty">Add a vehicle in Settings first.</p>`}${unused.length ? `<div class="ve-cards">${unused.map(unusedCard).join('')}</div>` : ''}</div>`;
       const form = el.querySelector('[data-ve-form]');
       if (form) {
+        foldMany(form);
         sync(form);
         // what the form opened with: only what was changed in it replaces the shared schedule
         if (!draft._opened) {
           const fd = new FormData(form);
           draft._opened = { ...scheduleIn(fd), concurrency: Number(fd.get('concurrency')), lanes: openedLanes(form), codec: draft.codec, oneNumber: Boolean(savedFor(state, draft.sourceRoot)) && !usesLanes(draft) };
         }
-        form.addEventListener('change', () => sync(form));
+        form.addEventListener('change', () => { sync(form); fold?.refresh(); });
         form.addEventListener('submit', (e) => { e.preventDefault(); submit(form); });
         clockLine?.(el, { h24 });
       }
@@ -674,7 +696,6 @@
       if (c.outputMode === 'separate' && !c.destinationRoot) return fail(form, 'Enter the separate folder, or choose Replace originals.');
       if (c.profileId === 'custom' && !(Number(c._bitrate) >= 0.25 && Number(c._bitrate) <= 100)) return fail(form, ERRORS.INVALID_BITRATE);
       if (c._typed && c.profileId !== 'smallest' && !c.lanes.length) return fail(form, 'Turn on at least one device: give it 1 or more clips at once.');
-      if (c._typed && usesLanes(c) && (c.lanes.length > 16 || c.lanes.reduce((n, l) => n + l.concurrency, 0) > 64)) return fail(form, ERRORS.INVALID_LANES);
       if (!usesLanes(c) && !(Number.isSafeInteger(c.concurrency) && c.concurrency >= 1 && c.concurrency <= 64)) return fail(form, ERRORS.INVALID_CONCURRENCY);
       if (c.outputMode === 'replace') {
         if (!replaceOk) return fail(form, ERRORS.REPLACEMENT_UNAVAILABLE);

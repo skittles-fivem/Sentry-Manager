@@ -1,6 +1,7 @@
 // Nodes: other servers that encode for this one, and this one working for another.
 import { esc, api, state, icon, toast, confirmDialog, promptDialog, busy, when, ago, plural, store, selecting, liveDraw } from '../core.js';
 import { chip, empty } from '../ui.js';
+import { FEW, nodesHtml, wireNodes } from '/web/nodeFleet.js';
 
 export default {
   async mount(el, { seq }) {
@@ -9,9 +10,13 @@ export default {
     let saving = false;
 
     async function draw(force = true) {
-      const [{ nodes, worker }, cars] = await Promise.all([api('/api/nodes'), Promise.resolve(state.vehicles)]);
-      const benches = Object.fromEntries(await Promise.all(nodes.map(async (n) => [n.id, (await api(`/api/nodes/${encodeURIComponent(n.id)}/benchmark`).catch(() => ({}))).benchmark || null])));
-      if (!alive) return;
+      const got = await api('/api/nodes');
+      if (alive) paint(got, force);
+    }
+    function paint(got, force = true) {
+      const { nodes, worker } = got;
+      const cars = state.vehicles;
+      const benches = Object.fromEntries(nodes.map((n) => [n.id, n.benchmark || null]));
       const benchRunning = Object.values(benches).some((b) => b?.state === 'running');
       const typed = [...el.querySelectorAll('#node-add input')].some((i) => i.value);
       if (!force && (typed || (el.contains(document.activeElement) && document.activeElement.matches('input, select')))) {
@@ -56,7 +61,7 @@ export default {
         <div class="node-cols">
           <section aria-label="Nodes this server uses">
             <div class="section-h"><h2>Nodes this server uses</h2><span class="faint small">${plural(nodes.length, 'node')}</span></div>
-            <div class="node-grid">${nodes.map(nodeCard).join('') || empty('No nodes yet. Pair one below.')}</div>
+            ${nodes.length > FEW ? `<div class="card">${nodesHtml(nodes, nodeCard, { key: 'flux:nodes', classes: { btn: 'btn sm' } })}</div>` : `<div class="node-grid">${nodes.map(nodeCard).join('') || empty('No nodes yet. Pair one below.')}</div>`}
             <form class="card form-card" id="node-add">
               <header class="card-h"><h3>Pair a node</h3></header>
               <div class="grid2">
@@ -86,6 +91,7 @@ export default {
           </section>
         </div>`;
       wire(nodes, worker);
+      wireNodes(el, 'flux:nodes', () => paint(got));
       schedule(benchRunning ? 2500 : nodes.length ? 6000 : 0);
     }
     // (a read that failed is tried again)

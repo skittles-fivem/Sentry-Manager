@@ -4,6 +4,7 @@
 import { api, esc, icon, bytes, pct, fin, meter, when, chip, details, confirmDialog, toast, fail, busy, store, plural, liveDraw } from '../core.js';
 import { state } from '../state.js';
 import '/web/units.js';
+import { nodeRows } from '/web/nodeFleet.js';
 
 const rate = (bps) => (fin(bps) ? `${bytes(bps)}/s` : '—');
 // in the one unit choice (web/units.js): °F with miles, °C with kilometres
@@ -76,10 +77,11 @@ function tiles(s, hist, showAll) {
     const money = (c) => (fin(c) ? ` · about ${/^[a-z]+$/i.test(cur) ? `${c.toFixed(2)} ${cur}` : `${cur}${c.toFixed(2)}`}` : '');
     if (all) {
       const split = (w, cpu, gpu, na) => esc([fin(w) && watts(w), fin(cpu) && `processor ${watts(cpu)}`, fin(gpu) && `graphics ${watts(gpu)}`].filter(Boolean).join(' · ') || 'Not measured');
+      const nodes = nodeRows('dl:power', p.nodes, (n) => [n.name, !n.online ? '<span class="muted">Offline</span>' : fin(n.totalW) || CPU_NA_SHORT[n.cpuUnavailable] ? split(n.totalW, n.cpuW, n.gpuW, n.cpuUnavailable) : '<span class="muted">Unknown</span>'], rows, { noun: { one: 'helper', many: 'helpers' } });
       out.push(tile('Power, all servers', `${all.reporting} of ${all.servers} reporting`, `<div class="big">${fin(all.totalW) ? watts(all.totalW) : '—'}<small>now</small></div>
       ${rows([['This server', split(p.totalW, p.cpuW, p.gpuW, p.cpuUnavailable)],
-        ...p.nodes.map((n) => [n.name, !n.online ? '<span class="muted">Offline</span>' : fin(n.totalW) || CPU_NA_SHORT[n.cpuUnavailable] ? split(n.totalW, n.cpuW, n.gpuW, n.cpuUnavailable) : '<span class="muted">Unknown</span>']),
-        ['Today', fin(all.todayWh) ? `${energy(all.todayWh)}${money(all.todayCost)}` : ''], ['This week', fin(all.weekWh) ? `${energy(all.weekWh)}${money(all.weekCost)}` : '']])}`));
+        ...nodes.rows,
+        ['Today', fin(all.todayWh) ? `${energy(all.todayWh)}${money(all.todayCost)}` : ''], ['This week', fin(all.weekWh) ? `${energy(all.weekWh)}${money(all.weekCost)}` : '']])}${nodes.fold}`));
     }
     out.push(tile(all ? 'Power, this server' : 'Power', 'measured', `<div class="big">${fin(p.totalW) ? watts(p.totalW) : '—'}<small>now</small></div>
       ${rows([['Processor', fin(p.cpuW) ? watts(p.cpuW) : fin(p.chipW) ? `${watts(p.chipW)} (whole chip)` : ''], ['Graphics', fin(p.gpuW) ? watts(p.gpuW) : fin(p.discreteW) ? watts(p.discreteW) : ''],
