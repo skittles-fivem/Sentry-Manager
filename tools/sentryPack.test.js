@@ -212,3 +212,33 @@ test('cleanup: only what was changed on this page is sent', () => {
   form = { ...form, runAt: '03:30', keepDays: { Recent: '30', Saved: null } };
   assert.deepEqual(changes(), { runAt: '03:30', keepDays: { Recent: '30' } });
 });
+
+test('viewer: one that is open is opened again once the clock setting changed, and only then', async () => {
+  const page = () => ({
+    dataset: {}, style: {}, hidden: false, gone: false, frame: { style: {}, contentWindow: { postMessage() {} } },
+    remove() { this.gone = true; },
+    querySelector(what) { return what === 'iframe' ? this.frame : null; }
+  });
+  const opened = [];
+  const had = { window: globalThis.window, document: globalThis.document, location: globalThis.location };
+  Object.assign(globalThis, {
+    window: { addEventListener() {} }, location: { origin: 'https://x' },
+    document: { createElement: page, getElementById: () => ({ append: (el) => opened.push(el) }), addEventListener() {} }
+  });
+  try {
+    const { showStudio } = await load('studio.js');
+    const show = (kind, h24, id = 'car') => { showStudio(kind, { id, root: '/car' }, {}, false, h24); return opened.length; };
+    assert.equal(show('viewer', false), 1);
+    assert.equal(show('viewer', false), 1, 'the same clock keeps the place in the footage');
+    assert.equal(show('encoder', false), 2);
+    assert.equal(show('viewer', true), 3);
+    assert.deepEqual(opened.map((x) => x.gone), [true, false, false]);
+    assert.equal(show('viewer', true), 3);
+    assert.equal(show('encoder', true), 4, 'the Encoder reads the clock when it loads too');
+    assert.equal(show('viewer', false), 5);
+  } finally {
+    for (const [k, v] of Object.entries(had)) if (v === undefined) delete globalThis[k]; else globalThis[k] = v;
+  }
+  // the page hands its own clock setting over
+  assert.match(read('main.js'), /showStudio\([^;]*state\.h24,\s*\);/);
+});

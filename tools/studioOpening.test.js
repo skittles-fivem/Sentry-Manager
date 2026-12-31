@@ -215,3 +215,22 @@ test('the page subscribes once for each stream, so one unsubscribe ends the live
   assert.deepEqual(await since(), ['subscribeProgress', 'getCurrent']);
   assert.deepEqual(got, [3]);
 });
+
+test('the Viewer takes the saved clock format and tells the hour buttons once', async () => {
+  const from = SHIM.indexOf('const clock24 = settings()');
+  const to = SHIM.indexOf('// Find moments', from);
+  assert.ok(from >= 0 && to > from);
+  const open = async (saved, chosen) => {
+    const told = [];
+    const window = { dispatchEvent: (e) => told.push([e.type, e.detail.format, window._timeFormat]) };
+    if (chosen) window._timeFormat = chosen;
+    const { clock24, clock } = new Function('settings', 'window', 'CustomEvent', `${SHIM.slice(from, to)}; return { clock24, clock };`)(
+      async () => saved, window, class { constructor(type, init) { this.type = type; this.detail = init.detail; } });
+    await clock24;
+    return { told, at: clock('15-04-05') };
+  };
+  assert.deepEqual(await open({ timeFormat: '24h' }), { told: [['timeFormatChanged', '24h', '24h']], at: '15:04:05' });
+  assert.deepEqual(await open({}), { told: [['timeFormatChanged', '12h', '12h']], at: '3:04:05 PM' });
+  // (a page with its own clock selector has set it already)
+  assert.deepEqual(await open({ timeFormat: '12h' }, '24h'), { told: [], at: '15:04:05' });
+});

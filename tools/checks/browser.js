@@ -7,7 +7,8 @@
 // leaves behind: an event's copies (one stamped a second later), an empty front file and a rear
 // file that is shorter than the others. Its drive runs over the top of an hour: the hours of the day
 // in Footage, one hour in the Viewer, its Export and the picture over the timeline are checked too
-// (checkHours; not for pages from before they were there). Where the days are a list beside or above the
+// (checkHours; not for pages from before they were there), and in Sentry and the original interface the
+// hour buttons after the clock setting changed while the Viewer is open. Where the days are a list beside or above the
 // open day, picking an older one must leave that list where it is (checkDays). With one camera large
 // Flux and Aurora ask for no more than two cameras of a clip, and all are back in the grid
 // (checkCameras). An account that may only watch opens the day in the original interface (checkWatcher).
@@ -24,7 +25,6 @@ const path = require('path');
 const https = require('https');
 const net = require('net');
 const { spawn, spawnSync } = require('child_process');
-const { chromium } = require('playwright-core');
 
 const REPO = path.join(__dirname, '..', '..');
 const PASSWORD = 'browser check password';
@@ -43,12 +43,13 @@ const APP_ROOT = path.resolve(arg('app-root', REPO));
 const HAS_HOURS = fs.existsSync(path.join(APP_ROOT, 'web', 'dayHours.js'));
 
 const day = `#/viewer?day=${DAY}`;
-// footage: the address of the day in Footage (toggle: what opens it there); card: one of its recordings
+// footage: the address of the day in Footage (toggle: what opens it there); card: one of its recordings;
+// clock: the 24-hour clock setting, where the Viewer is a frame that stays open behind the other pages
 const INTERFACES = {
   original: { pages: ['overview', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'notifications', 'drives', 'account', 'sentryusb', 'health', 'settings'], day,
-    footage: '#/footage', toggle: `.day[data-day="${DAY}"] [data-toggle]`, card: '.recs .rec' },
-  sentry: { pages: ['overview', 'footage', 'encoder', 'activity', 'bin', 'notifications', 'drives', 'account', 'server', 'health', 'settings', 'settings/cleanup'], day,
-    footage: `#/footage?from=${DAY}&to=${DAY}`, card: '.day-recs .recording' },
+    footage: '#/footage', toggle: `.day[data-day="${DAY}"] [data-toggle]`, card: '.recs .rec', clock: { page: '#/settings', box: '#clock-24' } },
+  sentry: { pages: ['overview', 'footage', 'encoder', 'activity', 'bin', 'notifications', 'drives', 'account', 'sentryusb', 'health', 'health/server', 'health/logs', 'settings', 'settings/cleanup'], day,
+    footage: `#/footage?from=${DAY}&to=${DAY}`, card: '.day-recs .recording', clock: { page: '#/settings/look', box: '[data-clock]' } },
   horizon: { pages: ['dashboard', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'alerts', 'drives', 'account', 'sentryusb', 'health', 'settings'], day,
     footage: `#/footage?day=${DAY}`, card: '#ft-tracks .track', days: '#ft-days' },
   flux: { pages: ['overview', 'footage', 'encoder', 'policies', 'jobs', 'bin', 'notifications', 'drives', 'account', 'sentryusb', 'health', 'settings'], day,
@@ -368,7 +369,7 @@ async function checkWatcher({ name, base, browser, ask, wire, step }) {
  * when it can.
  */
 async function checkHours({ name, base, newPage, seen, step }) {
-  const { footage, toggle, card } = INTERFACES[name];
+  const { footage, toggle, card, clock } = INTERFACES[name];
   const opened = async () => {
     const page = await newPage();
     await page.goto(`${base}/${footage}`, { waitUntil: 'load' });
@@ -458,6 +459,13 @@ async function checkHours({ name, base, newPage, seen, step }) {
     if (jumps.size) throw new Error(`a camera jumped back: ${[...jumps].join('; ')}`);
   });
 
+  await step('Viewer, the saved 24-hour clock', async () => {
+    const button = `[data-dh-hour="${Number(HOUR)}"]`;
+    const f = await until('the hour button', 10000, () => frameWith(page, button));
+    const label = (await f.locator(button).first().textContent()).trim();
+    if (label !== `${HOUR}:00`) throw new Error(`the button says "${label}", expected "${HOUR}:00"`);
+  });
+
   // a place in the hour's last clip, under the mouse (Daylight's timeline is of that clip alone)
   let spot = null;
   await step('Viewer, the preview over the timeline', async () => {
@@ -545,6 +553,26 @@ async function checkHours({ name, base, newPage, seen, step }) {
     const end = got[1].replace(/^0/, '');
     if (!got[0].replace(/^0/, '').startsWith(first) || !(end.startsWith(last) || end.startsWith(`${Number(HOUR) + 1}:00:0`))) throw new Error(`from "${got[0]}" to "${got[1]}", not from ${first} to the end of the hour`);
   });
+
+  // (for the interfaces that keep the Viewer in a frame while another page is open)
+  if (clock) {
+    for (const [on, want] of [[false, `${Number(HOUR) % 12 || 12} ${Number(HOUR) < 12 ? 'AM' : 'PM'}`], [true, `${HOUR}:00`]]) {
+      await step(`Viewer, open while the 24-hour clock is turned ${on ? 'on' : 'off'}`, async () => {
+        await page.evaluate((h) => { location.hash = h; }, clock.page);
+        await page.locator(clock.box).setChecked(on, { timeout: 10000 });
+        // (it is grey until the server has saved it)
+        await until('the clock saved', 10000, () => page.locator(clock.box).isEnabled());
+        await page.evaluate(() => { location.hash = '#/viewer'; });
+        const button = `[data-dh-hour="${Number(HOUR)}"]`;
+        let label = '';
+        await until(`the hour button "${want}"`, 15000, async () => {
+          const f = await frameWith(page, button);
+          label = f ? (await f.locator(button).first().textContent({ timeout: 1000 }).catch(() => '')).trim() : '';
+          return label === want;
+        }).catch((e) => { throw new Error(`${e.message}; it says "${label}"`); });
+      });
+    }
+  }
   await page.close();
 }
 
@@ -597,6 +625,7 @@ async function check(browser, root, name) {
         // (a busy machine may still be loading the page's parts; the original Encoder is a frame, whose text is its own)
         await until('its text', 10000, async () => (await Promise.all(page.frames().map((f) => f.evaluate(() => document.body?.innerText.trim().length || 0).catch(() => 0)))).reduce((a, b) => a + b, 0) >= 40)
           .catch(() => problems.push(`${where}: the page is empty`));
+        if (await page.getByText('Page not found', { exact: true }).first().isVisible()) problems.push(`${where}: page not found`);
       }
       await page.close();
     }
@@ -634,6 +663,7 @@ async function check(browser, root, name) {
         where = what;
         try { await fn(); return true; } catch (e) { problems.push(`${what}: ${String(e.message || e).split('\n')[0]}`); return false; }
       };
+      await ask('PUT', '/api/settings/appearance', { clock24: true });
       await checkHours({ name, base: server.base, newPage, seen, step });
       await checkDays({ name, base: server.base, newPage, step });
       await checkCameras({ name, base: server.base, newPage, seen, step });
@@ -651,7 +681,20 @@ async function check(browser, root, name) {
   return problems.length;
 }
 
+async function countProblems(names, checkOne) {
+  let failed = 0;
+  await Promise.all([0, 1].map(async () => {
+    while (names.length) {
+      // Another browser can finish while this one is running.
+      const count = await checkOne(names.shift());
+      failed += count;
+    }
+  }));
+  return failed;
+}
+
 async function main() {
+  const { chromium } = require('playwright-core');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sm-browser-'));
   let failed = 0;
   let browser;
@@ -660,7 +703,7 @@ async function main() {
     browser = await chromium.launch({ channel: 'chrome', args: ['--autoplay-policy=no-user-gesture-required'] });
     // two at a time: more would make the playing itself stutter on a small machine
     const names = (arg('only') ? arg('only').split(',') : Object.keys(INTERFACES)).slice();
-    await Promise.all([0, 1].map(async () => { while (names.length) failed += await check(browser, root, names.shift()); }));
+    failed = await countProblems(names, (name) => check(browser, root, name));
   } finally {
     await browser?.close().catch(() => {});
     if (!process.argv.includes('--keep')) fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
@@ -669,4 +712,5 @@ async function main() {
   return failed ? 1 : 0;
 }
 
-main().then((code) => process.exit(code), (e) => { console.error(e.stack || e.message); process.exit(2); });
+module.exports = { countProblems };
+if (require.main === module) main().then((code) => process.exit(code), (e) => { console.error(e.stack || e.message); process.exit(2); });
