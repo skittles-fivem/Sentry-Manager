@@ -656,6 +656,15 @@ impl FrameNumScanner {
         if zero[0] < start {
             return Undecodable::unknown("zero-length-lead-in");
         }
+        // A frame that lasts no time is left out because another one at its time is shown right after
+        // it. Where the decoder skips all of those, it is itself on the screen, until the next one
+        // shown: left out, that picture would be lost. Such an original is kept.
+        for &z in zero.iter().filter(|z| !found.contains(z)) {
+            let last = (z..real).find(|&i| samples[i].duration != 0);
+            if !last.is_some_and(|last| (z + 1..=last).any(|i| !found.contains(&i))) {
+                return Undecodable::unknown("zero-length-shown");
+            }
+        }
         let mut dropped: Vec<usize> = found.iter().chain(zero.iter()).copied().collect();
         dropped.sort_unstable();
         dropped.dedup();
