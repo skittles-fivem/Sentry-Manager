@@ -2075,6 +2075,7 @@ impl JobStore {
                     s.written = current.revision();
                 }
             }
+            let t = crate::nodes::probe::mark();
             let mut top = current.top.clone();
             for (k, v) in &patch.top {
                 top.insert(k.clone(), v.clone());
@@ -2094,6 +2095,8 @@ impl JobStore {
                 }
                 _ => normalize_parts(&top, Parts::Same(&current), None)?,
             };
+            t.add("job file 2b checked");
+            let t = crate::nodes::probe::mark();
             let changed = changed.as_deref();
             if let Err(e) = check_moves(&current, &next, changed) {
                 super::say::warn_each("refused-change", format!("[CONVERTER] A change of job {} was refused: {}{}", id, e.message, e.path.as_deref().map(|p| format!(" (clip {p:?})")).unwrap_or_default()));
@@ -2131,6 +2134,7 @@ impl JobStore {
                 // (the change made now still holds its own until it is on the disk)
                 self.syncs.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
             }
+            t.add("job file 2c written");
             // (read here: a flush that fails later counts for this change)
             let epoch = sync.lock().epoch;
             Ok((next, epoch))

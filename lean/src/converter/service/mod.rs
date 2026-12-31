@@ -1216,6 +1216,7 @@ impl Service {
         let chain = rt.persist.take(first);
         t.add("job file 1 wait for its turn");
         let held = mark();
+        let t = mark();
         let (patch, previous) = {
             let s = rt.lock();
             (build(&s), s.manifest.clone())
@@ -1239,16 +1240,21 @@ impl Service {
                 }
             }
         }
+        t.add("job file 2a change worked out");
         let config_only = patch.items.is_none() && patch.top.len() == 1 && patch.top.contains_key("config");
         let (next, change) = self.0.o.store.begin(previous.id(), patch).map_err(Fail::from)?;
         let urgent = Self::snapshot_urgent(&previous, &next);
         let made = || {
+            let t = mark();
             let mut s = rt.lock();
             s.manifest = next.clone();
             s.config_saves += i64::from(config_only);
             drop(s);
+            t.add("job file 2d taken over");
+            let t = mark();
             written();
             self.queue_snapshot(rt, urgent);
+            t.add("job file 2e told");
         };
         if next.state().is_idle() || next.state().is_terminal() {
             // (a job's end or pause counts, here and on the pages, once it is sure)
