@@ -195,6 +195,7 @@ export function overviewStatus({
       first: 'Add your first vehicle to get started.',
       second: '',
       sub: '',
+      clear: false,
     };
   const attention = attentionItems({ vehicle, notes, checks, days, removedDays, now });
   let tone = attention[0]?.tone || 'ok',
@@ -259,7 +260,10 @@ export function overviewStatus({
       second = title.replace(/[.!?]+$/, '') + '.';
     }
   }
-  return { tone, first, second, sub };
+  // clear: no warning so far, from the car, its days, its notes or the checks given (an info
+  // notice is none), so what Health still has to say can take its place
+  const clear = !(vehicle.scanError && share?.healthy) && !attention.some((a) => a.tone !== 'info');
+  return { tone, first, second, sub, clear };
 }
 
 export function healthSummary(checks = []) {
