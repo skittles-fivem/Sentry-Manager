@@ -85,6 +85,11 @@
       return api(path, opts, true);
     }
     if (!res.ok) throw new Error(data.error || res.statusText);
+    // (/api/auth/me answers everyone: with nobody in it, the session is over)
+    if (path === '/api/auth/me' && data.user === null) {
+      location.href = `/login?next=${encodeURIComponent(location.pathname + location.hash)}`;
+      throw new Error('Signed out');
+    }
     return data;
   }
 
@@ -256,9 +261,10 @@
     setBadge('badge-notes', notifications.length ? String(notifications.length) : '', 'alert');
   }
 
+  const NO_VEHICLE = 'No vehicles yet.<span data-for-admin> Add one in Settings first.</span>';
   function pills() {
     if (!state.vehicles.length) {
-      return `<div class="pills"><a class="pill add" href="#/settings">${icon('plus')} Add your first vehicle</a></div>`;
+      return `<div class="pills" data-for-admin><a class="pill add" href="#/settings">${icon('plus')} Add your first vehicle</a></div>`;
     }
     return `<div class="pills" role="tablist" aria-label="Vehicles">${state.vehicles.map((v) => {
       const s = v.share;
@@ -1274,7 +1280,7 @@
     f.usb?.destroy();
     f.usb = null;
     if (!v) {
-      page.innerHTML = `${html}<div class="empty">Add a vehicle in Settings first.</div>`;
+      page.innerHTML = `${html}<div class="empty">${NO_VEHICLE}</div>`;
       return;
     }
     if (f.vehicleId !== v.id) Object.assign(f, { vehicleId: v.id, open: new Set(), offset: 0, pickedRecs: new Map() });
@@ -1332,12 +1338,12 @@
         <button class="btn green" id="sel-protect"${sel.length ? '' : ' disabled'}>Protect</button>
         <button class="btn" id="sel-unprotect"${selRecs.some((r) => r.protected) ? '' : ' disabled'}>Unprotect</button>
         <button class="btn" id="sel-clear"${sel.length ? '' : ' disabled'}>Clear selection</button>
-        <button class="btn green" id="sel-review" type="button">Review conversion</button>
-        <button class="btn" id="speed-index" type="button" title="Read every clip's speed now, for the Viewer's speed graph">Index speeds</button>
+        <button class="btn green" id="sel-review" type="button" data-for-admin>Review conversion</button>
+        <button class="btn" id="speed-index" type="button" data-for-admin title="Read every clip's speed now, for the Viewer's speed graph">Index speeds</button>
       </div></div>`;
     // scans wait for a drive the footage was on: someone can say it is not coming back
     if (footDays.driveGone(data.error)) {
-      html += `<div class="note amber" style="margin:0 0 20px">${data.days.length ? `${esc(data.error)} ` : ''}<button class="btn" id="drive-gone" type="button">${footDays.DRIVE_GONE.button}</button></div>`;
+      html += `<div class="note amber" style="margin:0 0 20px">${data.days.length ? `${esc(data.error)} ` : ''}<button class="btn" id="drive-gone" type="button" data-for-admin>${footDays.DRIVE_GONE.button}</button></div>`;
     }
     if (!data.days.length) {
       html += `<div class="empty">${data.error ? esc(data.error) : data.scanning ? 'Scanning the share…' : 'No recordings match. Try another category or date, or refresh the inventory.'}</div>`;
@@ -2035,7 +2041,7 @@
     const v = current();
     let html = head('Your archive workspace', 'Policies') + bar + pills();
     if (!v) {
-      page.innerHTML = `${html}<div class="empty">Add a vehicle in Settings first.</div>`;
+      page.innerHTML = `${html}<div class="empty">${NO_VEHICLE}</div>`;
       return;
     }
     const [{ policy, preview }, { firstRunText, nextRunWords }] = await Promise.all([api(`/api/vehicles/${v.id}/policy`), import('/web/cleanupNotes.js')]);
@@ -2133,7 +2139,7 @@
     const energy = (e) => (fin(e?.wh) ? `${energyText(e.wh)}${fin(e.avgW) ? ` · avg ${watts(e.avgW)}` : ''}${fin(e.cost) ? ` · ${money(e.cost, state.power?.currency)}` : ''}` : '');
     // Clear jobs takes the finished ones off the list (the server decides which)
     const finished = jobs.some((j) => j.status !== 'running');
-    const clear = `<button class="btn" id="jobs-clear" type="button"${finished ? '' : ' disabled title="No finished jobs to clear"'}>Clear jobs</button>`;
+    const clear = `<button class="btn" id="jobs-clear" type="button" data-for-admin${finished ? '' : ' disabled title="No finished jobs to clear"'}>Clear jobs</button>`;
     page.innerHTML = head('Your archive workspace', 'Jobs', clear) + pills() + `<div class="card">
       ${jobs.length ? `<table class="table"><thead><tr><th>Job</th><th>Status</th><th>Details</th><th>Started</th><th>Took</th>${withEnergy ? '<th>Energy</th>' : ''}</tr></thead><tbody>
         ${jobs.map((j) => `<tr><td><b>${esc(j.title)}</b><br><span class="muted small">${esc(j.type)}</span></td><td>${chip(j.status)}</td><td class="small">${esc(j.detail || '')}${downloads[j.id] ? `<div>${downloads[j.id]}</div>` : ''}</td><td class="small">${when(j.startedAt)}</td>

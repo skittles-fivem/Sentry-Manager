@@ -78,7 +78,7 @@ export default {
   async mount(el, { params, go }) {
     const v = current();
     if (!v) {
-      el.innerHTML = `<div class="phead"><div><h1>Viewer</h1></div></div>${empty('Add a vehicle in Settings to play its footage.', '<a class="btn primary" href="#/settings/vehicles?add=1">Add a vehicle</a>')}`;
+      el.innerHTML = `<div class="phead"><div><h1>Viewer</h1></div></div>${empty('No vehicles yet.<span data-for-admin> Add one in Settings to play its footage.</span>', '<a class="btn primary" data-for-admin href="#/settings/vehicles?add=1">Add a vehicle</a>')}`;
       return {};
     }
     const st = {

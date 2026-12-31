@@ -102,7 +102,9 @@ export async function api(path, { method, body, check = () => {}, timeout, ...re
   }
   check();
   rest.signal?.throwIfAborted();
-  if (res.status === 401 && !path.startsWith('/api/auth/'))
+  // (/api/auth/me answers everyone: with nobody in it, the session is over)
+  const over = path === '/api/auth/me' && data?.user === null;
+  if (over || (res.status === 401 && !path.startsWith('/api/auth/')))
     location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search + location.hash);
   if (res.status === 403 && data.code === 'CONFIRM_PASSWORD' && !retried) {
     if (!(await confirmPassword({ signal: rest.signal, check })))
@@ -112,6 +114,7 @@ export async function api(path, { method, body, check = () => {}, timeout, ...re
     // (the same time limit as the first ask)
     return api(path, { method, body, check, timeout, ...rest }, true);
   }
+  if (over) throw Object.assign(new Error('Signed out'), { status: 401 });
   if (!res.ok)
     throw Object.assign(new Error(data.error || res.statusText), {
       status: res.status,

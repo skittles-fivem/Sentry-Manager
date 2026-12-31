@@ -291,6 +291,11 @@ export async function api(path, opts = {}, isRetry = false) {
   const data = await res.json().catch(() => ({}));
   clearTimeout(timer);
   if (ctl?.signal.aborted) throw late();
+  // (/api/auth/me answers everyone: with nobody in it, the session is over)
+  if (path === '/api/auth/me' && data.user === null) {
+    toLogin();
+    throw new ApiError('Signed out', 401);
+  }
   if (res.status === 403 && data.code === 'CONFIRM_PASSWORD' && !isRetry) {
     await confirmPassword();
     return api(path, opts, true);

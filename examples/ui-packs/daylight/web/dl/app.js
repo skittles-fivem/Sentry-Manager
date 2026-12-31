@@ -5,6 +5,7 @@ import { $, $$, api, esc, icon, store, toast, reducedMotion, clockPref } from '.
 import { state, emit, on, loadVehicles, loadNotes, loadJobs, unreadCount, binCount } from './state.js';
 import { hiddenRoute } from '/web/hiddenTabs.js';
 import { comingBack } from '/web/footagePlace.js';
+import { watchRole } from '/web/accountRole.js';
 
 const ROUTES = {
   home: { label: 'Today', icon: 'home', group: 'main', load: () => import('./pages/home.js') },
@@ -105,7 +106,7 @@ fitUnderBars();
 
 // ---------- router ----------
 const view = $('#view');
-const current = { route: 'home', cleanup: [], seq: 0 };
+const current = { route: 'home', cleanup: [], seq: 0, failed: false }; // failed: an error is shown in place of the page
 
 // pages that moved inside another as its sub-tab: their old addresses open them there
 const MOVED = { driving: 'drives/driving', map: 'drives/map', vehicles: 'policies/per-car', nodes: 'settings/nodes' };
@@ -139,6 +140,7 @@ function runCleanup() {
 
 async function render() {
   const seq = ++current.seq;
+  current.failed = false;
   const { route, params, query } = parseHash();
   const changed = route !== current.route;
   // (back from the Viewer: Footage goes to the row it was left at, not to its top)
@@ -191,6 +193,7 @@ async function render() {
     await mod.render(ctx);
   } catch (err) {
     if (err?.status === 401) return;
+    if (seq === current.seq) current.failed = true;
     if (seq === current.seq) view.innerHTML = `<div class="page"><div class="note note-bad">${icon('alert')}<span>${esc(err.message || String(err))}</span></div><p style="margin-top:16px"><button class="btn" type="button" id="retry">Try again</button></p></div>`;
     $('#retry')?.addEventListener('click', () => render());
   }
@@ -206,6 +209,9 @@ async function render() {
   }
 }
 window.addEventListener('hashchange', render);
+/** The connection is back: a page that could not be drawn is drawn, as with Try again. */
+const tryFailed = () => { if (current.failed) render(); };
+window.addEventListener('online', tryFailed);
 
 // ---------- live updates ----------
 // Behind another tab a change is only noted: nobody sees the redraw, and a conversion sends one
@@ -252,6 +258,7 @@ function connect() {
         window.dispatchEvent(new Event('sentry-live-again'));
       }
       opened = true;
+      tryFailed();
     });
     es.addEventListener('changed', async (e) => {
       let topics = [];
@@ -277,6 +284,8 @@ function connect() {
 
 // ---------- start ----------
 drawNav();
+// (shows the controls marked data-for-admin; the pages ask by themselves what they draw)
+watchRole(() => api('/api/auth/me'), () => {});
 applyTheme(currentTheme());
 $('#theme-top').addEventListener('click', cycleTheme);
 $('#theme-side').addEventListener('click', cycleTheme);

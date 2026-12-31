@@ -9,6 +9,10 @@
 //
 //   const role = watchRole(() => api('/api/auth/me'), (admin) => { state.admin = admin; ... });
 //   await role.asked; // the first answer, or its first failure: a start waits for no more
+//
+// A control only an administrator can use carries data-for-admin. Each interface's CSS hides those
+// until this file has marked the page as an administrator's (sentry-admin on <html>): they come and
+// go with the answer, and the page they are on is not drawn again.
 
 const WAITS = [2000, 5000, 15000, 30000];
 
@@ -33,6 +37,7 @@ export function watchRole(ask, changed) {
     const admin = me.role === 'admin';
     if (admin !== role.admin) {
       role.admin = admin;
+      document.documentElement.classList.toggle('sentry-admin', admin);
       changed(admin);
     }
     return admin;

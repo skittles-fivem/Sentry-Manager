@@ -47,7 +47,7 @@ export async function render(ctx) {
     view.innerHTML = `<div class="page">
       <div class="page-head"><div><h1>Activity</h1><p class="lede">What the server has been doing for you.</p></div>
         <div class="head-actions">${state.vehicles.length > 1 ? vehiclePicker({ allowAll: true, selected: filter || '', id: 'jobs-vehicle' }) : ''}
-          <button class="btn" type="button" id="clear"${rest.length ? '' : ' disabled'}>Clear finished</button></div></div>
+          <button class="btn" type="button" id="clear" data-for-admin${rest.length ? '' : ' disabled'}>Clear finished</button></div></div>
       ${jobs.length ? `${running.length ? `<div class="card" style="margin-bottom:18px"><h2 style="margin-bottom:6px">Happening now</h2><ul class="list">${running.map(row).join('')}</ul></div>` : ''}
         ${rest.length ? `<div class="card"><h2 style="margin-bottom:6px">Earlier</h2><ul class="list">${rest.map(row).join('')}</ul></div>` : ''}`
         : emptyState({ art: 'activity', title: 'Nothing yet', text: 'Footage checks, conversions, Recycle Bin moves and cleanup rules show up here.' })}

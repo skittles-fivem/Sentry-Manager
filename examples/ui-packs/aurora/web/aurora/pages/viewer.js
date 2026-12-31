@@ -78,7 +78,7 @@ export default {
     const v = current();
     // (the title bar is hidden on the Viewer: its vehicle picker is by the list of recordings)
     if (!v) {
-      body.innerHTML = empty('No vehicle yet', 'Add one in Settings to watch its footage.', `<a class="btn primary" href="#/settings/vehicles/new">${icon('plus')} Add a vehicle</a>`);
+      body.innerHTML = empty('No vehicle yet', '<span data-for-admin>Add one in Settings to watch its footage.</span>', `<a class="btn primary" data-for-admin href="#/settings/vehicles/new">${icon('plus')} Add a vehicle</a>`);
       return {};
     }
     // speed in the units of every page (web/units.js: mph where miles are the custom, until changed on any of them)

@@ -68,7 +68,7 @@ async function renderPage(el, ctx) {
     if (!card) {
       put(
         parts.converting,
-        `<section class="card"><h3>Converting ${esc(v.name)}</h3><p data-with></p><progress data-bar value="0" max="1" aria-label="Conversion progress" hidden></progress><p data-count></p><p data-left></p><p data-saved></p><p data-rate></p><p data-looking></p><div class="row">${admin ? '<button data-command="pause">Pause</button><button data-command="cancel">Stop</button>' : ''}<a href="#/encoder">Open Encoder</a></div></section>`,
+        `<section class="card"><h3>Converting ${esc(v.name)}</h3><p data-with></p><progress data-bar value="0" max="1" aria-label="Conversion progress" hidden></progress><p data-count></p><p data-left></p><p data-saved></p><p data-rate></p><p data-looking></p><div class="row">${admin ? '<button data-command="pause">Pause</button><button data-command="cancel">Stop</button><a href="#/encoder">Open Encoder</a>' : ''}</div></section>`,
       );
       card = Object.fromEntries(
         ['with', 'bar', 'count', 'left', 'saved', 'rate', 'looking'].map((k) => [

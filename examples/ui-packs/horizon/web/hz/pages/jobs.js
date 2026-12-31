@@ -14,7 +14,7 @@ export default {
     let downloads = {}; // finished exports' videos, while they are still on the server
     let asked = 0; // (a newer load is under way: its answer counts)
     el.innerHTML = `<section class="ptitle hud"><div><h1 class="chrome">Jobs</h1><p id="j-sub">The pit log: scans, conversions, Recycle Bin moves and policy runs.</p></div>
-        <div class="pacts"><button class="btn" type="button" id="j-clear">${ico('bin')}Clear finished…</button></div></section>
+        <div class="pacts"><button class="btn" type="button" id="j-clear" data-for-admin>${ico('bin')}Clear finished…</button></div></section>
       <section class="panel hud">
         <div class="row" style="margin-bottom:12px">${segs('js', [['all', 'All'], ['running', 'Running'], ['done', 'Done'], ['failed', 'Failed'], ['other', 'Stopped']], show, 'Status')}
           ${segs('jsc', [['car', 'This vehicle'], ['all', 'Every vehicle']], scope, 'Vehicles')}
@@ -76,7 +76,7 @@ export default {
     $('#j-clear').onclick = clear;
     await load();
     const tick = setInterval(() => { if (!document.hidden) liveDraw(el, tickTook); }, 1000);
-    if (params.get('clear')) setTimeout(clear, 50);
+    if (params.get('clear') && app.admin) setTimeout(clear, 50);
     return {
       unmount() { clearInterval(tick); },
       onTopics(t) { if (t.includes('jobs')) load().catch(() => {}); },

@@ -24,7 +24,7 @@ const retention = {
     const savedNow = (id, was) => { if (typed.get(id) === was) typed.delete(id); };
     async function draw() {
       if (!app.vehicles.length) {
-        el.innerHTML = `<section class="ptitle hud"><div><h1 class="chrome">Policies</h1></div></section><section class="panel hud">${blank('Add a vehicle first.', `<a class="btn go" href="#/settings/vehicles?add=1">${ico('plus')}Add a vehicle</a>`)}</section>`;
+        el.innerHTML = `<section class="ptitle hud"><div><h1 class="chrome">Policies</h1></div></section><section class="panel hud">${blank('No vehicle yet.<span data-for-admin> Add one first.</span>', `<a class="btn go" data-for-admin href="#/settings/vehicles?add=1">${ico('plus')}Add a vehicle</a>`)}</section>`;
         return;
       }
       const all = await Promise.all(app.vehicles.map(async (v) => [v, await api(`/api/vehicles/${encodeURIComponent(v.id)}/policy`).catch((err) => ({ error: err.message }))]));

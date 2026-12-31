@@ -20,10 +20,15 @@ function between(src, from, to) {
 const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
 const none = () => {};
 
+/** The classes of an element. */
+function classes() {
+  const on = new Set();
+  return { contains: (c) => on.has(c), toggle: (c, yes) => { on[yes ? 'add' : 'delete'](c); } };
+}
 /** A window and a document for as long as the test runs. */
 function browser(t) {
   const win = new EventTarget();
-  const doc = Object.assign(new EventTarget(), { hidden: false, activeElement: null, querySelector: () => null });
+  const doc = Object.assign(new EventTarget(), { hidden: false, activeElement: null, querySelector: () => null, documentElement: { classList: classes() } });
   const put = { addEventListener: win.addEventListener.bind(win), removeEventListener: win.removeEventListener.bind(win), document: doc };
   for (const [k, value] of Object.entries(put)) {
     const was = Object.getOwnPropertyDescriptor(globalThis, k);
@@ -265,3 +270,157 @@ test('the Viewer\'s settings sections open without inline code, which the page\'
   assert.doesNotMatch(html, /settings-accordion-header"[^>]*onclick/);
   assert.match(read('src/renderer/scripts/ui/settingsModal.js'), /settings-accordion-header'\)\?\.addEventListener\('click'/);
 });
+
+// ---------- a session that is over ----------
+const PACKS = {
+  sentry: 'examples/ui-packs/sentry/web/s6', aurora: 'examples/ui-packs/aurora/web/aurora', daylight: 'examples/ui-packs/daylight/web/dl',
+  flux: 'examples/ui-packs/flux/web/flux', horizon: 'examples/ui-packs/horizon/web/hz'
+};
+for (const [name, file, from, to] of [
+  ['the original interface', 'web/app.js', '  async function api(', '  /** Ask for the password and'],
+  ['sentry', `${PACKS.sentry}/core.js`, 'export const OFFLINE_TEXT', '/** action (optional)'],
+  ['aurora', `${PACKS.aurora}/core.js`, 'export class ApiError', '/** A raw-body upload'],
+  ['daylight', `${PACKS.daylight}/core.js`, 'function signIn()', '/** Raw body upload'],
+  ['flux', `${PACKS.flux}/core.js`, 'export class ApiError', '/** A raw-body upload'],
+  ['horizon', `${PACKS.horizon}/core.js`, 'export class ApiError', '/** A raw upload']
+]) {
+  test(`${name}: a session that is over leads to the sign-in page and is no watch-only account`, async () => {
+    const location = { pathname: '/', search: '', hash: '#/encoder', href: '' };
+    let me = { user: null, role: null, needsSetup: false };
+    const env = {
+      location, enc: encodeURIComponent, XRW: {}, confirmPassword: none,
+      fetch: async () => ({ ok: true, status: 200, statusText: 'OK', json: async () => me })
+    };
+    const api = new Function(...Object.keys(env), `${between(read(file), from, to).replace(/^export /gm, '')}; return api;`)(...Object.values(env));
+    await assert.rejects(api('/api/auth/me'), /Signed out/);
+    assert.equal(location.href, '/login?next=%2F%23%2Fencoder');
+    // (someone is signed in: the answer, and the page stays)
+    location.href = '';
+    for (const role of ['viewer', 'admin']) {
+      me = { user: 'me', role };
+      assert.equal((await api('/api/auth/me')).role, role);
+    }
+    // (only that question says who is signed in)
+    me = { user: null };
+    assert.deepEqual(await api('/api/other'), me);
+    assert.equal(location.href, '');
+  });
+}
+
+// ---------- what only an administrator is offered ----------
+test('the page is marked as an administrator\'s for the answer known now, and not before', async (t) => {
+  const { win, doc } = browser(t);
+  const { watchRole } = await load('web/accountRole.js');
+  const marked = () => doc.documentElement.classList.contains('sentry-admin');
+  const s = server(new Error('away'));
+  const role = watchRole(s.ask, none);
+  await role.asked;
+  assert.equal(marked(), false);
+  for (const [answer, yes] of [['admin', true], [new Error('away'), true], ['viewer', false], ['admin', true]]) {
+    s.answer = answer;
+    win.dispatchEvent(new Event('sentry-live-again'));
+    await settle();
+    assert.equal(marked(), yes, String(answer));
+  }
+  role.stop();
+});
+
+for (const [name, css, start, controls] of [
+  ['the original interface', 'web/shell.css', 'web/app.js', { 'web/app.js': ['id="sel-review"', 'id="speed-index"', 'id="jobs-clear"', 'id="drive-gone"', 'class="pills"[^>]*><a class="pill add"'] }],
+  ['flux', 'examples/ui-packs/flux/web/flux.css', `${PACKS.flux}/main.js`, {
+    [`${PACKS.flux}/pages/footage.js`]: ['id="fo-scan"', 'id="fo-index"', 'href="#/encoder', 'settings/vehicles?add=1', '<button[^>]*data-drive-gone[^>]*>'],
+    [`${PACKS.flux}/pages/viewer.js`]: ['settings/vehicles?add=1'], [`${PACKS.flux}/pages/policies.js`]: ['settings/vehicles?add=1'],
+    [`${PACKS.flux}/pages/jobs.js`]: ['id="jobs-clear"']
+  }],
+  ['horizon', `${PACKS.horizon}/app.css`, `${PACKS.horizon}/main.js`, {
+    [`${PACKS.horizon}/pages/footage.js`]: ['id="ft-scan"', 'id="ft-index"', 'href="#/encoder', 'settings/vehicles?add=1', '<button[^>]*data-drive-gone[^>]*>'],
+    [`${PACKS.horizon}/pages/viewer.js`]: ['settings/vehicles?add=1'], [`${PACKS.horizon}/pages/policies.js`]: ['settings/vehicles?add=1'],
+    [`${PACKS.horizon}/pages/jobs.js`]: ['id="j-clear"']
+  }],
+  ['aurora', `${PACKS.aurora}/app.css`, `${PACKS.aurora}/main.js`, {
+    [`${PACKS.aurora}/pages/footage.js`]: ['id="rescan"', 'id="speed-index"', 'href="#/encoder', 'settings/vehicles/new', '<button[^>]*data-drive-gone[^>]*>'],
+    [`${PACKS.aurora}/pages/viewer.js`]: ['settings/vehicles/new'], [`${PACKS.aurora}/pages/policies.js`]: ['settings/vehicles/new'],
+    [`${PACKS.aurora}/pages/jobs.js`]: ['id="j-clear"']
+  }],
+  ['daylight', `${PACKS.daylight}/app.css`, `${PACKS.daylight}/app.js`, {
+    [`${PACKS.daylight}/pages/footage.js`]: ['id="scan"', 'id="scan2"', 'id="speed-index"', 'id="drive-gone"', 'settings/add-vehicle', '<div class="card"[^>]*><h3>Save space'],
+    [`${PACKS.daylight}/pages/viewer.js`]: ['settings/add-vehicle'], [`${PACKS.daylight}/pages/jobs.js`]: ['id="clear"']
+  }]
+]) {
+  test(`${name}: what the server refuses a watch-only account is marked for administrators, and hidden without the mark`, () => {
+    assert.ok(read(css).includes('html:not(.sentry-admin) [data-for-admin] { display: none !important; }'));
+    assert.match(read(start), /watchRole\(\(\) => api\('\/api\/auth\/me'\)/);
+    for (const [file, list] of Object.entries(controls)) {
+      const src = read(file);
+      for (const what of list) {
+        const tags = src.match(new RegExp(what.includes('[^>]*') ? what : `<[a-z]+[^<>]*${what.replace(/[?+.]/g, '\\$&')}[^>]*>`, 'g')) || [];
+        assert.ok(tags.length, `${file}: ${what}`);
+        for (const tag of tags) assert.match(tag, /data-for-admin/, `${file}: ${tag}`);
+      }
+    }
+  });
+}
+
+test('no dead ends: the finished jobs are not cleared by an address, the bundle and the Encoder have no link', () => {
+  assert.match(read(`${PACKS.flux}/pages/jobs.js`), /params\.get\('clear'\) && state\.admin\)/);
+  assert.match(read(`${PACKS.flux}/pages/jobs.js`), /commands: \(\) => \(state\.admin \? \[/);
+  assert.match(read(`${PACKS.horizon}/pages/jobs.js`), /params\.get\('clear'\) && app\.admin\)/);
+  // (the end of a long list of broken clips stays, its download is an administrator's)
+  assert.match(read('web/health.js'), /… and more<span data-admin-only>: <a href="\/api\/support-bundle" download>/);
+  assert.match(read(`${PACKS.sentry}/pages/activity.js`), /\$\{admin \? '[^']*<a href="#\/encoder">Open Encoder<\/a>' : ''\}/);
+});
+
+// ---------- a page that failed ----------
+for (const [name, file, from, to, key] of [
+  ['sentry', `${PACKS.sentry}/main.js`, 'let cleanup = () => {},', 'async function refresh() {', 'data-again'],
+  ['aurora', `${PACKS.aurora}/main.js`, 'let active = null;', 'the title-bar vehicle pickers', 'Something went wrong'],
+  ['daylight', `${PACKS.daylight}/app.js`, "const current = { route: 'home'", '// ---------- live updates ----------', 'Try again']
+]) {
+  test(`${name}: a page that failed without the server is drawn by itself when the connection is back`, async () => {
+    const win = Object.assign(new EventTarget(), { scrollTo: none });
+    const node = () => ({
+      innerHTML: '', hidden: false, isConnected: true, style: {}, dataset: {}, children: [], classList: { add: none, remove: none, toggle: none },
+      setAttribute: none, append: none, remove: none, replaceChildren: none, addEventListener: none, focus: none, close: none,
+      querySelector(q) { return q === '.win-body' ? body : null; }, querySelectorAll: () => []
+    });
+    const body = node(); // what the page is drawn into
+    let down = true;
+    let draws = 0;
+    const draw = async () => {
+      if (down) throw Object.assign(new Error('Can\'t reach the server.'), { offline: true });
+      draws++;
+      body.innerHTML = 'the page';
+    };
+    const page = { mount: draw, render: draw };
+    const env = {
+      window: win, location: { hash: '#/jobs' }, history: { replaceState: none }, console: { warn: none },
+      document: { createElement: node, getElementById: node, querySelectorAll: () => [], querySelector: () => null, body: node(), activeElement: null },
+      $: node, $$: () => [], page: body, stage: node(), view: body, state: {}, esc: String, icon: () => '', toast: none, on: none,
+      nav: [], current: () => null, clearFootageSelections: none, hideStudio: none, showStudio: none, notifications: none,
+      scope: () => ({ abort: none, api: none }), offline: (e) => !!e.offline, OFFLINE_TEXT: 'Offline.', localStorage: { setItem: none },
+      requestAnimationFrame: none, motionOK: () => false, reducedMotion: () => true, toggleMore: none, markDock: none, skyFx: { hold: none },
+      hiddenRoute: () => false, comingBack: () => false, setVehicle: none, updateBadges: none, MORE_ROUTES: [],
+      PAGES: { sky: { title: 'Sky' }, jobs: { title: 'Jobs', load: async () => ({ default: page }) } }, ROUTES: { home: {}, jobs: { label: 'Jobs', load: async () => page } },
+      load: async () => page
+    };
+    const code = between(read(file), from, to).replace(/^export /gm, '').replace(/import\(/g, 'load(');
+    // (Sentry and Daylight have their own name for the page that is on)
+    const names = Object.keys(env).filter((k) => !(name === 'daylight' && k === 'current'));
+    const run = new Function(...names, `${code.replace(/\/\/ *$/, '')}; return { render, tryFailed };`)(...names.map((k) => env[k]));
+    const shown = () => body.innerHTML;
+    await run.render();
+    assert.ok(shown().includes(key), shown());
+    const back = async () => { win.dispatchEvent(new Event('online')); for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r)); };
+    await back();
+    assert.ok(shown().includes(key), 'still away: it says so again');
+    down = false;
+    await back();
+    assert.equal(draws, 1);
+    assert.ok(!shown().includes(key));
+    await back();
+    assert.equal(draws, 1, 'a page that is there is left alone');
+    // (and after every opening of the live updates, the first one too)
+    const src = read(file);
+    assert.match(src.slice(src.indexOf("new EventSource('/api/events')")), /(?:eventsOpened|helloSeen|opened) = true;\n\s*tryFailed\(\);/);
+  });
+}

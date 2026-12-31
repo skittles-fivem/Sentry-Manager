@@ -111,7 +111,7 @@ export default {
   async mount(el, { params, go, seq: here }) {
     const v = current();
     if (!v) {
-      el.innerHTML = `<div class="phead"><div><h1>Footage</h1></div></div>${empty('No vehicles yet. Add one in Settings to see its footage.', '<a class="btn primary" href="#/settings/vehicles?add=1">Add a vehicle</a>')}`;
+      el.innerHTML = `<div class="phead"><div><h1>Footage</h1></div></div>${empty('No vehicles yet.<span data-for-admin> Add one in Settings to see its footage.</span>', '<a class="btn primary" data-for-admin href="#/settings/vehicles?add=1">Add a vehicle</a>')}`;
       return {};
     }
     // back from the Viewer: the same Protected filter, search and place (web/footagePlace.js)
@@ -151,9 +151,9 @@ export default {
       <div class="phead">
         <div><h1>Footage <span class="muted h-sub">${esc(v.name)}</span></h1><p class="muted small" id="fo-sum">Loading…</p></div>
         <div class="phead-actions">
-          <button class="btn" type="button" id="fo-scan">${icon('refresh')}Refresh inventory</button>
-          <button class="btn" type="button" id="fo-index" title="Read every clip's speed now, for the Viewer's speed graph">${icon('refresh')}Index speeds</button>
-          <a class="btn cyan" href="#/encoder?new=1">${icon('encoder')}Review conversion</a>
+          <button class="btn" type="button" id="fo-scan" data-for-admin>${icon('refresh')}Refresh inventory</button>
+          <button class="btn" type="button" id="fo-index" data-for-admin title="Read every clip's speed now, for the Viewer's speed graph">${icon('refresh')}Index speeds</button>
+          <a class="btn cyan" href="#/encoder?new=1" data-for-admin>${icon('encoder')}Review conversion</a>
         </div>
       </div>
       <div id="fo-usb" hidden></div>
@@ -434,7 +434,7 @@ export default {
       const allBytes = exact ? days.bytes : list.reduce((n, d) => n + d.bytes, 0);
       const maxB = Math.max(1, ...list.map((d) => d.bytes));
       keepPlace($('#fo-days'), f.date, () => { $('#fo-days').innerHTML = `<button type="button" class="day${f.date ? '' : ' on'}" data-day=""><div class="day-top"><b>All days</b><span class="num small">${!exact && list.length < days.total ? 'over ' : ''}${bytes(allBytes)}</span></div><div class="small muted">${plural(days.recordings || 0, 'recording')}</div></button>
-        ${days.error ? `<p class="bad-text small">${esc(days.error)}</p>${driveGone(days.error) ? `<button class="btn sm" type="button" data-drive-gone>${DRIVE_GONE.button}</button>` : ''}` : ''}
+        ${days.error ? `<p class="bad-text small">${esc(days.error)}</p>${driveGone(days.error) ? `<button class="btn sm" type="button" data-drive-gone data-for-admin>${DRIVE_GONE.button}</button>` : ''}` : ''}
         ${list.map((d) => {
           const cats = Object.entries(d.byCategory || {});
           const encP = d.clips ? (d.encoded / d.clips) * 100 : 0;

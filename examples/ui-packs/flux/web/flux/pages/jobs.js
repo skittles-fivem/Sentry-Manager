@@ -14,7 +14,7 @@ export default {
     let downloads = {}; // finished exports' videos, while they are still on the server
     let asked = 0; // (a newer load is under way: its answer counts)
     el.innerHTML = `<div class="phead"><div><h1>Jobs</h1><p class="muted small" id="jobs-sub"></p></div>
-      <div class="phead-actions"><button class="btn" type="button" id="jobs-clear">Clear finished…</button></div></div>
+      <div class="phead-actions"><button class="btn" type="button" id="jobs-clear" data-for-admin>Clear finished…</button></div></div>
       <div class="toolbar wrap">${seg('jst', [['all', 'All'], ['running', 'Running'], ['done', 'Done'], ['failed', 'Failed'], ['other', 'Cancelled / interrupted']], 'all', 'Status')}
         ${seg('jscope', [['vehicle', 'This vehicle'], ['all', 'Every vehicle']], scope, 'Vehicles')}
         <input class="input grow" type="search" data-filter id="jobs-text" placeholder="Filter jobs  ( / )" aria-label="Filter jobs"></div>
@@ -73,12 +73,12 @@ export default {
     $('#jobs-clear').onclick = clearJobs;
     await load();
     const tick = setInterval(() => { if (!document.hidden) liveDraw(el, tickTook); }, 1000);
-    if (params.get('clear')) setTimeout(clearJobs, 50);
+    if (params.get('clear') && state.admin) setTimeout(clearJobs, 50);
     return {
       unmount() { clearInterval(tick); },
       onTopics(t) { if (t.includes('jobs')) load().catch(() => {}); },
       onVehicle() { load().catch(() => {}); },
-      commands: () => [{ group: 'Jobs', label: 'Clear finished jobs', icon: 'jobs', run: clearJobs }]
+      commands: () => (state.admin ? [{ group: 'Jobs', label: 'Clear finished jobs', icon: 'jobs', run: clearJobs }] : [])
     };
   }
 };

@@ -71,7 +71,7 @@ export default {
   async mount(el, { params, go, status }) {
     const v = car();
     if (!v) {
-      el.innerHTML = `<section class="panel hud"><div class="blank">${ico('viewer', 'i big')}<p>Add a vehicle to play its footage.</p><a class="btn go" href="#/settings/vehicles?add=1">${ico('plus')}Add a vehicle</a></div></section>`;
+      el.innerHTML = `<section class="panel hud"><div class="blank">${ico('viewer', 'i big')}<p>No vehicle yet.<span data-for-admin> Add one to play its footage.</span></p><a class="btn go" data-for-admin href="#/settings/vehicles?add=1">${ico('plus')}Add a vehicle</a></div></section>`;
       return {};
     }
     const st = {

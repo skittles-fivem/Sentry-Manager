@@ -160,9 +160,9 @@ export default {
   async mount(ctx) {
     const { body, actions } = ctx;
     const v = current();
-    actions.innerHTML = `${vehiclePicker()}${v ? `<button class="btn" type="button" id="rescan">${icon('refresh')} Refresh</button><button class="btn" type="button" id="speed-index" title="Read every clip's speed now, for the Viewer's speed graph">${icon('refresh')} Index speeds</button><a class="btn" href="#/encoder">${icon('orbit')} Convert</a>` : ''}`;
+    actions.innerHTML = `${vehiclePicker()}${v ? `<button class="btn" type="button" id="rescan" data-for-admin>${icon('refresh')} Refresh</button><button class="btn" type="button" id="speed-index" data-for-admin title="Read every clip's speed now, for the Viewer's speed graph">${icon('refresh')} Index speeds</button><a class="btn" href="#/encoder" data-for-admin>${icon('orbit')} Convert</a>` : ''}`;
     if (!v) {
-      body.innerHTML = empty('No vehicle yet', 'Add one in Settings to see its footage.', `<a class="btn primary" href="#/settings/vehicles/new">${icon('plus')} Add a vehicle</a>`);
+      body.innerHTML = empty('No vehicle yet', '<span data-for-admin>Add one in Settings to see its footage.</span>', `<a class="btn primary" data-for-admin href="#/settings/vehicles/new">${icon('plus')} Add a vehicle</a>`);
       return {};
     }
     if (keep.vehicleId !== v.id) Object.assign(keep, { vehicleId: v.id });
@@ -305,7 +305,7 @@ export default {
       // scans wait for a drive the footage was on: someone can say it is not coming back
       const gone = $('#foot-gone', body);
       gone.hidden = !driveGone(meta?.error);
-      gone.innerHTML = gone.hidden ? '' : `<p>${esc(meta.error)}</p><button class="btn sm" type="button" data-drive-gone>${DRIVE_GONE.button}</button>`;
+      gone.innerHTML = gone.hidden ? '' : `<p>${esc(meta.error)}</p><button class="btn sm" type="button" data-drive-gone data-for-admin>${DRIVE_GONE.button}</button>`;
       if (!days.length) {
         strip.innerHTML = '';
         dayBox.innerHTML = !meta?.error && !meta?.scanning && filtered() ? noMatch() : empty(meta?.error ? 'The footage can’t be read' : meta?.scanning ? 'Scanning…' : 'No footage here', meta?.error ? esc(meta.error) : 'Recordings show up here once the vehicle has some.');

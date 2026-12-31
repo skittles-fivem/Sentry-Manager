@@ -25,7 +25,7 @@ const retention = {
     const v = current();
     actions.innerHTML = vehiclePicker();
     if (!v) {
-      body.innerHTML = empty('No vehicle yet', 'Add one in Settings first.', `<a class="btn primary" href="#/settings/vehicles/new">${icon('plus')} Add a vehicle</a>`);
+      body.innerHTML = empty('No vehicle yet', '<span data-for-admin>Add one in Settings first.</span>', `<a class="btn primary" data-for-admin href="#/settings/vehicles/new">${icon('plus')} Add a vehicle</a>`);
       return {};
     }
     let dead = false;
