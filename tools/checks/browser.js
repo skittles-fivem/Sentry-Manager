@@ -659,8 +659,9 @@ async function main() {
     makeFootage(root);
     browser = await chromium.launch({ channel: 'chrome', args: ['--autoplay-policy=no-user-gesture-required'] });
     // two at a time: more would make the playing itself stutter on a small machine
+    // (added after the wait: `failed += await` would lose what the other one found meanwhile)
     const names = (arg('only') ? arg('only').split(',') : Object.keys(INTERFACES)).slice();
-    await Promise.all([0, 1].map(async () => { while (names.length) failed += await check(browser, root, names.shift()); }));
+    await Promise.all([0, 1].map(async () => { while (names.length) { const problems = await check(browser, root, names.shift()); failed += problems; } }));
   } finally {
     await browser?.close().catch(() => {});
     if (!process.argv.includes('--keep')) fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
