@@ -1471,6 +1471,35 @@ mod event_queue_tests {
         assert_eq!(kept(&f.app, &car, &every), [true, true, false, false, true, true, false]);
     }
 
+    /// Between two scans: the minutes of a protected drive that came after the last one are protected
+    /// until the next one tells what they belong to.
+    #[test]
+    fn minutes_that_came_after_the_last_scan_belong_to_the_protected_drive() {
+        let f = crate::footage::testing::on_core("conv-late");
+        let car = std::fs::canonicalize(f.dir.join("footage/car")).unwrap();
+        let recent = |t: &str| format!("TeslaCam/RecentClips/{t}-front.mp4");
+        let had = [recent("2026-11-08_08-00-00"), recent("2026-11-08_08-01-00"), recent("2026-11-08_12-00-00")];
+        write(&car, &had.each_ref().map(String::as_str));
+        f.app.scan_now("car", false).unwrap();
+        // the drive's next minutes, some of the drive after it, one of weeks later and one elsewhere
+        let late = [recent("2026-11-08_08-02-00"), recent("2026-11-08_08-03-00"), recent("2026-11-08_12-01-00"), recent("2026-12-08_08-02-00"), "TeslaCam/RecentClips/2026-11-08/2026-11-08_08-02-00-back.mp4".to_string()];
+        write(&car, &late.each_ref().map(String::as_str));
+        let every: Vec<&str> = had.iter().chain(&late).map(String::as_str).collect();
+        assert_eq!(kept(&f.app, &car, &every), [false; 8], "nothing is protected");
+        crate::footage::bin::set_protected(&f.app, "car", &had[..1], true).unwrap();
+        // (which drive a new minute goes on is not known yet: the listed one of 12:00 is another)
+        assert_eq!(kept(&f.app, &car, &every), [true, true, false, true, true, true, false, false]);
+        assert!(f.app.footage.last_lists.lock().unwrap().is_empty(), "asked of the scan in memory");
+        f.app.scan_now("car", false).unwrap();
+        assert_eq!(kept(&f.app, &car, &every), [true, true, false, true, true, false, false, false], "the scan knows");
+        // released: at once for the late ones too
+        crate::footage::bin::set_protected(&f.app, "car", &[&had[..2], &late[..2]].concat(), false).unwrap();
+        f.app.rebuild("car", None);
+        let more = recent("2026-11-08_08-04-00");
+        write(&car, &[&more]);
+        assert_eq!(kept(&f.app, &car, &[&had[0], &more]), [false, false]);
+    }
+
     /// One file of a protected event is deleted on the NAS, then the event is released in Footage: the
     /// row of the file that is gone protects nothing.
     #[test]

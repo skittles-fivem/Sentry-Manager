@@ -8,7 +8,7 @@ use crate::app::App;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// How far from a protected drive a clip the last saved file list does not have may belong to it.
+/// How far from a protected drive a clip the last scan does not have may belong to it.
 const LATE_S: i64 = 24 * 3600;
 
 /// The protected files of a vehicle, read once: asking about one reads nothing.
@@ -20,8 +20,8 @@ pub struct Protected {
     beside: HashSet<String>,
     /// the event folders with a protected file: one recording each, also for a file no scan saw yet
     events: HashSet<String>,
-    /// while the vehicle's folder is not scanned: the files its last saved list has, and the first
-    /// and last second of each protected drive by its folder (`late`)
+    /// the files the last scan has, and the first and last second of each protected drive by its
+    /// folder (`late`)
     listed: Option<Arc<FileList>>,
     drives: HashMap<String, Vec<(i64, i64)>>,
     /// the protected files by name while the vehicle's folder is not scanned (`moved`)
@@ -76,6 +76,8 @@ pub fn protected(app: &App, vehicle: &Vehicle, only: Option<&str>) -> Result<Pro
         Some(s) => (s.recordings, s.file_list),
         None => last_list(app, vehicle)?.ok_or_else(|| format!("vehicle {} has protected clips, and its footage is not scanned yet", vehicle.name))?,
     };
+    // (asked about one file the list has: no drive needs to be measured)
+    let new = only.is_none_or(|rel| !files.contains_key(rel));
     let mut more: Vec<String> = Vec::new();
     for r in recordings.iter().filter(|r| only.is_none_or(|rel| r.folder == dirname(rel))) {
         // (as inventory::mark_protected: one of its files is enough. Its own mark may be a moment old,
@@ -83,7 +85,7 @@ pub fn protected(app: &App, vehicle: &Vehicle, only: Option<&str>) -> Result<Pro
         if r.protected || r.files().any(|(rel, _)| rows.contains(rel) || p.is_beside(rel)) {
             more.extend(r.files().map(|(rel, _)| rel.to_string()));
             let times = || r.files().filter(|(rel, _)| event_dir(rel).is_none()).filter_map(|(rel, _)| seconds(rel));
-            if let (false, Some(first), Some(last)) = (scanned, times().min(), times().max()) {
+            if let (true, Some(first), Some(last)) = (new, times().min(), times().max()) {
                 p.drives.entry(r.folder.clone()).or_default().push((first, last));
             }
         }
@@ -95,8 +97,8 @@ pub fn protected(app: &App, vehicle: &Vehicle, only: Option<&str>) -> Result<Pro
         for rel in &rows {
             p.unscanned.entry(basename(rel).to_string()).or_default().push(rel.clone());
         }
-        p.listed = Some(files);
     }
+    p.listed = Some(files);
     p.files = rows;
     p.files.extend(more);
     Ok(p)
@@ -117,8 +119,8 @@ impl Protected {
         self.files.contains(rel) || self.is_beside(rel) || (!self.events.is_empty() && event_dir(rel).is_some_and(|dir| self.events.contains(dir))) || (!self.unscanned.is_empty() && self.moved(rel)) || self.late(rel)
     }
 
-    /// Whether a clip that came after the last saved list may go on a protected drive, which only a
-    /// scan can tell for sure: in its folder, and not a day away from it.
+    /// Whether a clip that came after the last scan (one before this start, too) may go on a protected
+    /// drive, which only the next scan can tell for sure: in its folder, and not a day away from it.
     fn late(&self, rel: &str) -> bool {
         let (Some(listed), Some(drives)) = (&self.listed, self.drives.get(dirname(rel))) else { return false };
         !listed.contains_key(rel) && seconds(rel).is_some_and(|at| drives.iter().any(|(first, last)| (first - LATE_S..=last + LATE_S).contains(&at)))

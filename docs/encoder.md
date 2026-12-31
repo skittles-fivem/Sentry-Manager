@@ -204,7 +204,9 @@ for protected clips alone, and does not list the ones it finds; once a
 recording is no longer protected, the next one converts it. A save cut short
 by a stop puts the original back if the clip was protected meanwhile. After a
 restart, until the first scan has finished, the server goes by the footage it
-knew before. A separate destination converts protected clips too, as it never
+knew before. A new clip in the folder of a protected drive, up to a day before
+or after it, counts as protected until the next scan shows which drive it
+belongs to. A separate destination converts protected clips too, as it never
 touches an original.
 
 **Clips with sound keep their original.** The converted file holds the video
