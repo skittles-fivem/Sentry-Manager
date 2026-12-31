@@ -11,9 +11,11 @@
 //! output and any other H.265 / AV1 clip. One file at a time, at most
 //! `rate` bytes a second, at most `per_cycle` clips a pass; the identity is
 //! checked again after hashing. While a conversion runs (for days, at times)
-//! only the fresh arrivals are read, at most `rate_busy` bytes a second: without
-//! a line within a day the Pi reads each upload back in full. The others wait
-//! until it is over, and nothing is read while a speed test runs.
+//! it has the disks: only what arrived `busy_from_ms` to `busy_to_ms` ago is
+//! read, at most `rate_busy` bytes a second. Without a line within a day the Pi
+//! reads an upload back in full; before that a line can wait for the conversion
+//! to end, or comes with it, and after that nobody waits for it. Nothing is read
+//! while a speed test runs.
 
 use super::ctx::{ArrivalCtx, Car};
 use super::index::{Entry, Files, Index, Op};
@@ -36,7 +38,11 @@ pub const PER_CYCLE: usize = 300;
 /// bytes a second
 pub const RATE: f64 = 64.0 * 1024.0 * 1024.0;
 /// bytes a second while a conversion reads and writes the same disks
-pub const RATE_BUSY: f64 = 24.0 * 1024.0 * 1024.0;
+pub const RATE_BUSY: f64 = 8.0 * 1024.0 * 1024.0;
+/// while one runs, a clip is read only this long after it arrived, and until the Pi, which waits a
+/// day for its line, has read it back itself
+pub const BUSY_FROM_MS: f64 = 12.0 * 3_600_000.0;
+pub const BUSY_TO_MS: f64 = 24.0 * 3_600_000.0;
 pub const CHUNK: usize = 1024 * 1024;
 pub const SETTLE_MS: f64 = 60_000.0;
 pub const TIMER_MS: u64 = 10 * 60_000;
@@ -59,6 +65,9 @@ pub struct Options {
     pub rate: f64,
     /// `rate` while a conversion runs (0: the same)
     pub rate_busy: f64,
+    /// what is read while a conversion runs: the clips that arrived this long ago
+    pub busy_from_ms: f64,
+    pub busy_to_ms: f64,
     pub settle_ms: f64,
     pub timer_ms: u64,
     pub next_cycle_ms: u64,
@@ -83,6 +92,8 @@ impl Options {
             per_cycle: PER_CYCLE,
             rate: RATE,
             rate_busy: RATE_BUSY,
+            busy_from_ms: BUSY_FROM_MS,
+            busy_to_ms: BUSY_TO_MS,
             settle_ms: SETTLE_MS,
             timer_ms: TIMER_MS,
             next_cycle_ms: NEXT_CYCLE_MS,
@@ -610,23 +621,30 @@ impl Inner {
         (out, Some(present), any, inv.scanning)
     }
 
-    /// Whether a clip may be read now: a fresh arrival also while a conversion runs.
-    fn may_read(&self, fresh: bool) -> bool {
-        !self.ctx.benchmarking() && (fresh || self.ctx.idle())
+    /// Whether the Pi will read a clip that arrived at `arrived` back by itself soon.
+    fn due(&self, arrived: f64) -> bool {
+        let age = self.now() - arrived;
+        age >= self.o.busy_from_ms && age < self.o.busy_to_ms
+    }
+
+    /// Whether a clip may be read now: while a conversion runs only one that is due.
+    fn may_read(&self, arrived: f64) -> bool {
+        !self.ctx.benchmarking() && (self.ctx.idle() || self.due(arrived))
     }
 
     /// Waits until the clip may be read. False when it is not to be waited for any longer: the
-    /// server stops, or clips arrived meanwhile (a kick) and this one is not a fresh one: the pass
-    /// ends, and the next takes the new ones first.
-    fn wait_turn(&self, fresh: bool) -> bool {
+    /// server stops, or clips arrived meanwhile (a kick), or another may be due by now: the pass
+    /// ends, and the next puts them in order again.
+    fn wait_turn(&self, arrived: f64) -> bool {
+        let since = self.wall_ms();
         loop {
             if self.stopped() {
                 return false;
             }
-            if self.may_read(fresh) {
+            if self.may_read(arrived) {
                 return true;
             }
-            if !fresh && self.again.load(Ordering::SeqCst) {
+            if self.again.load(Ordering::SeqCst) || self.wall_ms() - since >= self.o.timer_ms as f64 {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(self.o.idle_wait_ms));
@@ -647,7 +665,7 @@ impl Inner {
 
     /// The file's SHA-256, streamed at most `rate_now` bytes a second, paused while it may not be
     /// read. None: given up (wait_turn).
-    fn hash_file(&self, abs: &str, fresh: bool) -> Result<Option<String>, String> {
+    fn hash_file(&self, abs: &str, arrived: f64) -> Result<Option<String>, String> {
         let mut h = Sha256::new();
         let f = std::fs::File::open(abs).map_err(|e| e.to_string())?;
         let mut buf = vec![0u8; CHUNK];
@@ -661,9 +679,9 @@ impl Inner {
             if self.stopped() {
                 return Ok(None);
             }
-            if !self.may_read(fresh) {
+            if !self.may_read(arrived) {
                 let w = self.wall_ms();
-                if !self.wait_turn(fresh) {
+                if !self.wait_turn(arrived) {
                     return Ok(None);
                 }
                 let waited = self.wall_ms() - w;
@@ -762,7 +780,7 @@ impl Inner {
             self.note(&v.id, &c.rel, id, "s");
             return Outcome::Encoded;
         }
-        let sha = match self.hash_file(&c.abs, c.fresh) {
+        let sha = match self.hash_file(&c.abs, c.recent) {
             Ok(Some(s)) => s,
             Ok(None) => return Outcome::Postponed,
             Err(e) => {
@@ -858,7 +876,7 @@ impl Inner {
         }
 
         let step = |v: &Car, c: &Cand, budget: &mut i64, hashed: &mut usize| -> Outcome {
-            if !self.wait_turn(c.fresh) {
+            if !self.wait_turn(c.recent) {
                 return Outcome::Postponed;
             }
             let r = self.one(v, c);
@@ -873,11 +891,14 @@ impl Inner {
         };
 
         // first what arrived lately, for every car (the Pi is waiting on it): the fresh ones of all
-        // cars before the others, which may wait for a conversion to end
+        // cars before the others. While a conversion runs, those that are due before all of them, as
+        // the rest wait for it to end
         let mut postponed = false;
-        for fresh in [true, false] {
-            for car in cars.iter_mut() {
-                for c in car.recent.iter().filter(|c| c.fresh == fresh) {
+        let busy = !self.ctx.idle();
+        let turns: Vec<Vec<u8>> = cars.iter().map(|car| car.recent.iter().map(|c| if busy && self.due(c.recent) { 0 } else if c.fresh { 1 } else { 2 }).collect()).collect();
+        for turn in 0..3 {
+            for (car, turns) in cars.iter_mut().zip(&turns) {
+                for (c, _) in car.recent.iter().zip(turns).filter(|(_, t)| **t == turn) {
                     if self.stopped() || postponed {
                         break;
                     }

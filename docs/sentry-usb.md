@@ -260,8 +260,10 @@ dropped; the new file is hashed on the next pass.
 **Cost.** One file at a time across all cars, read in 1 MiB pieces at most
 64 MiB/s, at most 300 clips a
 pass (the next pass follows half a minute later while more are waiting). While
-a conversion runs, only clips that arrived in the last 48 hours are read, at
-most 24 MiB/s; older ones wait until it is over. Nothing is read while a speed
+a conversion runs it has the disks to itself: only clips that arrived 12 to 24
+hours ago are read, at most 8 MiB/s, as the Pi would soon read those back in
+full; all others wait until it is over (one converted in place gets its line
+with its conversion). Nothing is read while a speed
 test (the benchmark) runs. A pass
 runs after every inventory scan and every 10 minutes. Measured: SHA-256 with
 the reads takes about 1.1 CPU-seconds per GiB (some 900 MiB/s unlimited on one

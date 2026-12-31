@@ -7,6 +7,7 @@
       "changes": [
         { "type": "fixed", "text": "A conversion goes on by itself after an update or a restart. Before, one stopped at the moment a converted clip was being saved stayed paused until someone pressed Resume. A conversion left like that by an earlier build goes on too." },
         { "type": "improved", "text": "Conversions with nodes are much faster on a server with hard disks. Each step of each clip waited for its own write to the disk, one after another for the whole job, so the more clips were under way, the longer the GPUs stood idle. The steps now share those writes." },
+        { "type": "fixed", "text": "Sentry USB checksums no longer slow conversions down. While something converts, only clips the Pi would soon read back by itself (12 to 24 hours after they arrived) are read for their checksum, and slowly. Before, every clip of the last 48 hours was, much faster than a conversion reads." },
         { "type": "improved", "text": "Clips are prepared first for the GPU or node that has the fewest ready, so this server's own GPU no longer waits behind clips that would only queue on a node. Pause takes effect sooner too." },
         { "type": "improved", "text": "Encoder in Horizon, Flux and Aurora: shows how many clips are getting ready (read here, or sent to a node), and how many are being checked or saved. Before, such a job looked idle." }
       ]

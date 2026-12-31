@@ -19,6 +19,7 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 ### Fixed
 
 - A conversion goes on by itself after an update or a restart. Before, one stopped at the moment a converted clip was being saved stayed paused until someone pressed Resume. A conversion left like that by an earlier build goes on too.
+- Sentry USB checksums no longer slow conversions down. While something converts, only clips the Pi would soon read back by itself (12 to 24 hours after they arrived) are read for their checksum, and slowly. Before, every clip of the last 48 hours was, much faster than a conversion reads.
 
 ## Build 196: Encoding settings per device and node
 
