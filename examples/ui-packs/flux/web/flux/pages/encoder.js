@@ -326,7 +326,7 @@ export default {
         $('#enc-timing').innerHTML = '<header class="card-h"><h2>Timings</h2></header><p class="muted small">Where each converted clip\'s time goes shows here once clips finish.</p>';
         return;
       }
-      $('#enc-timing').innerHTML = `<header class="card-h"><h2>Timings</h2><span class="faint small">${plural(t.files, 'clip')} · ${dur(tot)} of work · ${dur(tot / t.files)} per clip</span></header>
+      $('#enc-timing').innerHTML = `<header class="card-h"><h2>Timings</h2><span class="faint small">${plural(t.files, 'clip')} converted · ${dur(tot / t.files)} each</span></header><p class="faint small" style="margin-bottom:12px">Each clip's own time, waiting for a device or node included. Clips run side by side, so the totals add up to more than the time that passed.</p>
         <div class="stackbar" role="img" aria-label="Time per phase">${PHASES.filter(([k]) => t.totalMs?.[k]).map(([k, label, color]) => `<i style="flex:${t.totalMs[k]};background:${color}" title="${esc(label)} ${pct((t.totalMs[k] / tot) * 100, 1)}"></i>`).join('')}</div>
         <div class="tscroll"><table class="dtable"><thead><tr><th>phase</th><th class="r">total</th><th class="r">per clip</th><th class="r">share</th></tr></thead><tbody>
         ${PHASES.filter(([k]) => t.totalMs?.[k]).map(([k, label, color]) => `<tr><td><i class="dot" style="background:${color}"></i>${esc(label)}</td><td class="r num">${dur(t.totalMs[k])}</td><td class="r num">${(t.totalMs[k] / t.files / 1000).toFixed(2)}s</td><td class="r num">${pct((t.totalMs[k] / tot) * 100, 1)}</td></tr>`).join('')}

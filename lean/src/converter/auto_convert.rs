@@ -39,7 +39,7 @@ const NO_ROOM_RESULT: &str = "insufficient-replacement-space";
 const REFUSALS: i64 = 2;
 /// Raised whenever encoding or verification changes in a way that could let
 /// given-up clips convert now (see autoConvert.js).
-pub const CONVERTER_REVISION: i64 = 5;
+pub const CONVERTER_REVISION: i64 = 6;
 const INDEX_VERSION: i64 = 2;
 const TERMINAL: [&str; 3] = ["completed", "failed", "cancelled"];
 const MAX_SOURCES: usize = 64;
@@ -858,6 +858,9 @@ impl Auto {
             let Some(ix) = s.indexes.get_mut(&key) else { continue };
             if state == "skipped" && code == "no-savings" {
                 Self::give_up(ix, &rel, item["sourceBytes"].clone(), item["mtimeMs"].clone(), Some("no-savings"));
+            } else if state == "skipped" && super::service::LEFT_RESULTS.contains(&code) {
+                // (for this converter: a later one may convert it after all)
+                Self::give_up(ix, &rel, item["sourceBytes"].clone(), item["mtimeMs"].clone(), Some(code));
             } else if state == "completed" || state == "skipped" {
                 match stat {
                     Some(Some(m)) => Self::remember(ix, &rel, json!(m.len()), super::jobstore::normalize::num(super::jobstore::mtime_ms(&m))),

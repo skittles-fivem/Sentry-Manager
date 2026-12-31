@@ -1534,3 +1534,50 @@ fn resume_unrecovered(named: bool) {
     assert_recovered(&base, &job, "replace", &names, &before);
     fs::remove_dir_all(&base).unwrap();
 }
+
+/// Originals no encode can replace are left as they are, before any encode and without a failure; one
+/// written just now may still be on its way.
+#[test]
+fn a_broken_original_is_left_as_it_is_and_is_no_failure() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    for network in ["direct", "staging"] {
+        broken_originals(network);
+    }
+}
+fn broken_originals(network: &str) {
+    let base = make_base("broken", 5);
+    let good = fs::read(&fixtures().clip).unwrap();
+    let at = |i: usize| base.join("footage").join(EVENT).join(clip_name(i));
+    let cut = &good[..good.len() / 2];
+    // (its first frame lasts no time)
+    let timing = super::super::testutil::with_zero_length(&good, &[0]);
+    // (the length of a NAL unit in the middle of its pictures points past them)
+    let mut inside = good.clone();
+    let tree = super::super::mp4w::parse(&good).unwrap();
+    let (track, _) = super::super::mp4w::select_video_track(&tree).unwrap();
+    let sample = super::super::mp4w::build_sample_index(&tree, track).unwrap().into_iter().nth(12).unwrap();
+    inside[sample.offset as usize..sample.offset as usize + 4].copy_from_slice(&[0x7f, 0xff, 0xff, 0xff]);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for (i, bytes, settled) in [(1, cut, true), (2, &timing[..], true), (3, &inside[..], true), (4, cut, false)] {
+        fs::write(at(i), bytes).unwrap();
+        if settled {
+            fs::File::options().write(true).open(at(i)).unwrap().set_modified(old).unwrap();
+        }
+    }
+    let kept: Vec<String> = (1..5).map(|i| sha(&at(i))).collect();
+    let c = open(&base, "ffmpeg", "ffprobe", None);
+    c.start().unwrap();
+    let id = c.service.start(&config(&base, "replace", network, 2)).unwrap();
+    let job = c.service.when_idle(&id).unwrap();
+    c.shutdown();
+    let got: Vec<String> = job["items"].as_array().unwrap().iter().map(|i| format!("{}:{}:{}", i["state"].as_str().unwrap(), i["resultCode"].as_str().unwrap_or(""), i["attempts"])).collect();
+    assert_eq!(got, ["completed:converted:1", "skipped:source-cut-off:0", "skipped:source-timing-unsupported:0", "skipped:source-damaged:0", "failed:source-damaged:0"]);
+    assert_eq!((1..5).map(|i| sha(&at(i))).collect::<Vec<_>>(), kept, "each is as it was");
+    assert!(leftovers(&base).is_empty());
+    let owned = |v: &Value| v["ownedPaths"].as_object().is_some_and(|o| !o.is_empty());
+    assert!(!owned(&job) && !job["items"].as_array().unwrap().iter().any(owned), "no record of a file that is gone");
+    fs::remove_dir_all(&base).unwrap();
+}

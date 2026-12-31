@@ -321,7 +321,7 @@ const CODE_WORDS = [
     ['whyTelemetry', 'the driving data could not be carried over', 'telemetry-invalid telemetry-mismatch source-timeline-mismatch'],
     ['whySize', 'the new file missed its size target', 'profile-size'],
     ['whyNotSmaller', 'the new file was not smaller', 'not-smaller no-savings keep-original'],
-    ['whyUnreadable', 'the original could not be read; it may be damaged', 'source-unreadable source-invalid video-inspection-failed'],
+    ['whyUnreadable', 'the original could not be read; it may be damaged', 'source-unreadable source-invalid video-inspection-failed source-damaged source-cut-off source-timing-unsupported invalid-h264'],
     ['whyNotVideo', 'not a kind of video the Encoder converts', 'unsupported-codec unsupported-container'],
     ['whyMissing', 'the original is no longer there', 'source-missing enoent'],
     ['whyChanged', 'the original changed meanwhile', 'source-changed'],

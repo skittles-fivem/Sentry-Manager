@@ -85,7 +85,7 @@ const CODE_WORDS = [
     ['whyTelemetry', 'the driving data could not be carried over', 'telemetry-invalid telemetry-mismatch source-timeline-mismatch'],
     ['whySize', 'the new file missed its size target', 'profile-size'],
     ['whyNotSmaller', 'the new file was not smaller', 'not-smaller no-savings keep-original'],
-    ['whyUnreadable', 'the original could not be read; it may be damaged', 'source-unreadable source-invalid video-inspection-failed'],
+    ['whyUnreadable', 'the original could not be read; it may be damaged', 'source-unreadable source-invalid video-inspection-failed source-damaged source-cut-off source-timing-unsupported invalid-h264'],
     ['whyNotVideo', 'not a kind of video the Encoder converts', 'unsupported-codec unsupported-container'],
     ['whyMissing', 'the original is no longer there', 'source-missing enoent'],
     ['whyChanged', 'the original changed meanwhile', 'source-changed'],
@@ -118,7 +118,7 @@ export const codeWords = (code) => {
     return CODE_WORDS.find(([, , codes]) => c && codes.split(' ').includes(c))?.[1] ?? null;
 };
 
-const RESULT = { 'already-in-destination': 'already at the destination', 'already-converted': 'already converted', 'system-folder': 'in a system folder (a NAS recycle bin, for example)', 'asset-retained': 'left as it is', 'no-savings': 'converting it would not make it smaller' };
+const RESULT = { 'already-in-destination': 'already at the destination', 'already-converted': 'already converted', 'system-folder': 'in a system folder (a NAS recycle bin, for example)', 'asset-retained': 'left as it is', 'no-savings': 'converting it would not make it smaller', 'source-cut-off': 'the original is cut off and will not play; left as it is', 'source-damaged': 'the original is damaged inside; left as it is', 'source-timing-unsupported': 'the original has a frame timing the Encoder cannot carry over; left as it is' };
 
 /** A clip's result code (why it was skipped or failed) in plain words. */
 export const resultText = (code) => (Object.hasOwn(RESULT, code) ? RESULT[code] : codeWords(code) || String(code || '').replace(/[_-]+/g, ' '));

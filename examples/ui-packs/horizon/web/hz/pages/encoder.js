@@ -106,7 +106,7 @@ export default {
           <section class="panel hud" aria-label="Clips">
             ${panelHead(`${ico('film')}Clips on the dyno <span class="faint tiny" id="e-itemn"></span>`)}
             <div class="row" style="margin-bottom:10px">${segs('ist', [['all', 'All'], ['active', 'Active'], ['queued', 'Waiting'], ['done', 'Done'], ['failed', 'Failed'], ['skipped', 'Skipped']], 'all', 'Clip state')}<input class="in grow" type="search" id="e-iq" placeholder="Filter clips" aria-label="Filter clips"></div>
-            <div class="tblwrap tall"><table class="tbl stack" id="e-items"></table></div>
+            <div class="tblwrap tall clips"><table class="tbl stack clips" id="e-items"></table></div>
           </section>
           <section class="panel hud" id="e-time" aria-label="Timings"></section>
         </div>
@@ -170,6 +170,7 @@ export default {
 
     // ---------- header ----------
     let refused = null; // the job whose cancel the server refused: it can be set aside
+    const jobSize = (s) => { const w = window.SentryVehicleEncoding?.sizeWords(s.config || {}, { short: true }); return w && w !== '—' ? `${w} · ` : ''; };
     function drawHead() {
       const s = snap;
       const name = s?.state || (problem ? 'not shown' : 'idle');
@@ -179,7 +180,7 @@ export default {
       $('#e-paused').hidden = !since;
       bus.emit('converter-state', s?.state || null);
       const jc = jobCar();
-      $('#e-sub').textContent = s ? `${jc?.name || s.config?.sourceRoot || ''} → ${String(s.config?.codec || '').toUpperCase()} · ${s.config?.outputMode === 'replace' ? 'replacing originals' : `copies in ${s.config?.destinationRoot}`} · verify ${s.config?.verifyMode || 'full'}${s.config?.autoConvert ? ' · automatic' : ''} · started ${stampFull(s.createdAt)} · job ${s.id.slice(0, 8)}` : problem || 'The engine is off. Fill in the tune-up sheet to start a conversion.';
+      $('#e-sub').textContent = s ? `${jc?.name || s.config?.sourceRoot || ''} → ${String(s.config?.codec || '').toUpperCase()} · ${jobSize(s)}${s.config?.outputMode === 'replace' ? 'replacing originals' : `copies in ${s.config?.destinationRoot}`} · verify ${s.config?.verifyMode || 'full'}${s.config?.autoConvert ? ' · automatic' : ''} · started ${stampFull(s.createdAt)} · job ${s.id.slice(0, 8)}` : problem || 'The engine is off. Fill in the tune-up sheet to start a conversion.';
       const a = [];
       const c = tally();
       if (s && RUNNING.has(s.state)) a.push(`<button class="btn" type="button" data-job="pause">${ico('pause')}Pause</button>`);
@@ -243,6 +244,7 @@ export default {
       const partial = !finding && ACTIVE.has(s?.state) && s.discoveryComplete === false ? 'not all clips found yet' : '';
       setRing(el, laps ? done / laps : 0, `${done}/${laps}`, [
         finding ? `finding clips${live?.clipsChecked ? `: ${live.clipsChecked.toLocaleString()} checked` : ''}` : laps ? [pc((done / laps) * 100), partial].filter(Boolean).join(' · ') : c ? partial || 'nothing to convert' : problem ? 'not shown' : 'no job',
+        c?.failed ? `${c.failed.toLocaleString()} failed` : '',
         c?.skipped ? `${c.skipped.toLocaleString()} skipped` : ''].filter(Boolean).join(' · '));
       // (working time only: a night-only job is paused most of the day)
       const elapsed = s ? Math.max(0, (RUNNING.has(s.state) ? Date.now() : s.updatedAt) - s.createdAt - (s.pausedMs || 0)) : null;
@@ -357,7 +359,7 @@ export default {
         return;
       }
       const used = PHASES.filter(([k]) => t.totalMs?.[k]);
-      $('#e-time').innerHTML = `${panelHead(`${ico('tacho')}Timing sheet`, `<span class="small dim">${count(t.files, 'clip')} · ${span(tot)} of work · ${span(tot / t.files)} per clip</span>`)}
+      $('#e-time').innerHTML = `${panelHead(`${ico('tacho')}Timing sheet`, `<span class="small dim">${count(t.files, 'clip')} converted · ${span(tot / t.files)} each</span>`)}<p class="small dim" style="margin-bottom:12px">Each clip's own time from start to end, waiting for its turn on a device or node included. Clips run side by side, so the totals add up to far more than the time that passed.</p>
         <div class="stackbar" role="img" aria-label="Time per phase">${used.map(([k, l, c]) => `<i style="flex:${t.totalMs[k]};background:${c}"></i>`).join('')}</div>
         <div class="tblwrap"><table class="tbl"><thead><tr><th>Phase</th><th class="r">Total</th><th class="r">Per clip</th><th class="r">Share</th></tr></thead><tbody>
         ${used.map(([k, l, c]) => `<tr><td><span class="sw" style="background:${c}"></span>${h(l)}</td><td class="r num">${span(t.totalMs[k])}</td><td class="r num">${(t.totalMs[k] / t.files / 1000).toFixed(2)} s</td><td class="r num">${pc((t.totalMs[k] / tot) * 100, 1)}</td></tr>`).join('')}</tbody></table></div>`;
@@ -513,7 +515,20 @@ export default {
         box.classList.toggle('is-off', n === 0);
       });
     }
-    const save = () => local.set('enc.form', form);
+    const save = () => { local.set('enc.form', form); showDiffers(); };
+    // Save automatic replaces the vehicle's saved settings with the sheet: said when they are not the same
+    function showDiffers() {
+      const line = $('#e-auto [data-auto-differs]');
+      if (!line) return;
+      const veh = formCar();
+      const VE = window.SentryVehicleEncoding;
+      const mine = (auto?.settings?.configs || []).find((c) => c.sourceRoot === carRoot(veh));
+      let sheet = null;
+      try { sheet = mine && configOf(veh); } catch { /* not a whole sheet yet */ }
+      const size = (c) => VE.sizeWords(c, { short: true });
+      line.hidden = !sheet || VE.sameSettings(mine, sheet);
+      if (!line.hidden) line.textContent = `The tune-up sheet is not what ${veh.name} is saved with${size(mine) !== size(sheet) ? `: saved ${size(mine)}, the sheet has ${size(sheet)}` : ''}. Save automatic replaces the saved settings with the sheet.`;
+    }
     // under "Conversions at once": fewer CPU encodes run at once here than set, and why
     function cpuNote() {
       const n = $('#e-cpulimit');
@@ -541,8 +556,8 @@ export default {
       if (f.dest) form.dest = f.dest.value.trim();
       f.querySelectorAll('[name^="lane:"]').forEach((i) => { form.lanes[i.name.slice(5)] = Number(i.value) || 0; });
     }
-    function config(veh) {
-      read();
+    function config(veh) { read(); return configOf(veh); }
+    function configOf(veh) {
       const src = carRoot(veh);
       if (!src) throw new Error('Choose a vehicle.');
       if (!form.groups.length) throw new Error('Pick at least one clip group.');
@@ -643,9 +658,11 @@ export default {
           <label class="chk span-all"><input type="checkbox" name="keep"${s.keepRunning ? ' checked' : ''}> Keep running past the window until the job ends</label>
           <div class="row span-all"><button class="btn go" type="submit">Save automatic</button><button class="btn" type="button" id="e-autonow">${ico('refresh')}Check now</button></div>
         </form>
+        <p class="small lanes-off" role="note" style="margin-top:8px" data-auto-differs hidden></p>
         <p class="small" style="margin-top:8px" data-auto-why${why ? '' : ' hidden'}>${why ? `${h(why)}.` : ''}</p>
         <p class="small faint" style="margin-top:8px" data-auto-line>${h(lineNow())}</p>`;
       fillServerClock(box, { h24: () => clockPref.h24 });
+      showDiffers();
       const f = $('#e-autof');
       const formNow = () => [f.on.checked, f.interval.value, f.wmode.value, f.start.value, f.end.value, f.hold.checked, f.keep.checked].join();
       const asDrawn = formNow();

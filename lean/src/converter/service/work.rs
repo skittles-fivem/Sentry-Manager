@@ -79,6 +79,9 @@ impl Item_ {
     }
 }
 
+/// convert()'s end for an original that is left as it is; its detail is the clip's result.
+const LEFT_AS_IT_IS: &str = "ORIGINAL_LEFT_AS_IT_IS";
+
 impl Service {
     // ---- the save slot and the lead
 
@@ -1445,7 +1448,13 @@ impl Service {
                 }
             }
         }
-        let inspected = self.0.o.tools.inspect_video(&source_path, &signal).map_err(|e| self.or_source_lost(rt, Fail::from(e), &source_path))?;
+        let inspected = match self.0.o.tools.inspect_video(&source_path, &signal).map_err(|e| self.or_source_lost(rt, Fail::from(e), &source_path)) {
+            Ok(i) => i,
+            Err(e) => match self.beyond_repair(&e, &source_path).filter(|_| !separate) {
+                Some(code) => return self.skip_as(rt, &id, code),
+                None => return Err(e),
+            },
+        };
         timing.mark("inspect");
         if inspected.codec == "h265" || inspected.codec == "av1" {
             // its header could not tell: remembered now, the next run skips it
@@ -1505,10 +1514,36 @@ impl Service {
                 if let Some(o) = &staged_own {
                     Self::compose_into(rt, &id, o);
                 }
+            } else if let Some(why) = e.detail.as_deref().filter(|_| e.is(LEFT_AS_IT_IS)) {
+                // (the staged copy is gone: the record no longer names it)
+                self.item_patch(rt, &id, vec![("ownedPaths", Some(json!({}))), ("ownedArtifacts", Some(json!({}))), ("publicationArtifact", None)], vec![("ownedPaths", json!({})), ("ownedArtifacts", json!({})), ("publicationArtifact", Value::Null)])?;
+                return self.skip_as(rt, &id, why);
             }
             return Err(e);
         }
         Ok(())
+    }
+
+    /// The result of an original no encode can replace, by what reading it failed with: it is left
+    /// as it is and is no failure of the job. None: another failure, or a file still being written.
+    fn beyond_repair(&self, e: &Fail, source: &str) -> Option<&'static str> {
+        let code = e.code.as_deref()?;
+        if !["VIDEO_INSPECTION_FAILED", "SOURCE_DAMAGED", "SOURCE_TIMING_UNSUPPORTED", "INVALID_H264", "INVALID_MP4"].contains(&code) {
+            return None;
+        }
+        let st = std::fs::metadata(source).ok()?;
+        if ((self.0.o.now)() as f64 - super::super::jobstore::mtime_ms(&st)).abs() < super::SETTLED_MS {
+            return None;
+        }
+        if code == "SOURCE_TIMING_UNSUPPORTED" {
+            return Some(super::TIMING_RESULT);
+        }
+        match crate::footage::integrity::check_file(Path::new(source)) {
+            Ok(Some(problem)) => Some(if ["empty", "cut off", "no index"].iter().any(|p| problem.starts_with(p)) { super::CUT_OFF_RESULT } else { super::DAMAGED_RESULT }),
+            // (ffprobe can fail for other reasons: only a file that is seen to be broken)
+            Ok(None) if code != "VIDEO_INSPECTION_FAILED" => Some(super::DAMAGED_RESULT),
+            _ => None,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1518,7 +1553,15 @@ impl Service {
         let signal = rt.signal();
         let m = rt.manifest();
         let config = m.config().clone();
-        let timeline = self.0.o.tools.read_timeline(source, &signal).map_err(Fail::from)?;
+        // (told apart here: what is made of the original later can be broken too, with the same codes)
+        let timeline = self.0.o.tools.read_timeline(source, &signal).map_err(Fail::from).map_err(|e| {
+            let left = if config["outputMode"] == "replace" { self.beyond_repair(&e, &item.s("sourcePath")) } else { None };
+            match left {
+                Some(why) => Fail { detail: Some(why.into()), ..Fail::code(LEFT_AS_IT_IS) },
+                None if e.is("INVALID_MP4") || e.is("INVALID_H264") => Fail::code("SOURCE_DAMAGED"),
+                None => e,
+            }
+        })?;
         timing.mark("timeline");
         let hold_frames = super::super::lead_in::hold_frames(Some(&timeline.lead_in)) as i64;
         // the original's zero-length frames, left out by the encode
@@ -1628,7 +1671,7 @@ impl Service {
         let front = item.s("camera") == "front";
         // encodes again after an out-of-memory kill (or another SIGKILL): kept here, not an attempt
         let mut killed_retries = 0u32;
-        while !rt.lock().stopped() {
+        'encode: while !rt.lock().stopped() {
             rt.lock().finishing.remove(&id);
             // a slower decode tier with the same encoder is not a new attempt
             if !tier_retry {
@@ -1674,10 +1717,12 @@ impl Service {
             if let Err(code) = encoded {
                 let settle = if code == "cancelled" { timeout_flag(15_000) } else { rt.signal() };
                 let mut failed_own = reserved_own.clone();
+                // (an encode that ended before it wrote anything has no file to look at)
+                let written = std::fs::symlink_metadata(&reserved.path).is_ok();
                 let mut op = self.op(rt, &id, &settle, &persist);
                 op.owned_paths = reserved.owned_paths.clone();
                 op.owned_artifacts = reserved.owned_artifacts.clone();
-                if let Ok(a) = self.0.o.staging.adopt_encode_output(&op) {
+                if let Some(a) = written.then(|| self.0.o.staging.adopt_encode_output(&op)).and_then(Result::ok) {
                     failed_own = Own::from_typed(&a.owned_paths, &a.owned_artifacts);
                     latest = Some(failed_own.clone());
                     Self::compose_into(rt, &id, &failed_own);
@@ -1880,7 +1925,10 @@ impl Service {
                 // a check's ffmpeg or ffprobe ended by a signal (no exit status) while the
                 // OOM-kill counters rose: killed for lack of memory, not a bad encode
                 let verify_oom = details.to_string().contains("invalid-runner-result") && matches!((oom_before_verify, (self.0.o.oom_kills)()), (Some(b), Some(a)) if a > b);
-                let retry = planner::decide_size_retry(size_retry, verdict.reason, &codec, &selected.codec, bitrate.unwrap_or(0.0), verdict.output_bytes.unwrap_or(0) as f64, target_bytes.unwrap_or(0.0)).unwrap_or((false, None));
+                // (bigger than the original is a size target missed as well, and by more: asked again by how
+                // much it was missed, of the same encoder)
+                let missed = if !no_target && verdict.reason == Some("not-smaller") { Some("profile-size") } else { verdict.reason };
+                let retry = planner::decide_size_retry(size_retry, missed, &codec, &selected.codec, bitrate.unwrap_or(0.0), verdict.output_bytes.unwrap_or(0) as f64, target_bytes.unwrap_or(0.0)).unwrap_or((false, None));
                 let cleanup = self.cleanup_ownership(rt, &id, Some(&adopted_own), None, false);
                 if !cleanup.cleaned {
                     Self::compose_into(rt, &id, &adopted_own);
@@ -1901,17 +1949,21 @@ impl Service {
                     bitrate = retry.1.map(|b| b as f64);
                     continue;
                 }
-                if no_target && verdict.reason == Some("not-smaller") {
-                    if under_source < UNDER_SOURCE_SHARES.len() {
+                if verdict.reason == Some("not-smaller") {
+                    // (a size target counts from what it asked for: only less than that is another try)
+                    let asked = bitrate.filter(|_| !no_target);
+                    while under_source < UNDER_SOURCE_SHARES.len() {
                         let share = UNDER_SOURCE_SHARES[under_source];
                         under_source += 1;
-                        quality = None;
                         let mut b = initial((item.n("sourceBytes") as f64 * share).floor())?;
                         if selected.hardware {
                             b = (tools::bitrate_floor(&codec) as f64).max((b * 0.93).floor());
                         }
-                        bitrate = Some(b);
-                        continue;
+                        if asked.is_none_or(|a| b < a) {
+                            quality = None;
+                            bitrate = Some(b);
+                            continue 'encode;
+                        }
                     }
                     return Err(service_error("KEEP_ORIGINAL"));
                 }

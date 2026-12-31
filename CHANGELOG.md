@@ -6,6 +6,22 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): Clips no longer fail with "staging busy"
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### Improved
+
+- A clip that comes out bigger than its original at a size target (Balanced and the like) is tried again smaller. If it still does not shrink, the original stays and the clip is listed under Skipped, not Failed.
+- Horizon's Encoder shows the running job's size setting, counts failed clips beside the laps, and says when Save automatic would replace a vehicle's saved settings with a different tune-up sheet. The timing sheet of Horizon and Flux says that its totals are added up over clips that run side by side.
+
+### Fixed
+
+- Clips no longer fail with "staging busy". With several nodes a job has more than 64 clips on the go, counting those sent ahead to the nodes, and every clip over 64 failed at once, though nothing was wrong with it. Automatic conversion tries clips it had given up on again.
+- An original that is cut off or damaged is left as it is and listed under Skipped with the reason, before any encode. It counted as a failure, was encoded for nothing and was tried again by the next jobs.
+- Horizon's list of clips can be read in a narrow panel: the clip's name was squeezed to a few letters a line.
+- The log no longer shows UNSAFE_OWNED_PATH warnings for clips that were stopped before anything was written, as when a job is cancelled.
+
 ## Build 197: Conversions go on after an update, and nodes stay busy
 
 _December 31, 2026_

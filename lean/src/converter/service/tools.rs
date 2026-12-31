@@ -232,7 +232,12 @@ impl Tools for RealTools {
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(CError::code("CANCELLED"));
         }
-        timeline::extract(&bytes)
+        let timeline = timeline::extract(&bytes)?;
+        // (found out here, not after an encode of it, and another by the next encoder)
+        match verifier::source_refusal(&bytes) {
+            Some(code) => Err(CError::code(code)),
+            None => Ok(timeline),
+        }
     }
     fn write_telemetry(&self, codec: &str, candidate: &str, timeline: &Timeline, cancel: &AtomicBool) -> CResult<()> {
         adapters::write_telemetry(Path::new(candidate), timeline, codec_of(codec)?, cancel)

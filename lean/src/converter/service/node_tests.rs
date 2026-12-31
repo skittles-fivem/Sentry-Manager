@@ -602,3 +602,62 @@ fn this_server_set_to_off_a_clip_that_only_waited_at_the_node_is_sent_again() {
     assert_eq!(states(&r.h.finish_job(&id)), vec!["failed:node-encode-failed"]);
     assert_eq!(r.node.sent.lock().unwrap().len(), 4);
 }
+
+/// An encode bigger than its original, asked for a size: the same node is asked again for less, by how
+/// much it missed. One that never gets smaller keeps its original, and is no failure.
+#[test]
+fn an_encode_bigger_than_its_original_is_asked_for_less_then_left_as_it_is() {
+    if !ffmpeg_on() {
+        return;
+    }
+    const SIZE: u64 = 2_000_000;
+    for stubborn in [false, true] {
+        let node = Arc::new(FakeNode::default());
+        node.trusted.store(true, Ordering::SeqCst);
+        let nodes: Arc<dyn NodeLanes> = Arc::new(node.clone());
+        let outcome: super::lanes_tests::Outcome = Arc::new(move |_: &str, n: usize| (stubborn || n == 0).then_some(("not-smaller", SIZE * 5 / 4)));
+        let h = Harness::new(HarnessOptions { clips: 1, devices: vec![node_device(8), uhd(), cpu(), super::lanes_tests::arc()], hold: false, verify_ok: true, nodes: Some(nodes), outcome: Some(outcome), ..Default::default() });
+        for e in std::fs::read_dir(h.dir.path().join("footage/RecentClips")).unwrap() {
+            std::fs::write(e.unwrap().path(), vec![0u8; SIZE as usize]).unwrap();
+        }
+        let mut config = h.config(json!({ "profileId": "balanced", "outputMode": "replace", "destinationRoot": null, "replacementConfirmed": true, "lanes": [{ "device": NODE, "concurrency": 1 }, { "device": super::lanes_tests::arc()["id"], "concurrency": 0 }] }));
+        config.as_object_mut().unwrap().remove("bitrateKbps");
+        config["lanes"] = json!([{ "device": NODE, "concurrency": 1 }]);
+        let id = h.service().start(&config).unwrap();
+        let job = h.finish_job(&id);
+        let asked: Vec<f64> = node.sent.lock().unwrap().iter().map(|r| r.bitrate.unwrap()).collect();
+        assert!(asked.len() >= 2 && asked.windows(2).all(|w| w[1] < w[0]), "less each time: {asked:?}");
+        // (2 MB in 2 s; 80% of it, and a GPU is asked for 7% less; it missed by 25% over the original)
+        assert!((asked[1] / asked[0] - 0.8 / 1.25).abs() < 0.01, "{asked:?}");
+        assert!(h.spawned().is_empty(), "not encoded once more here");
+        assert_eq!(states(&job), vec![if stubborn { "skipped:no-savings" } else { "completed:converted" }], "{asked:?}");
+        assert!(asked.len() <= 4);
+    }
+}
+
+/// Three helper servers and this one, 28 at once: with those sent ahead 73 clips are in hand, more
+/// than the most a job may convert at once (64). Each clip over that failed with "staging busy".
+#[test]
+fn more_clips_in_hand_than_a_job_converts_at_once_do_not_fail() {
+    if !ffmpeg_on() {
+        return;
+    }
+    let ids = ["node:aaaaaaaaaaaa", "node:bbbbbbbbbbbb", "node:cccccccccccc"];
+    let mut devices: Vec<Value> = ids.iter().map(|id| json!({ "id": id, "kind": "node", "name": id, "encoders": { "h265": "hevc_nvenc", "av1": null }, "online": true, "slots": 8 })).collect();
+    devices.extend([uhd(), cpu()]);
+    let r = rig(100, devices, true);
+    r.node.hold.store(true, Ordering::SeqCst);
+    std::fs::write(r.h.ctl.join("hold"), "").unwrap();
+    let at_once = [8, 8, 8];
+    let mut lanes: Vec<Value> = ids.iter().zip(at_once).map(|(id, n)| json!({ "device": id, "concurrency": n })).collect();
+    lanes.push(json!({ "device": uhd()["id"], "concurrency": 4 }));
+    let id = r.h.service().start(&r.h.config(json!({ "lanes": lanes }))).unwrap();
+    let there = 24 + 3 * 15;
+    let all = until(|| r.node.running.load(Ordering::SeqCst) == there && r.h.held().len() == 4);
+    std::thread::sleep(Duration::from_millis(300));
+    let failed = states(&r.h.service().get(&id).unwrap()).iter().filter(|s| s.starts_with("failed")).count();
+    assert!(all && failed == 0, "{} of {there} on the nodes, {} here, {failed} failed", r.node.running.load(Ordering::SeqCst), r.h.held().len());
+    r.node.release.store(true, Ordering::SeqCst);
+    let job = r.h.finish_job(&id);
+    assert!(states(&job).iter().all(|s| s == "completed:converted"), "{:?}", states(&job));
+}

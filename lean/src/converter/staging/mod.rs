@@ -403,6 +403,12 @@ pub struct BeforeReplace<'a> {
 pub type BeforeReplaceFn = Box<dyn Fn(&BeforeReplace) -> Result<(), String> + Send + Sync>;
 pub type FreeSpaceFn = Box<dyn Fn(&Path) -> io::Result<u64> + Send + Sync>;
 
+/// Files staged or being encoded at once: only a guard against losing count of them. How many clips a
+/// job has in hand is the lanes' to say, and it is more than the number at once (contracts::CONCURRENCY_MAX):
+/// each node is sent some ahead, and those being checked or saved come on top. A clip over this
+/// fails, so it is far above any of that.
+pub const MAX_LEASES: usize = 4096;
+
 pub struct Options {
     pub temp_root: PathBuf,
     pub chunk_size: usize,

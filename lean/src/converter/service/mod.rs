@@ -474,6 +474,14 @@ pub fn output_path(config: &Value, item: &Value) -> String {
 pub const ALREADY_IN_DESTINATION_RESULT: &str = "already-in-destination";
 /// the result of a clip queued from a folder the scans leave out (a NAS recycle bin)
 pub const SYSTEM_FOLDER_RESULT: &str = "system-folder";
+/// originals of an in-place job no encode can replace, left as they are: cut off (a power cut, a full
+/// drive), damaged inside, or with a frame timing that cannot be carried over
+pub const CUT_OFF_RESULT: &str = "source-cut-off";
+pub const DAMAGED_RESULT: &str = "source-damaged";
+pub const TIMING_RESULT: &str = "source-timing-unsupported";
+pub const LEFT_RESULTS: [&str; 3] = [CUT_OFF_RESULT, DAMAGED_RESULT, TIMING_RESULT];
+/// a file changed this lately may still be written: what is wrong with it is not taken for damage
+pub const SETTLED_MS: f64 = 10.0 * 60_000.0;
 
 /// A separate-folder run's file that is at its destination already, from an earlier run
 /// (outputs are put there whole, by a rename that never replaces). An event file is copied as

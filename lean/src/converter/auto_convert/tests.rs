@@ -1737,3 +1737,20 @@ fn clips_converted_by_another_run_start_no_job_in_place() {
     assert_eq!(auto.check_now()["status"]["sources"][&root]["lastNewFiles"], 0);
     assert!(s.started().is_empty());
 }
+
+/// An original left as it is settles the clip for this converter: a later one looks at it again.
+#[test]
+fn an_original_left_as_it_is_is_not_looked_at_again_until_the_converter_changes() {
+    let d = tempdir().unwrap();
+    let c = give_up_config(d.path());
+    let (auto, s) = give_up_setup(d.path(), json!({ "id": "a1", "state": "encoding", "config": c, "items": [] }));
+    s.set("a1", |j| {
+        j["state"] = json!("completed");
+        j["items"] = json!([{ "state": "skipped", "resultCode": "source-damaged", "relativePath": "RecentClips/bad.mp4", "sourceBytes": 100, "mtimeMs": 5 }]);
+    });
+    auto.tick();
+    assert!(auto.is_known(&c, &clip("RecentClips/bad.mp4", 100)));
+    assert!(!auto.is_known(&c, &clip("RecentClips/bad.mp4", 101)), "a repaired file is looked at");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(d.path().join(format!("index-{}.json", setup_key(&c)))).unwrap()).unwrap();
+    assert_eq!(saved["gaveUp"]["RecentClips/bad.mp4"], json!([100, 5, CONVERTER_REVISION, "source-damaged"]));
+}

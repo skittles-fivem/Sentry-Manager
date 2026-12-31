@@ -142,7 +142,7 @@ impl Converter {
         });
         let staging = Arc::new(
             Tx::new(
-                staging::Options { temp_root: temp_root.clone(), chunk_size: STAGING_CHUNK_BYTES, max_active_leases: super::contracts::CONCURRENCY_MAX as usize, before_replace_original: o.before_replace_original, replacement_free_space: o.replacement_free_space },
+                staging::Options { temp_root: temp_root.clone(), chunk_size: STAGING_CHUNK_BYTES, max_active_leases: staging::MAX_LEASES, before_replace_original: o.before_replace_original, replacement_free_space: o.replacement_free_space },
                 registry.clone(),
             )
             .map_err(|e| CError::new(&e.code, e.message))?,
@@ -693,7 +693,7 @@ impl Converter {
         std::fs::create_dir_all(&staging_root).map_err(io)?;
         std::fs::create_dir_all(l.work_root.join("output")).map_err(io)?;
         let store = Arc::new(JobStore::new(&l.work_root.join("jobs")).map_err(|e| e.code)?);
-        let staging = Arc::new(Tx::new(staging::Options { temp_root: staging_root, chunk_size: STAGING_CHUNK_BYTES, max_active_leases: super::contracts::CONCURRENCY_MAX as usize, before_replace_original: None, replacement_free_space: None }, self.registry.clone()).map_err(|e| e.code)?);
+        let staging = Arc::new(Tx::new(staging::Options { temp_root: staging_root, chunk_size: STAGING_CHUNK_BYTES, max_active_leases: staging::MAX_LEASES, before_replace_original: None, replacement_free_space: None }, self.registry.clone()).map_err(|e| e.code)?);
         let mut so = self.template.clone();
         so.store = store;
         so.staging = staging;

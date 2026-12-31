@@ -135,7 +135,13 @@ pub struct FakeTools {
     /// the clips whose header was read while clips were searched for
     pub header_reads: Arc<Mutex<Vec<String>>>,
     pub header_takes: Duration,
+    pub outcome: Option<Outcome>,
+    /// every encode is a file that cannot be read
+    pub broken_encodes: bool,
 }
+/// What the check says of the encodes of a clip: (its original, how many of it were checked before)
+/// to (why it failed, its size); None: it passes.
+pub type Outcome = Arc<dyn Fn(&str, usize) -> Option<(&'static str, u64)> + Send + Sync>;
 impl Tools for FakeTools {
     fn inspect_video(&self, s: &str, _c: &Arc<AtomicBool>) -> CResult<Inspected> {
         // (a clip that cannot be read fails as ffprobe says it, without the share's error)
@@ -146,9 +152,23 @@ impl Tools for FakeTools {
         Ok(self.timeline.clone().unwrap_or_else(sample_timeline))
     }
     fn write_telemetry(&self, _codec: &str, _p: &str, _t: &Timeline, _c: &AtomicBool) -> CResult<()> {
+        if self.broken_encodes {
+            return Err(CError::code("INVALID_MP4"));
+        }
         Ok(())
     }
     fn verify(&self, _r: &VerifyRequest) -> Verdict {
+        if let Some(outcome) = &self.outcome {
+            let before = {
+                let mut v = self.verified.lock().unwrap();
+                let n = v.iter().filter(|x| *x == _r.source).count();
+                v.push(_r.source.to_string());
+                n
+            };
+            if let Some((reason, size)) = outcome(_r.source, before) {
+                return Verdict { ok: false, reason: Some(reason), retryable: false, source_bytes: None, output_bytes: Some(size), details: json!({}), publication_artifact: None, same_seconds: false, same_frame_times: false };
+            }
+        }
         self.verified.lock().unwrap().push(_r.candidate.to_string());
         let fail = Verdict { ok: false, reason: Some("decode-failed"), retryable: false, source_bytes: None, output_bytes: None, details: json!({}), publication_artifact: None, same_seconds: false, same_frame_times: false };
         if !self.verify_ok || fs::read(_r.candidate).map_or(true, |b| b.is_empty() || b == b"bad") {
@@ -254,13 +274,15 @@ pub struct HarnessOptions {
     pub clip_limit: Option<usize>,
     pub known_codecs: Option<super::KnownCodecs>,
     pub footage_list: Option<super::FootageList>,
+    pub outcome: Option<Outcome>,
+    pub broken_encodes: bool,
     /// how long each header read of the search takes
     pub header_takes: Duration,
 }
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, untested: None, away: Default::default(), free_space: None, clip_limit: None, known_codecs: None, header_takes: Duration::ZERO, footage_list: None }
+        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, untested: None, away: Default::default(), free_space: None, clip_limit: None, known_codecs: None, header_takes: Duration::ZERO, footage_list: None, outcome: None, broken_encodes: false }
     }
 }
 
@@ -293,7 +315,7 @@ impl Harness {
         let probe = Arc::new(FakeProbe { works: o.works.clone(), calls: AtomicUsize::new(0), advertised: None });
         let planner = Arc::new(Planner::new(probe.clone(), "linux", "ffmpeg"));
         let header_reads = Arc::new(Mutex::new(vec![]));
-        let tools = Arc::new(FakeTools { planner: planner.clone(), ffmpeg: ffmpeg.to_string_lossy().to_string(), verify_ok: o.verify_ok, registry: OnceLock::new(), verified: Mutex::new(vec![]), timeline: o.timeline.clone(), header_reads: header_reads.clone(), header_takes: o.header_takes });
+        let tools = Arc::new(FakeTools { planner: planner.clone(), ffmpeg: ffmpeg.to_string_lossy().to_string(), verify_ok: o.verify_ok, registry: OnceLock::new(), verified: Mutex::new(vec![]), timeline: o.timeline.clone(), header_reads: header_reads.clone(), header_takes: o.header_takes, outcome: o.outcome.clone(), broken_encodes: o.broken_encodes });
         let tools2 = tools.clone();
         let devices = o.devices.clone();
         let resolved = Arc::new(Mutex::new(vec![]));
@@ -1240,4 +1262,22 @@ fn an_in_place_job_begins_with_the_footage_list_and_the_search_adds_what_it_lack
     assert_eq!(names, [2, 3, 4, 5, 0, 1].map(clip_name), "the list's first, then what the search found");
     assert_eq!(job["discoveryComplete"], true);
     assert_eq!(job["items"][1]["sourceBytes"], 4000, "its size as it is now");
+}
+
+/// An encode that cannot be read is no reason to call its original damaged: the clip failed, and is tried again.
+#[test]
+fn a_broken_encode_is_not_taken_for_a_broken_original() {
+    let h = Harness::new(HarnessOptions { clips: 1, hold: false, verify_ok: true, broken_encodes: true, ..Default::default() });
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    for e in fs::read_dir(h.dir.path().join("footage/RecentClips")).unwrap() {
+        fs::File::options().write(true).open(e.unwrap().path()).unwrap().set_modified(long_ago).unwrap();
+    }
+    let id = h.service().start(&h.config(json!({ "outputMode": "replace", "destinationRoot": null, "replacementConfirmed": true }))).unwrap();
+    let job = h.finish_job(&id);
+    assert_eq!((&job["items"][0]["state"], &job["items"][0]["failure"]["code"]), (&json!("failed"), &json!("invalid-mp4")), "{}", job["items"][0]);
+    let left: Vec<_> = walk(&h.dir.path().join("temp"));
+    assert!(!left.iter().any(|p| p.contains("encoded")), "{left:?}");
+}
+fn walk(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir).into_iter().flatten().flatten().flat_map(|e| if e.path().is_dir() { walk(&e.path()) } else { vec![e.path().to_string_lossy().into_owned()] }).collect()
 }

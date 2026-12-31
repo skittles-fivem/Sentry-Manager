@@ -811,6 +811,16 @@ fn source_authority(bytes: &[u8], cached_timeline: Option<&Timeline>, sb: Option
     Ok(SourceAuthority { undecodable_frames: dropped.len(), zero_length_frames, timeline, timing, lead_in_frames, expected })
 }
 
+/// Why no encode of an original can pass the check, known before one is made (None: nothing found):
+/// a frame timing that cannot be carried over, or a file damaged inside.
+pub fn source_refusal(bytes: &[u8]) -> Option<&'static str> {
+    match source_authority(bytes, None, None, None) {
+        Ok(_) => None,
+        Err(v) if v.details.get("zeroLength").is_some() => Some("SOURCE_TIMING_UNSUPPORTED"),
+        Err(_) => Some("SOURCE_DAMAGED"),
+    }
+}
+
 fn frame_timing_mismatch(src: &[(i64, i64)], out: &[(i64, i64)]) -> Option<Value> {
     for i in 0..src.len().max(out.len()) {
         let (s, o) = (src.get(i), out.get(i));

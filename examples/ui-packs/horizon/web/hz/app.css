@@ -241,6 +241,19 @@ kbd { font: 700 12px var(--mono); padding: 2px 6px; border-radius: 3px; border: 
   .tbl.stack td[data-label]::before { content: attr(data-label); display: block; font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--faint); }
   .tbl.stack td.r { text-align: left; }
 }
+/* the job's clips, in a panel of any width: a narrow one has the name and the state on lines of their own */
+.tblwrap.clips { container-type: inline-size; }
+@container (max-width: 900px) {
+  .tbl.stack.clips, .tbl.stack.clips tbody { display: block; }
+  .tbl.stack.clips thead { display: none; }
+  .tbl.stack.clips tr { display: flex; flex-wrap: wrap; gap: 5px 16px; padding: 11px 2px; border-bottom: 1px solid var(--line-soft); }
+  .tbl.stack.clips td { display: block; width: auto; border: 0; padding: 0; text-align: left; font-size: 12.5px; }
+  .tbl.stack.clips td[data-label="Clip"], .tbl.stack.clips td[data-label="State"] { flex: 1 1 100%; min-width: 0; }
+  .tbl.stack.clips td[data-label]::before { content: none; }
+  .tbl.stack.clips td.r::before { content: attr(data-label) " "; display: inline; font-size: 11px; letter-spacing: 0.08em; }
+  .tbl.stack.clips .why { max-width: none; }
+  .tbl.stack.clips .pill { white-space: normal; }
+}
 
 /* blank states, loading */
 .blank { display: grid; justify-items: center; gap: 12px; text-align: center; padding: 28px 16px; color: var(--dim); }
