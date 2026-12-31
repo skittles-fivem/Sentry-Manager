@@ -33,6 +33,7 @@ use super::error::CError;
 use super::jobstore::states::{ItemState, JobState, ReplacementPhase};
 use super::jobstore::{ItemIn, JobStore, Manifest, Patch};
 use super::staging::{self, Tx};
+use crate::nodes::probe::mark;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1180,7 +1181,10 @@ impl Service {
     /// update; `written` is called once the change is made and before the wait for the disk: what
     /// another clip writes from then on is on the disk only with this change.
     pub fn update_and(&self, rt: &Arc<Runtime>, build: impl FnOnce(&RtState) -> Option<Patch>, written: impl FnOnce()) -> SResult<Manifest> {
+        let t = mark();
         let chain = rt.persist.lock().unwrap_or_else(|p| p.into_inner());
+        t.add("job file 1 wait for its turn");
+        let held = mark();
         let (patch, previous) = {
             let s = rt.lock();
             (build(&s), s.manifest.clone())
@@ -1222,7 +1226,10 @@ impl Service {
         } else {
             made();
             drop(chain);
+            held.add("job file 2 turn held");
+            let t = mark();
             self.0.o.store.settle(change).map_err(Fail::from)?;
+            t.add("job file 3 wait for the disk");
         }
         Ok(next)
     }

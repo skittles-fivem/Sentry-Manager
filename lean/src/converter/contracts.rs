@@ -1,6 +1,8 @@
 //! src/main/converter/contracts.js: profiles, size rules, verify modes,
 //! device ids and lanes.
 
+use crate::nodes::probe::cap;
+
 pub struct Profile {
     pub savings: f64,
     pub tolerance: f64,
@@ -153,7 +155,7 @@ pub fn normalize_lanes(value: &serde_json::Value) -> Result<Option<serde_json::V
         return Ok(None);
     }
     let Some(list) = value.as_array() else { return Err(lanes_error()) };
-    if list.is_empty() || list.len() > LANES_MAX_ENTRIES {
+    if list.is_empty() || list.len() as i64 > cap(LANES_MAX_ENTRIES as i64) {
         return Err(lanes_error());
     }
     let mut seen = std::collections::HashSet::new();
@@ -168,7 +170,7 @@ pub fn normalize_lanes(value: &serde_json::Value) -> Result<Option<serde_json::V
             return Err(lanes_error());
         }
         let c = super::jobstore::normalize::safe_int_of(&m["concurrency"]);
-        let Some(c) = c.filter(|c| *c >= 0 && *c <= CONCURRENCY_MAX) else { return Err(lanes_error()) };
+        let Some(c) = c.filter(|c| *c >= 0 && *c <= cap(CONCURRENCY_MAX)) else { return Err(lanes_error()) };
         seen.insert(device.to_string());
         if c > 0 {
             let mut lane = Map::new();
@@ -179,7 +181,7 @@ pub fn normalize_lanes(value: &serde_json::Value) -> Result<Option<serde_json::V
     }
     let lanes = Value::Array(lanes);
     let total = lanes_total(&lanes);
-    if lanes.as_array().unwrap().is_empty() || total < CONCURRENCY_MIN || total > CONCURRENCY_MAX {
+    if lanes.as_array().unwrap().is_empty() || total < CONCURRENCY_MIN || total > cap(CONCURRENCY_MAX) {
         return Err(lanes_error());
     }
     Ok(Some(lanes))
@@ -200,7 +202,7 @@ pub fn lanes_with_count(lanes: &serde_json::Value, ids: &[String], n: i64) -> Op
             continue;
         }
         let was = lane["concurrency"].as_i64().unwrap_or(0);
-        let now = n.min(CONCURRENCY_MAX - (total - was));
+        let now = n.min(cap(CONCURRENCY_MAX) - (total - was));
         if now >= CONCURRENCY_MIN && now != was {
             lane["concurrency"] = serde_json::Value::from(now);
             total += now - was;
@@ -211,7 +213,7 @@ pub fn lanes_with_count(lanes: &serde_json::Value, ids: &[String], n: i64) -> Op
 }
 
 pub fn is_valid_concurrency(v: &serde_json::Value) -> bool {
-    super::jobstore::normalize::safe_int_of(v).is_some_and(|c| (CONCURRENCY_MIN..=CONCURRENCY_MAX).contains(&c))
+    super::jobstore::normalize::safe_int_of(v).is_some_and(|c| (CONCURRENCY_MIN..=cap(CONCURRENCY_MAX)).contains(&c))
 }
 
 fn empty_group() -> serde_json::Value {

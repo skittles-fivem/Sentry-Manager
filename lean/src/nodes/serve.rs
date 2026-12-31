@@ -33,8 +33,17 @@ impl Drop for Server {
     }
 }
 
+/// Handshakes served: full, and resumed (the load simulator's count).
+#[cfg(test)]
+pub static HANDSHAKES: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
 /// Serves `handler` on 127.0.0.1:`port` (0: any free port) with the PEM certificate and key.
 pub fn serve(cert_pem: &[u8], key_pem: &[u8], port: u16, handler: Handler) -> io::Result<Server> {
+    serve_at("127.0.0.1", cert_pem, key_pem, port, handler)
+}
+
+/// serve, on a loopback address of its own
+pub fn serve_at(ip: &str, cert_pem: &[u8], key_pem: &[u8], port: u16, handler: Handler) -> io::Result<Server> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem).collect::<Result<_, _>>().map_err(io::Error::other)?;
     let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(io::Error::other)?;
     let served = certs.first().map(|c| c.as_ref().to_vec()).unwrap_or_default();
@@ -43,7 +52,7 @@ pub fn serve(cert_pem: &[u8], key_pem: &[u8], port: u16, handler: Handler) -> io
         .with_no_client_auth().with_single_cert(certs, key).map_err(io::Error::other)?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let config = Arc::new(config);
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
+    let listener = TcpListener::bind((ip, port))?;
     let port = listener.local_addr()?.port();
     let stop = Arc::new(AtomicBool::new(false));
     let s = stop.clone();
@@ -72,6 +81,8 @@ fn one(tcp: TcpStream, config: Arc<ServerConfig>, handler: Handler, served: &[u8
     let mut r = BufReader::new(&mut tls);
     let mut line = String::new();
     r.read_line(&mut line)?;
+    #[cfg(test)]
+    HANDSHAKES[matches!(r.get_ref().conn.handshake_kind(), Some(rustls::HandshakeKind::Resumed)) as usize].fetch_add(1, Ordering::Relaxed);
     let mut parts = line.trim_end().splitn(3, ' ');
     let (method, target) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
     let mut headers = Vec::new();

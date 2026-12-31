@@ -17,10 +17,13 @@ pub mod lanes;
 pub mod main_side;
 pub mod picture;
 pub mod pin;
+pub mod probe;
 pub mod routes;
 pub mod serve;
 pub mod worker;
 
+#[cfg(test)]
+mod scale_tests;
 #[cfg(test)]
 mod tests;
 

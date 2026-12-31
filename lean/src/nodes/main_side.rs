@@ -973,7 +973,7 @@ impl Nodes {
             return Err(NodeError::bad("Enter the 12-character pairing code shown on the node."));
         }
         let nodes = self.stored()?;
-        if nodes.len() >= MAX_NODES {
+        if nodes.len() as i64 >= super::probe::cap(MAX_NODES as i64) {
             return Err(NodeError::bad(format!("At most {MAX_NODES} nodes.")));
         }
         if nodes.iter().any(|n| n["host"].as_str() == Some(&host) && safe_int(&n["port"]) == Some(port as i64)) {

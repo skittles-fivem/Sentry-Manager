@@ -1535,7 +1535,10 @@ impl Service {
             return self.skip_already_there(rt, &id);
         }
         let source_path = item.s("sourcePath");
+        let t = mark();
         let (place, ready) = self.take_place(rt, lane)?;
+        t.add("clip 1 wait for a place to prepare");
+        let placed = mark();
         self.note_waiting(rt);
         match std::fs::metadata(&source_path) {
             // a clip that was still being copied when the scan found it: its size is the one
@@ -1603,7 +1606,9 @@ impl Service {
         let step = if mode == "staging" { JobState::Staging } else { JobState::Waiting };
         self.item_patch(rt, &id, vec![("state", Some(ItemState::Processing.into())), ("eligibleVideo", Some(json!(true)))], vec![("state", step.into()), ("activeItemId", json!(id))])?;
         let (source, staged_own, expected) = {
+            let t = mark();
             let _read = self.take_read_slot(rt)?;
+            t.add("clip 2a wait for a read slot");
             self.video_source(rt, &item, &mode).map_err(|e| self.or_source_lost(rt, e, &source_path))?
         };
         // (saved once the next clip may be read)
@@ -1611,6 +1616,7 @@ impl Service {
             self.item_patch(rt, &id, vec![("expectedSource", Some(authority_value(a)))], vec![])?;
         }
         drop(place);
+        placed.add("clip 2 place held");
         timing.mark("source");
         let taken = item.n("sourceBytes");
         let r = match expected.as_ref().filter(|a| a.size != taken) {
@@ -2197,7 +2203,10 @@ impl Service {
             None
         };
         timing.mark("save");
+        let t = mark();
         self.acquire_commit(rt, &id)?;
+        t.add("clip 3 wait for the save turn");
+        let turn = mark();
         timing.mark("saveWait");
         let slot_started = Instant::now();
         let saved = (|| -> SResult<staging::Saved> {
@@ -2305,6 +2314,7 @@ impl Service {
                     slot_ms = slot_started.elapsed().as_millis() as i64;
                 }
                 Self::release_commit(rt, &id);
+                turn.add("clip 4 save turn held");
             });
             match recorded {
                 Err(e) if attempt == 2 => return Err(e),
