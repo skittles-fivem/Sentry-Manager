@@ -338,6 +338,9 @@ impl NodesCtx for SimCtx {
     fn setting(&self, key: &str) -> Result<Option<Value>, String> {
         self.0.get(key).map_err(|e| e.to_string())
     }
+    fn setting_text(&self, key: &str) -> Result<Option<String>, String> {
+        self.0.get_text(key).map_err(|e| e.to_string())
+    }
     fn set_setting(&self, key: &str, value: &Value) -> Result<(), String> {
         self.0.set(key, value).map_err(|e| e.to_string())
     }

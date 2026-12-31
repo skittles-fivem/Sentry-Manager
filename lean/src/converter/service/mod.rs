@@ -425,7 +425,15 @@ pub type Changes = Vec<(&'static str, Option<Value>)>;
 
 /// mergeItem(item, changes)
 pub fn merge(item: &Value, changes: &Changes) -> Value {
-    let mut m = obj(Some(item));
+    merged(item.clone(), changes)
+}
+
+/// `merge` into the clip itself
+pub fn merged(item: Value, changes: &Changes) -> Value {
+    let mut m = match item {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
     for (k, v) in changes {
         match v {
             Some(v) => {
@@ -440,9 +448,14 @@ pub fn merge(item: &Value, changes: &Changes) -> Value {
 }
 
 /// the item list with one clip replaced (the others are not gone through)
-pub fn with_item(current: &Manifest, id: &str, f: impl FnOnce(&Value) -> Value) -> ClipsIn {
-    let set = current.items.position(id).map(|n| (n, f(&current.items[n].value()))).into_iter().collect();
+pub fn with_item(current: &Manifest, id: &str, f: impl FnOnce(Value) -> Value) -> ClipsIn {
+    let set = current.items.position(id).map(|n| (n, f(current.items[n].value()))).into_iter().collect();
     ClipsIn::Few { of: current.items.clone(), set, add: vec![] }
+}
+
+/// with_item for the clip's new content
+pub fn with_clip(current: &Manifest, id: &str, v: Value) -> ClipsIn {
+    ClipsIn::Few { of: current.items.clone(), set: current.items.position(id).map(|n| (n, v)).into_iter().collect(), add: vec![] }
 }
 
 /// The state a paused job's recovery record was taken in (recovery.fromState).
@@ -1290,6 +1303,13 @@ impl Service {
 
     /// itemPatch(runtime, itemId, changes, jobChanges)
     pub fn item_patch(&self, rt: &Arc<Runtime>, item_id: &str, changes: Changes, job: Vec<(&'static str, Value)>) -> SResult<Manifest> {
+        if changes.is_empty() {
+            // (only the lead says where the job is: any other clip has nothing to wait in line for)
+            let s = rt.lock();
+            if !s.is_lead(item_id) {
+                return Ok(s.manifest.clone());
+            }
+        }
         self.update_for(rt, Some(item_id), |s| {
             let lead = s.is_lead(item_id);
             if !lead && changes.is_empty() {
@@ -1301,28 +1321,36 @@ impl Service {
                     p = p.set(k, v);
                 }
             }
-            Some(p.clips(with_item(&s.manifest, item_id, |it| merge(it, &changes))))
+            Some(p.clips(with_item(&s.manifest, item_id, |it| merged(it, &changes))))
         }, || {})
     }
 
     /// transactionPersistence(runtime, itemId, { scope }) as the staging area's persist callback
     pub fn persistence(&self, rt: &Arc<Runtime>, item_id: &str, item_scope: bool) -> impl Fn(&Value) -> Result<(), String> + Sync + Send {
+        self.persistence_with(rt, item_id, item_scope, None)
+    }
+
+    /// persistence, whose first record also holds what item_patch(changes, jobChanges) would have
+    /// written just before it: one change of the job file, and one wait for the disk, for both.
+    pub fn persistence_with(&self, rt: &Arc<Runtime>, item_id: &str, item_scope: bool, first: Option<(Changes, Vec<(&'static str, Value)>)>) -> impl Fn(&Value) -> Result<(), String> + Sync + Send {
+        let first = Mutex::new(first);
         let me = self.clone();
         let rt = rt.clone();
         let item_id = item_id.to_string();
         move |snapshot: &Value| -> Result<(), String> {
             let clear: Vec<String> = snapshot.get("clearOwnedKeys").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
             let phase = snapshot.get("phase").and_then(Value::as_str).and_then(ReplacementPhase::known);
-            let combined: Arc<Mutex<Option<Own>>> = Arc::new(Mutex::new(None));
-            let c2 = combined.clone();
+            let mut combined: Option<Own> = None;
+            let (also, job) = first.lock().unwrap().take().unwrap_or_default();
             me.update_for(&rt, Some(&item_id), |s| {
                 let item = s.manifest.item(&item_id).map(|i| i.value());
                 let base = match &item {
                     Some(i) => ownership_of(i),
-                    None => ownership_of(&Value::Object(s.manifest.top.clone())),
+                    None => ownership_of(&Value::Object(s.manifest.top.to_map())),
                 };
                 let comb = compose(&base, snapshot, &clear);
-                let mut changes: Changes = vec![("ownedPaths", Some(Value::Object(comb.paths.clone()))), ("ownedArtifacts", Some(Value::Object(comb.arts.clone())))];
+                let mut changes: Changes = also;
+                changes.extend([("ownedPaths", Some(Value::Object(comb.paths.clone()))), ("ownedArtifacts", Some(Value::Object(comb.arts.clone())))]);
                 changes.push(("publicationArtifact", comb.publication.clone()));
                 if let Some(p) = &phase {
                     changes.push(("replacementPhase", Some(p.clone().into())));
@@ -1332,22 +1360,30 @@ impl Service {
                         changes.push(("expectedSource", Some(e.clone())));
                     }
                 }
-                let items = match &item {
-                    Some(_) => with_item(&s.manifest, &item_id, |it| merge(it, &changes)),
+                let items = match item {
+                    Some(it) => with_clip(&s.manifest, &item_id, merged(it, &changes)),
                     None => ClipsIn::Few { of: s.manifest.items.clone(), set: vec![], add: vec![] },
                 };
-                *c2.lock().unwrap() = Some(comb.clone());
-                if phase.is_none() && (item_scope || !s.is_lead(&item_id)) {
+                let lead = s.is_lead(&item_id);
+                if phase.is_none() && (item_scope || !lead) {
+                    combined = Some(comb);
                     return Some(Patch::new().clips(items));
                 }
                 let mut p = Patch::new();
+                if lead {
+                    for (k, v) in job {
+                        p = p.set(k, v);
+                    }
+                }
                 if let Some(ph) = &phase {
                     p = p.set("replacementPhase", ph.clone().into()).state(JobState::Replacing).set("activeItemId", json!(item_id));
                 }
-                Some(p.set("ownedPaths", Value::Object(comb.paths.clone())).set("ownedArtifacts", Value::Object(comb.arts.clone())).set("publicationArtifact", comb.publication.clone().unwrap_or(Value::Null)).clips(items))
+                p = p.set("ownedPaths", Value::Object(comb.paths.clone())).set("ownedArtifacts", Value::Object(comb.arts.clone())).set("publicationArtifact", comb.publication.clone().unwrap_or(Value::Null)).clips(items);
+                combined = Some(comb);
+                Some(p)
             }, || {})
             .map_err(|e| e.to_string())?;
-            if let Some(c) = combined.lock().unwrap().take() {
+            if let Some(c) = combined {
                 rt.lock().ownerships.insert(item_id.clone(), c);
             }
             Ok(())
@@ -2661,7 +2697,7 @@ mod transition_cost {
         let mut cur = store.load(&id).unwrap().unwrap();
         for r in 0..k {
             let it = format!("item-{:06}", 6 + 7 * r);
-            let items = with_item(&cur, &it, |v| merge(v, &vec![("state", Some(json!("skipped")))]));
+            let items = with_item(&cur, &it, |v| merged(v, &vec![("state", Some(json!("skipped")))]));
             cur = store.transition(&id, Patch::new().clips(items)).unwrap();
         }
         let per_items = t.elapsed().as_secs_f64() * 1000.0 / k as f64;

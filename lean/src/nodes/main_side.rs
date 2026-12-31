@@ -451,6 +451,8 @@ struct NInner {
     working: Mutex<HashMap<String, i64>>,
     refreshing: Mutex<HashMap<String, Arc<Pending>>>,
     saving: Mutex<()>,
+    /// the text of the list as it was last read, and the nodes in it
+    listed: Mutex<(String, Arc<Vec<Value>>)>,
     /// the clips each node has now (by its id and address)
     followed: Mutex<HashMap<String, Arc<Follow>>>,
     /// when a node was last found gone with clips waiting to be sent to it
@@ -524,6 +526,7 @@ impl Nodes {
             working: Mutex::new(HashMap::new()),
             refreshing: Mutex::new(HashMap::new()),
             saving: Mutex::new(()),
+            listed: Default::default(),
             followed: Mutex::new(HashMap::new()),
             lost_at: Mutex::new(HashMap::new()),
             owed: Mutex::new(HashMap::new()),
@@ -570,14 +573,30 @@ impl Nodes {
     /// The paired nodes as stored (each with an id and a token); an error when they cannot be
     /// read (never none: saved, that would unpair every node).
     pub fn stored(&self) -> Result<Vec<Value>, NodeError> {
-        let v = self.0.ctx.setting(SETTINGS_KEY).map_err(|e| self.db_failed(e))?.unwrap_or_else(|| json!([]));
-        Ok(v.as_array().map(|a| a.iter().filter(|n| n["id"].is_string() && n["token"].is_string()).cloned().collect()).unwrap_or_default())
+        Ok(self.listed()?.to_vec())
+    }
+
+    /// `stored`, shared. The list is read from manager.db each time, so whoever changed it, it is
+    /// what it says now; only its text is not taken apart again while it is the same (it is asked for
+    /// several times for each clip).
+    fn listed(&self) -> Result<Arc<Vec<Value>>, NodeError> {
+        let text = self.0.ctx.setting_text(SETTINGS_KEY).map_err(|e| self.db_failed(e))?.unwrap_or_default();
+        {
+            let had = self.0.listed.lock().unwrap_or_else(|p| p.into_inner());
+            if had.0 == text {
+                return Ok(had.1.clone());
+            }
+        }
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let list: Arc<Vec<Value>> = Arc::new(v.as_array().map(|a| a.iter().filter(|n| n["id"].is_string() && n["token"].is_string()).cloned().collect()).unwrap_or_default());
+        *self.0.listed.lock().unwrap_or_else(|p| p.into_inner()) = (text, list.clone());
+        Ok(list)
     }
 
     /// The nodes for what is only planned around or shown (lanes, power, hardware, the vehicles
     /// lists): none when they cannot be read (logged in `stored`).
-    fn known(&self) -> Vec<Value> {
-        self.stored().unwrap_or_default()
+    fn known(&self) -> Arc<Vec<Value>> {
+        self.listed().unwrap_or_default()
     }
 
     fn save(&self, list: &[Value]) -> Result<(), NodeError> {
@@ -585,7 +604,7 @@ impl Nodes {
     }
 
     fn by_id(&self, id: &str) -> Result<Option<Value>, NodeError> {
-        Ok(self.stored()?.into_iter().find(|n| n["id"].as_str() == Some(id)))
+        Ok(self.listed()?.iter().find(|n| n["id"].as_str() == Some(id)).cloned())
     }
 
     /// stored().map(n => n.id === id ? change(n) : n), saved
@@ -859,7 +878,7 @@ impl Nodes {
     }
 
     pub fn has(&self, id: &str) -> Result<bool, NodeError> {
-        Ok(self.by_id(id)?.is_some())
+        Ok(self.listed()?.iter().any(|n| n["id"].as_str() == Some(id)))
     }
 
     /// The paired nodes as encoding devices for the converter's lanes (none when the nodes cannot
@@ -870,7 +889,7 @@ impl Nodes {
 
     /// list(), with an error when the paired nodes cannot be read (an answer never leaves them out).
     pub fn list_checked(&self) -> Result<Vec<Value>, NodeError> {
-        let nodes = self.stored()?;
+        let nodes = self.listed()?;
         // (only those nothing is known of are waited for, all at the same time)
         let infos: Vec<Result<Info, Arc<Pending>>> = nodes.iter().map(|n| self.fresh(n)).collect();
         let infos: Vec<Option<Info>> = infos.into_iter().map(|i| i.map_or_else(|p| Nodes::wait(&p, None), Some)).collect();
@@ -955,7 +974,7 @@ impl Nodes {
 
     /// What the Nodes page shows (a node slow to answer is shown as last known after 1.5 s).
     pub fn overview(&self) -> Result<Vec<Value>, NodeError> {
-        let nodes = self.stored()?;
+        let nodes = self.listed()?;
         let pending: Vec<Arc<Pending>> = nodes.iter().map(|n| self.start_refresh(n)).collect();
         let end = std::time::Instant::now() + Duration::from_millis(1500);
         for p in &pending {
@@ -1011,7 +1030,7 @@ impl Nodes {
         if key.chars().count() != 12 {
             return Err(NodeError::bad("Enter the 12-character pairing code shown on the node."));
         }
-        let nodes = self.stored()?;
+        let nodes = self.listed()?;
         if nodes.len() as i64 >= super::probe::cap(MAX_NODES as i64) {
             return Err(NodeError::bad(format!("At most {MAX_NODES} nodes.")));
         }
@@ -1080,7 +1099,7 @@ impl Nodes {
     /// vehicles and trust, stay. Ok(None) when there is no such node.
     pub fn set_address(&self, id: &str, address: &Value) -> Result<Option<(String, String)>, NodeError> {
         let Some((host, port)) = parse_address(address) else { return Err(NodeError::bad("Enter the node's address, like 192.168.1.30 or nas.local:9000.")) };
-        let nodes = self.stored()?;
+        let nodes = self.listed()?;
         let Some(node) = nodes.iter().find(|n| n["id"].as_str() == Some(id)).cloned() else { return Ok(None) };
         if nodes.iter().any(|n| n["id"] != node["id"] && n["host"].as_str() == Some(&host) && safe_int(&n["port"]) == Some(port as i64)) {
             return Err(NodeError::bad("Another node is already paired at that address."));

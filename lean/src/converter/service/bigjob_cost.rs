@@ -54,7 +54,7 @@ fn bigjob_cost() {
     for r in 0..k {
         let it = format!("item-{:06}", 6 + 7 * (r % (n / 7 - 1)));
         let t = Instant::now();
-        let items = with_item(&cur, &it, |v| merge(v, &vec![("attempts", Some(json!(1 + r % 3)))]));
+        let items = with_item(&cur, &it, |v| merged(v, &vec![("attempts", Some(json!(1 + r % 3)))]));
         cur = store.transition(&id, Patch::new().clips(items)).unwrap();
         let took = ms(t);
         if r % 1000 == 999 {

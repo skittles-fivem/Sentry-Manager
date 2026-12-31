@@ -213,5 +213,5 @@ fn whole(top: Map<String, Value>, sink: Sink) -> Option<Manifest> {
     b.add(&Budget { nodes: 1, string_units: 0, estimated: items.len() as u64 + 2 }).ok()?;
     b.add(&sink.raw).ok()?;
     let (top, config, items) = normalize::normalize_top(&top, None, || Ok((items.into(), false))).ok()?;
-    Some(Manifest { top, config, items })
+    Some(Manifest { top: top.into(), config, items })
 }

@@ -33,6 +33,9 @@ impl NodesCtx for CoreNodes {
     fn setting(&self, key: &str) -> Result<Option<Value>, String> {
         self.state.setting(key).map_err(|e| e.to_string())
     }
+    fn setting_text(&self, key: &str) -> Result<Option<String>, String> {
+        self.state.setting_text(key).map_err(|e| e.to_string())
+    }
     fn set_setting(&self, key: &str, value: &Value) -> Result<(), String> {
         self.state.set_setting(key, value).map_err(|e| e.to_string())
     }

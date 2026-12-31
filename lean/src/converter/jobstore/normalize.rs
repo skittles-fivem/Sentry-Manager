@@ -7,6 +7,7 @@ use super::super::contracts::{self, GROUPS, TIMING_PHASES};
 use super::super::error::CError;
 use super::items::Items;
 use super::states::{ArtifactState, ItemState, JobState, ReplacementPhase};
+use super::top::Fields;
 use super::Config;
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -258,7 +259,7 @@ fn non_negative_finite(v: &Value) -> R<Value> {
     }
 }
 
-fn get<'a>(m: &'a Map<String, Value>, k: &str) -> &'a Value {
+fn get<'a, F: Fields>(m: &'a F, k: &str) -> &'a Value {
     m.get(k).unwrap_or(&Value::Null)
 }
 
@@ -270,7 +271,7 @@ fn present(m: &Map<String, Value>, k: &str) -> bool {
 }
 
 /// optional(target, source, key, normalize)
-fn optional(out: &mut Map<String, Value>, src: &Map<String, Value>, key: &str, f: impl FnOnce(&Value) -> R<Value>) -> R<()> {
+fn optional<F: Fields>(out: &mut Map<String, Value>, src: &F, key: &str, f: impl FnOnce(&Value) -> R<Value>) -> R<()> {
     if let Some(v) = src.get(key) {
         if !v.is_null() {
             match f(v) {
@@ -322,7 +323,7 @@ impl Budget {
         }
         Ok(())
     }
-    fn string(&mut self, s: &str) -> R<()> {
+    pub fn string(&mut self, s: &str) -> R<()> {
         let mut units = 0u64;
         let mut bytes = s.len() as u64 + 2;
         for u in s.encode_utf16() {
@@ -972,14 +973,18 @@ fn normalize_timings(v: &Value) -> R<Value> {
 ///
 /// The config is given apart from the other fields of the job normalized, and is `known` (the one
 /// the job has already) when `top` holds none.
-pub fn normalize_top(top: &Map<String, Value>, known: Option<&Arc<Config>>, items: impl FnOnce() -> R<(Items, bool)>) -> R<(Map<String, Value>, Arc<Config>, Items)> {
+pub fn normalize_top<F: Fields>(top: &F, known: Option<&Arc<Config>>, items: impl FnOnce() -> R<(Items, bool)>) -> R<(Map<String, Value>, Arc<Config>, Items)> {
     // rejectUnknownFields(value, TOP_FIELDS)
-    for k in top.keys() {
-        if !TOP_FIELDS.contains(&k.as_str()) {
-            let mut e = se(if is_sensitive_field(k) { "SENSITIVE_MANIFEST_DATA" } else { "INVALID_MANIFEST" });
-            e.path = Some(field_name(k));
-            return Err(e);
+    let mut unknown = None;
+    top.each(&mut |k, _| {
+        if unknown.is_none() && !TOP_FIELDS.contains(&k) {
+            unknown = Some(k);
         }
+    });
+    if let Some(k) = unknown {
+        let mut e = se(if is_sensitive_field(k) { "SENSITIVE_MANIFEST_DATA" } else { "INVALID_MANIFEST" });
+        e.path = Some(field_name(k));
+        return Err(e);
     }
     if top.get("schemaVersion").and_then(safe_int_of) != Some(MANIFEST_VERSION) || !matches!(top.get("schemaVersion"), Some(Value::Number(_))) {
         return Err(se("UNSUPPORTED_MANIFEST_VERSION"));

@@ -190,6 +190,10 @@ impl AppState {
         self.db.get(key)
     }
 
+    pub fn setting_text(&self, key: &str) -> DbResult<Option<String>> {
+        self.db.get_text(key)
+    }
+
     pub fn set_setting(&self, key: &str, value: &serde_json::Value) -> DbResult<()> {
         self.db.set(key, value)
     }

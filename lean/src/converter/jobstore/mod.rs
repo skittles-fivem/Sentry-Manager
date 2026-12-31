@@ -13,6 +13,7 @@ pub mod items;
 pub mod normalize;
 mod stream;
 pub mod states;
+pub mod top;
 #[cfg(test)]
 mod tests;
 
@@ -22,6 +23,7 @@ use bodies::{Batch, Bodies};
 use items::Items;
 use normalize::{assert_safe_job_id, is_safe_id, is_sensitive_field, is_windows_reserved, se, Budget, TOP_FIELDS};
 use states::{ItemState, JobState, ReplacementPhase};
+use top::{put, Changed, Fields, Top};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -387,7 +389,7 @@ impl Config {
 #[derive(Debug, Clone)]
 pub struct Manifest {
     /// every field but its config and its clips
-    pub top: Map<String, Value>,
+    pub top: Top,
     /// shared, as its clips are
     pub config: Arc<Config>,
     /// its clips, shared: a copy of the job (the runtime's, the store's last written, each
@@ -405,7 +407,7 @@ impl Manifest {
     /// Its fields with the config where it is written (a copy).
     pub fn fields(&self) -> Map<String, Value> {
         let mut out = Map::with_capacity(self.top.len() + 1);
-        for (k, v) in &self.top {
+        for (k, v) in self.top.iter() {
             out.insert(k.clone(), v.clone());
             if k == CONFIG_AFTER {
                 out.insert("config".into(), self.config().clone());
@@ -438,28 +440,21 @@ impl Manifest {
     /// JSON.stringify(manifest) as the parts around its clips: what comes before the first
     /// clip (up to and with `"items":[`) and after the last (from `]`).
     fn json_parts(&self) -> (String, String) {
-        let mut head = String::from("{");
-        let mut tail = String::from("]");
-        let mut first = true;
-        let mut push = |out: &mut String, k: &str, v: &str| {
-            if !std::mem::take(&mut first) {
-                out.push(',');
-            }
-            out.push_str(&serde_json::to_string(k).unwrap());
-            out.push(':');
-            out.push_str(v);
-        };
-        let mut items_written = false;
-        for (k, v) in &self.top {
-            push(if items_written { &mut tail } else { &mut head }, k, &serde_json::to_string(v).unwrap());
-            if k == CONFIG_AFTER {
-                push(&mut head, "config", &self.config.json);
-                push(&mut head, "items", "[");
-                items_written = true;
-            }
-        }
-        tail.push('}');
+        let (mut head, mut clips_at) = (vec![], 0);
+        self.top.json_around(&mut head, &mut |out| {
+            self.config_json(out);
+            out.extend_from_slice(b",\"items\":[");
+            clips_at = out.len();
+            out.push(b']');
+        });
+        let mut head = String::from_utf8(head).expect("JSON is text");
+        let tail = head.split_off(clips_at);
         (head, tail)
+    }
+    /// the config, as it follows CONFIG_AFTER
+    fn config_json(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(b",\"config\":");
+        out.extend_from_slice(self.config.json.as_bytes());
     }
     /// JSON.stringify(manifest)
     pub fn to_json(&self) -> String {
@@ -474,21 +469,9 @@ impl Manifest {
         out.push_str(&tail);
         out
     }
-    /// JSON.stringify(fields())
-    fn fields_json(&self) -> String {
-        let mut out = String::with_capacity(self.config.json.len() + 1024);
-        for (k, v) in &self.top {
-            out.push(if out.is_empty() { '{' } else { ',' });
-            out.push_str(&serde_json::to_string(k).unwrap());
-            out.push(':');
-            out.push_str(&serde_json::to_string(v).unwrap());
-            if k == CONFIG_AFTER {
-                out.push_str(",\"config\":");
-                out.push_str(&self.config.json);
-            }
-        }
-        out.push('}');
-        out
+    /// JSON.stringify(fields()), at the end of `out`
+    fn fields_json(&self, out: &mut Vec<u8>) {
+        self.top.json_around(out, &mut |out| self.config_json(out));
     }
     /// The whole manifest as one value (a copy).
     pub fn to_value(&self) -> Value {
@@ -499,16 +482,15 @@ impl Manifest {
 /// The field of a job its config follows (normalize_top always writes it).
 const CONFIG_AFTER: &str = "revision";
 
-fn items_json<'a>(items: impl Iterator<Item = &'a Arc<Item>>) -> String {
-    let mut s = String::from("[");
+fn items_json<'a>(items: impl Iterator<Item = &'a Arc<Item>>, out: &mut Vec<u8>) {
+    out.push(b'[');
     for (i, it) in items.enumerate() {
         if i > 0 {
-            s.push(',');
+            out.push(b',');
         }
-        s.push_str(&it.json());
+        out.extend_from_slice(it.json().as_bytes());
     }
-    s.push(']');
-    s
+    out.push(b']');
 }
 
 /// A change of a job (store.transition's patch): top-level fields, and the
@@ -606,7 +588,7 @@ pub fn normalize_manifest(value: &Value) -> R<Manifest> {
         }
         Ok((list.iter().map(Item::normalize).collect::<R<Items>>()?, false))
     })?;
-    Ok(Manifest { top, config, items })
+    Ok(Manifest { top: top.into(), config, items })
 }
 
 /// The clips of a merged change (`normalize_parts`).
@@ -635,40 +617,54 @@ impl<'a> Parts<'a> {
 /// normalizeManifest of a merged change: `top` (with no config: the one of the job it changes) with
 /// `items`, where items the store made are trusted (their measured budget is added, not walked). A clip made of new
 /// content is kept in `bodies`.
-fn normalize_parts(top: &Map<String, Value>, parts: Parts, bodies: Option<&Arc<Bodies>>) -> R<Manifest> {
+///
+/// The clips of `Parts::Few` that are changed stay in memory: they are written to the journal as they
+/// are, and kept in `bodies` after that (`begin`).
+///
+/// `same`: the job's own fields, where the change leaves them (but for the revision) and adds no clip:
+/// they are as they were checked, and what is checked of them with the clips (each has an id of its
+/// own, and the active one is there) is as it was.
+fn normalize_parts<F: Fields>(top: &F, same: Option<Top>, parts: Parts, bodies: Option<&Arc<Bodies>>) -> R<Manifest> {
     let count = match &parts {
         Parts::Given(i, _) => i.len(),
         Parts::Few(m, _, add) => m.items.len() + add.len(),
         Parts::Same(m) => m.items.len(),
     };
-    let known = parts.current().filter(|_| !top.contains_key("config")).map(|m| &m.config);
+    let has = |k: &str| top.get(k).is_some();
+    let known = parts.current().filter(|_| !has("config")).map(|m| &m.config);
     // preflightManifest of { ...top, items }
     let mut b = Budget { nodes: 1, string_units: 0, estimated: 0 };
-    let keys = top.len() + usize::from(!top.contains_key("items")) + usize::from(known.is_some());
+    let mut keys = usize::from(!has("items")) + usize::from(known.is_some());
+    top.each(&mut |_, _| keys += 1);
     b.estimated += keys as u64 + 2;
     // a key costs its string, not a node
     let key_cost = |k: &str| -> R<Budget> {
         let mut x = Budget::default();
-        x.walk(&Value::String(k.to_string()), 0)?;
-        x.nodes = 0;
+        x.string(k)?;
         Ok(x)
     };
-    if !top.contains_key("items") {
+    if !has("items") {
         b.add(&key_cost("items")?)?;
     }
     if let Some(c) = known {
         b.add(&key_cost("config")?)?;
         b.add(&c.budget)?;
     }
-    for (k, v) in top {
-        b.add(&key_cost(k)?)?;
-        if k == "items" {
-            continue;
+    let mut counted = Ok(());
+    top.each(&mut |k, v| {
+        if counted.is_ok() {
+            counted = (|| {
+                b.add(&key_cost(k)?)?;
+                if k == "items" {
+                    return Ok(());
+                }
+                let mut x = Budget::default();
+                x.walk(v, 1)?;
+                b.add(&x)
+            })();
         }
-        let mut x = Budget::default();
-        x.walk(v, 1)?;
-        b.add(&x)?;
-    }
+    });
+    counted?;
     if count > normalize::LIMIT_ITEMS {
         return Err(se("INVALID_MANIFEST"));
     }
@@ -702,13 +698,13 @@ fn normalize_parts(top: &Map<String, Value>, parts: Parts, bodies: Option<&Arc<B
         }
         Parts::Same(m) => b.add(m.items.size())?,
     }
-    let (top, config, items) = normalize::normalize_top(top, known, || match parts {
+    let clips = || match parts {
         Parts::Same(m) => Ok((m.items.clone(), true)),
         Parts::Few(m, set, add) => {
             let make = |v: &Value| ItemIn::new(v, bodies);
             let mut items = m.items.clone();
             for (n, v) in set {
-                let item = make(v)?;
+                let item = ItemIn::new(v, None)?;
                 // (a clip keeps its id: they stay all different)
                 if item.id() != items[*n].id() {
                     return Err(se("INVALID_MANIFEST"));
@@ -732,8 +728,12 @@ fn normalize_parts(top: &Map<String, Value>, parts: Parts, bodies: Option<&Arc<B
             let unique = current.is_some_and(|c| c.items.len() == items.len() && c.items.iter().zip(&items).all(|(a, b)| Arc::ptr_eq(a, b) || a.id() == b.id()));
             Ok((items.into(), unique))
         }
-    })?;
-    Ok(Manifest { top, config, items })
+    };
+    if let (Some(top), Some(config)) = (same, known) {
+        return Ok(Manifest { top, config: config.clone(), items: clips()?.0 });
+    }
+    let (top, config, items) = normalize::normalize_top(top, known, clips)?;
+    Ok(Manifest { top: top.into(), config, items })
 }
 
 /// The moves a change makes (`JobState::to`, `ItemState::to`): the job's
@@ -1226,7 +1226,7 @@ impl JobStore {
     ///
     /// The job's folder is looked at (`ensure_job_directory`) before a file is opened in it; a change
     /// written to the journal as it is open, seen to be the one at its name, opens none.
-    fn append_journal(&self, id: &str, sync: &Flushes, paths: &Paths, line: &str, existing: u64, revision: i64) -> R<()> {
+    fn append_journal(&self, id: &str, sync: &Flushes, paths: &Paths, line: &[u8], existing: u64, revision: i64) -> R<()> {
         if existing == 0 {
             self.ensure_job_directory(id)?;
         }
@@ -1249,7 +1249,7 @@ impl JobStore {
             } else {
                 Arc::new(OpenOptions::new().append(true).create_new(true).mode(0o600).open(&paths.journal)?)
             };
-            (&*f).write_all(line.as_bytes())?;
+            (&*f).write_all(line)?;
             if existing == 0 {
                 f.sync_all()?;
                 Self::sync_directory(&paths.directory)?;
@@ -1357,7 +1357,7 @@ impl JobStore {
     fn replay_journal(base: &Manifest, mut journal: impl io::BufRead, bodies: Option<&Arc<Bodies>>) -> R<(Manifest, bool)> {
         let bad = || se("INVALID_MANIFEST");
         let mut torn = false;
-        let mut top = base.top.clone();
+        let mut top = base.top.to_map();
         let mut revision = base.revision();
         let mut items: Vec<ItemIn> = base.items.iter().cloned().map(ItemIn::Trusted).collect();
         let mut replayed = false;
@@ -1429,7 +1429,7 @@ impl JobStore {
         if !replayed {
             return Ok((base.clone(), torn));
         }
-        Ok((normalize_parts(&top, Parts::Given(&items, None), bodies)?, torn))
+        Ok((normalize_parts(&top, None, Parts::Given(&items, None), bodies)?, torn))
     }
 
     fn bounded_read(path: &Path) -> R<(ReadOutcome, Option<Identity>)> {
@@ -1856,7 +1856,7 @@ impl JobStore {
             && m.get("updatedAt").and_then(Value::as_i64).is_some_and(|at| at > 0 && at < before_ms)
             && !next_part
             && !["recovery", "replacementPhase", "activeItemId"].iter().any(|k| set(k))
-            && !owns_any(&m.top)
+            && !owns_any(&m.top.to_map())
             && m.items.iter().all(|i| i.state().is_terminal() && i.state() != ItemState::Failed && i.facts & (OWNED_PATHS | OWNS | CLEANUP_PENDING) == 0)
     }
 
@@ -1961,11 +1961,11 @@ impl JobStore {
     /// The config is in every record, though few change it: a record is all there is of the job's own
     /// fields when it is the last one, and the versions before this one refuse a job without it. Only
     /// its words are written again, not worked out.
-    fn journal_record(current: &Manifest, next: &Manifest, changed: Option<&[usize]>, kept: i64) -> Option<String> {
+    fn journal_record(current: &Manifest, next: &Manifest, changed: Option<&[usize]>, kept: i64) -> Option<Vec<u8>> {
         if next.items.len() < current.items.len() {
             return None;
         }
-        let mut set = String::from("[");
+        let mut set = vec![b'['];
         let mut n = 0;
         for (i, nx) in places(next, changed) {
             let Some(cur) = current.items.get(i) else { break };
@@ -1976,19 +1976,34 @@ impl JobStore {
                 return None;
             }
             if n > 0 {
-                set.push(',');
+                set.push(b',');
             }
             n += 1;
-            set.push_str(&format!("[{},{}]", i, nx.json()));
+            set.push(b'[');
+            put(&mut set, &i);
+            set.push(b',');
+            set.extend_from_slice(nx.json().as_bytes());
+            set.push(b']');
         }
-        set.push(']');
-        let s = if kept < current.revision() { format!("\"s\":{kept},") } else { String::new() };
-        let mut line = format!("{{\"r\":{},{s}\"top\":{},\"set\":{}", next.revision(), next.fields_json(), set);
+        set.push(b']');
+        let mut line = Vec::with_capacity(set.len() + next.config.json.len() + 4096);
+        line.extend_from_slice(b"{\"r\":");
+        put(&mut line, &next.revision());
+        line.push(b',');
+        if kept < current.revision() {
+            line.extend_from_slice(b"\"s\":");
+            put(&mut line, &kept);
+            line.push(b',');
+        }
+        line.extend_from_slice(b"\"top\":");
+        next.fields_json(&mut line);
+        line.extend_from_slice(b",\"set\":");
+        line.extend_from_slice(&set);
         if next.items.len() > current.items.len() {
-            line.push_str(",\"add\":");
-            line.push_str(&items_json(next.items.after(current.items.len())));
+            line.extend_from_slice(b",\"add\":");
+            items_json(next.items.after(current.items.len()), &mut line);
         }
-        line.push_str("}\n");
+        line.extend_from_slice(b"}\n");
         Some(line)
     }
 
@@ -2081,24 +2096,22 @@ impl JobStore {
                 }
             }
             let t = crate::nodes::probe::mark();
-            let mut top = current.top.clone();
-            for (k, v) in &patch.top {
-                top.insert(k.clone(), v.clone());
-            }
-            top.insert("revision".into(), Value::from(current.revision() + 1));
+            let revision = Value::from(current.revision() + 1);
+            let top = Changed { of: &current.top, by: &patch.top, revision: revision.clone() };
             // (the places of the clips changed and added, where they are known)
             let mut changed: Option<Vec<usize>> = Some(vec![]);
             let next = match patch.items {
                 // (their list is not the one last written: every clip counts as the change has it)
                 Some(i) if !matches!(&i, ClipsIn::Few { of, .. } if of.is(&current.items)) => {
                     changed = None;
-                    normalize_parts(&top, Parts::Given(&i.whole(), Some(&current)), self.home(id).as_ref())?
+                    normalize_parts(&top, None, Parts::Given(&i.whole(), Some(&current)), self.home(id).as_ref())?
                 }
                 Some(ClipsIn::Few { set, add, .. }) => {
                     changed = Some(set.iter().map(|(n, _)| *n).chain((0..add.len()).map(|n| current.items.len() + n)).collect());
-                    normalize_parts(&top, Parts::Few(&current, &set, &add), self.home(id).as_ref())?
+                    let same = (patch.top.is_empty() && add.is_empty()).then(|| current.top.at(revision.clone()));
+                    normalize_parts(&top, same, Parts::Few(&current, &set, &add), self.home(id).as_ref())?
                 }
-                _ => normalize_parts(&top, Parts::Same(&current), None)?,
+                _ => normalize_parts(&top, None, Parts::Same(&current), None)?,
             };
             t.add("job file 2b checked");
             let t = crate::nodes::probe::mark();
@@ -2127,6 +2140,12 @@ impl JobStore {
                     }
                 }
             };
+            // (what is written now is read back only when it is asked for)
+            if let (Some(changed), Some(home)) = (changed, self.home(id)) {
+                for n in changed {
+                    next.items[*n].keep_in(&home);
+                }
+            }
             match written {
                 Some(w) if !next.state().is_terminal() => self.remember_written(id, &paths, &next, w),
                 _ => {
@@ -2216,11 +2235,11 @@ impl JobStore {
             }
             let mut current = stored.clone();
             if reinspect {
-                current.top.insert("state".into(), JobState::Replacing.into());
-                current.top.insert("replacementPhase".into(), phase.clone().unwrap().into());
-                current.top.insert("recovery".into(), Value::Null);
+                current.top.insert("state", JobState::Replacing.into());
+                current.top.insert("replacementPhase", phase.clone().unwrap().into());
+                current.top.insert("recovery", Value::Null);
             } else if (state == JobState::Paused && !has_recovery) || (state == JobState::Copying && current.config()["outputMode"] == "replace") {
-                current.top.insert("state".into(), JobState::Encoding.into());
+                current.top.insert("state", JobState::Encoding.into());
             }
             let facts = match inspect(&current) {
                 Ok(f) => f,
@@ -2236,14 +2255,14 @@ impl JobStore {
                 rec.insert("phase".into(), current.get("replacementPhase").cloned().unwrap_or(Value::Null));
             }
             rec.insert("action".into(), Value::from(Self::recovery_action(&current, &facts)));
-            let mut top = stored.top.clone();
+            let mut top = stored.top.to_map();
             top.insert("state".into(), state.to(JobState::Paused)?.into());
             top.insert("revision".into(), Value::from(stored.revision() + 1));
             top.insert("recovery".into(), Value::Object(rec));
             if reinspect {
                 top.insert("replacementPhase".into(), phase.unwrap().into());
             }
-            let recovered = normalize_parts(&top, Parts::Same(&stored), None)?;
+            let recovered = normalize_parts(&top, None, Parts::Same(&stored), None)?;
             let paths = self.ensure_job_directory(id)?;
             self.last_written.lock().unwrap().remove(id);
             self.write_full(id, &paths, &recovered)?;
@@ -2282,7 +2301,7 @@ pub fn summarize(m: &Manifest) -> Value {
     let mut out = m.fields();
     out.insert("items".into(), Value::Array(vec![]));
     let mut owned = Map::new();
-    own_all(&m.top, &mut owned);
+    own_all(&m.top.to_map(), &mut owned);
     let (mut converted, mut skipped, mut failed, mut progress) = (0, 0, 0, 0);
     for item in m.items.iter() {
         // (only a clip that names a file it owns is read back)

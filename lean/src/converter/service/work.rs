@@ -1504,7 +1504,7 @@ impl Service {
         self.update(rt, |s| {
             let finished = merge(&s.item(&id).unwrap_or(Value::Null), &completed);
             let counters = contracts::add_completed_file(s.manifest.get("counters").unwrap_or(&Value::Null), &finished);
-            let items = with_item(&s.manifest, &id, |_| finished.clone());
+            let items = with_clip(&s.manifest, &id, finished);
             Some(Patch::new().state(JobState::Waiting).set("activeItemId", Value::Null).set("ownedPaths", Value::Null).set("ownedArtifacts", Value::Null).set("publicationArtifact", Value::Null).set("counters", counters).clips(items))
         })?;
         Ok(())
@@ -1658,10 +1658,6 @@ impl Service {
             self.video_source(rt, &item, mode).map_err(|e| self.or_source_lost(rt, e, &source_path))?
         };
         hold.copied();
-        // (saved once the next clip may be read)
-        if let Some(a) = expected.as_ref().filter(|_| mode != "staging") {
-            self.item_patch(rt, &id, vec![("expectedSource", Some(authority_value(a)))], vec![])?;
-        }
         drop(place);
         placed.add("clip 2 place held");
         timing.mark("source");
@@ -1846,6 +1842,9 @@ impl Service {
         let front = item.s("camera") == "front";
         // encodes again after an out-of-memory kill (or another SIGKILL): kept here, not an attempt
         let mut killed_retries = 0u32;
+        // (what the original was when it was read here: with the first record of its encode. One copied
+        // to the temp disk has it in the record of the copy)
+        let mut read_now = expected.filter(|_| staged_own.is_none());
         'encode: while !rt.lock().stopped() {
             rt.lock().finishing.remove(&id);
             // a slower decode tier with the same encoder is not a new attempt
@@ -1854,12 +1853,18 @@ impl Service {
             }
             tier_retry = false;
             attempts = attempts.min(MAX_RECORDED_ATTEMPTS);
-            self.item_patch(rt, &id, vec![("attempts", Some(json!(attempts))), ("encoder", Some(json!(selected.codec)))], vec![("state", JobState::Encoding.into()), ("activeItemId", json!(id))])?;
+            let mut begins: Changes = vec![("attempts", Some(json!(attempts))), ("encoder", Some(json!(selected.codec)))];
+            if let Some(a) = read_now.take() {
+                begins.push(("expectedSource", Some(authority_value(a))));
+            }
+            let job = vec![("state", JobState::Encoding.into()), ("activeItemId", json!(id))];
             // its node's row was set to Off while the clip was being read: back to the queue
             if selected.remote && lane.is_some_and(|l| rt.lock().lane_limit(&Some(l.id.clone())) == 0) {
+                self.item_patch(rt, &id, begins, job)?;
                 return Err(service_error("NODE_WITHDRAWN"));
             }
-            let persist = self.persistence(rt, &id, false);
+            // (written with the name of the encode's file, before there is one)
+            let persist = self.persistence_with(rt, &id, false, Some((begins, job)));
             let mut op = self.op(rt, &id, &signal, &persist);
             op.extension = Some(".mp4".into());
             let reserved = self.0.o.staging.reserve_encode_output(&op).map_err(Fail::from)?;
@@ -2023,11 +2028,11 @@ impl Service {
             // good for, whichever nodes they are from)
             let node_id = selected.device.as_ref().map(|d| d.id.clone()).unwrap_or_default();
             let trusted = selected.remote && self.0.o.remote_nodes.as_ref().is_some_and(|n| n.trusted(&node_id));
+            self.item_patch(rt, &id, vec![], vec![("state", JobState::WritingTelemetry.into()), ("activeItemId", json!(id))])?;
             if selected.remote {
                 check = Some(self.take_check_slot(rt, lane, !trusted)?);
                 timing.mark("checkWait");
             }
-            self.item_patch(rt, &id, vec![], vec![("state", JobState::WritingTelemetry.into()), ("activeItemId", json!(id))])?;
             let known = timeline.open();
             if let Err(e) = self.0.o.tools.write_telemetry(&codec, &reserved.path, &known, &signal) {
                 let mut op = self.op(rt, &id, &signal, &persist);
@@ -2388,7 +2393,7 @@ impl Service {
                 }
                 let finished = merge(&was, &completed);
                 let counters = contracts::add_completed_file(s.manifest.get("counters").unwrap_or(&Value::Null), &finished);
-                let items = with_item(&s.manifest, &id, |_| finished.clone());
+                let items = with_clip(&s.manifest, &id, finished);
                 Some(p.set("counters", counters).clips(items))
             }, || {
                 // (the next clip's save may begin: its own records follow this one)
@@ -2427,7 +2432,7 @@ impl Service {
                 }
             }
             let timings = contracts::add_item_timings(s.manifest.get("timings"), &phases);
-            Some(Patch::new().set("timings", timings).clips(with_item(&s.manifest, &id, |it| merge(it, &changes))))
+            Some(Patch::new().set("timings", timings).clips(with_item(&s.manifest, &id, |it| merged(it, &changes))))
         });
         Self::set_ownership(rt, &id, retained);
         let mut fields = vec![

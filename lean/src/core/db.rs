@@ -444,10 +444,14 @@ impl Db {
     /// The stored value; None when there is no row or it is not JSON (db.js get's fallback),
     /// an error when the database could not be read. A stored `null` is Some(Value::Null), as in Node.
     pub fn get(&self, key: &str) -> DbResult<Option<Value>> {
+        Ok(self.get_text(key)?.and_then(|t| parse(&t)))
+    }
+
+    /// The setting as its text is stored (whether it changed can be told without reading it as JSON).
+    pub fn get_text(&self, key: &str) -> DbResult<Option<String>> {
         let c = self.reader();
         let mut s = c.prepare_cached("SELECT value FROM settings WHERE key = ?")?;
-        let text: Option<String> = one(s.query_row([key], |r| r.get(0)))?;
-        Ok(text.and_then(|t| parse(&t)))
+        Ok(one(s.query_row([key], |r| r.get(0)))?)
     }
 
     /// db.get(key, fallback)

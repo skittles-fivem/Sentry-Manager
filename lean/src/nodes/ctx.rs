@@ -35,6 +35,11 @@ pub trait NodesCtx: Send + Sync {
     /// db.get(key) from manager.db's settings (`nodes`, `nodeWorker`); None when unset, an
     /// error when it cannot be read.
     fn setting(&self, key: &str) -> Result<Option<Value>, String>;
+    /// The same as its text is stored: what is read for every clip is only read as JSON again when
+    /// this is another.
+    fn setting_text(&self, key: &str) -> Result<Option<String>, String> {
+        Ok(self.setting(key)?.map(|v| v.to_string()))
+    }
     /// db.set(key, value): an error when it was not kept
     fn set_setting(&self, key: &str, value: &Value) -> Result<(), String>;
     /// logger.scope('audit')
