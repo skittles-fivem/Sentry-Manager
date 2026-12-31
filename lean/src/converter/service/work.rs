@@ -964,7 +964,9 @@ impl Service {
         };
         let mut retired = false;
         let mut standby = self.0.o.backoff_initial_ms.max(1);
-        let r = (|| -> SResult<()> {
+        // (a panic ends this worker alone, and its counts are given back: the run waits for them)
+        let mut panicked = false;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> SResult<()> {
             loop {
                 {
                     let s = rt.lock();
@@ -1064,8 +1066,12 @@ impl Service {
                 r?;
             }
             Ok(())
-        })();
-        if r.is_err() {
+        }))
+        .unwrap_or_else(|_| {
+            panicked = true;
+            Err(service_error("WORKER_PANICKED"))
+        });
+        if r.is_err() && !panicked {
             let mut s = rt.lock();
             s.halted = true;
             s.queue_closed = true;
@@ -1127,6 +1133,13 @@ impl Service {
                     }
                     // (a worker is counted before its thread is kept; failed clips may come back)
                     if s.live_workers == 0 && s.requeueing == 0 {
+                        // (put back just as the last worker had found the queue empty)
+                        if std::mem::take(&mut s.requeued) && !s.queue.is_empty() && !s.stopped() && !s.recovery_required && !s.halted {
+                            drop(s);
+                            self.start_missing_workers(rt);
+                            s = rt.lock();
+                            continue;
+                        }
                         s.consuming = false;
                         break None;
                     }

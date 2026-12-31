@@ -1134,14 +1134,14 @@ impl Bridge {
             "retryFailed" => {
                 let id = job_id(p)?;
                 self.not_during_a_benchmark()?;
+                let ended = self.service.list_summaries()?.iter().any(|j| j["id"] == json!(id) && !ACTIVE_STATES.contains(&j["state"].as_str().unwrap_or("")));
                 let snap = self.answer("retryFailed", &id, &Value::Null, |s, id| s.retry_failed(id))?;
-                let out = snap.sanitized()?;
                 // (a Pause from before the job ended does not count for this run; one of the run
-                // that got its failed clips back stays)
-                if let Some(auto) = self.extras().auto.filter(|_| !out["state"].as_str().is_some_and(|s| s.starts_with("paused"))) {
+                // that only got its failed clips back does)
+                if let Some(auto) = self.extras().auto.filter(|_| ended) {
                     auto.forget_pause(&id);
                 }
-                Ok(out)
+                snap.sanitized()
             }
             "dismissSummary" => self.answer("dismissSummary", &job_id(p)?, &Value::Null, |s, id| s.dismiss_summary(id))?.sanitized(),
             "getCapabilities" => {
@@ -1765,6 +1765,7 @@ mod tests {
         o.timer = false;
         let auto = Auto::new(o);
         let bridge = Bridge::new(service.clone(), Arc::new(Guard(base.clone())), caps);
+        let told = auto.clone();
         bridge.set_extras(Extras { devices: None, auto: Some(auto), benchmark: None });
         let set = |state: &str| service.0.lock().unwrap().1 = vec![("job-1".into(), json!({ "id": "job-1", "state": state, "revision": 1, "updatedAt": 1234, "config": { "sourceRoot": "/manual" }, "items": [] }))];
         set("encoding");
@@ -1775,6 +1776,13 @@ mod tests {
         assert_eq!(bridge.invoke("pause", Some(json!({ "jobId": "job-1" })), None)["value"]["pause"], why);
         assert_eq!(bridge.invoke("getCurrent", None, None)["value"]["pause"], why);
         assert_eq!(bridge.invoke("getAuto", None, None)["value"]["status"]["paused"], json!({ "job-1": { "why": "owner", "since": 1234, "sourceRoot": "/manual", "automatic": false } }));
+        // Retry failed while the clips in hand still end leaves the owner's Pause; of a job that had
+        // ended it does not
+        for (state, kept) in [("encoding", true), ("paused", true), ("completed", false)] {
+            set(state);
+            assert_eq!(bridge.invoke("retryFailed", Some(json!({ "jobId": "job-1" })), None)["ok"], true);
+            assert_eq!(told.is_owner_paused("job-1"), kept, "{state}");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

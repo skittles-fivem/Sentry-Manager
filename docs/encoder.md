@@ -184,8 +184,9 @@ the vehicles, with *Remove*.
   even if the page was left open while the server restarted.
 
 *Retry failed* works at any time. While the conversion still runs, or is
-paused, the failed clips go to the front of its queue; a clip whose worker is
-just finishing with it stays failed until the next press. An original that is
+paused, the failed clips go to the front of its queue (a paused one stays
+paused); a clip whose worker is just finishing with it stays failed until the
+next press. An original that is
 cut off, damaged or has a frame timing that cannot be carried over is not a
 failure: when originals are replaced it is left as it is and listed under
 Skipped with the reason.

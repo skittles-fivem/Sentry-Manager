@@ -941,7 +941,7 @@ impl Auto {
         }
     }
 
-    fn is_owner_paused(&self, id: &str) -> bool {
+    pub(super) fn is_owner_paused(&self, id: &str) -> bool {
         self.lock().owner_paused.iter().any(|x| x == id)
     }
 

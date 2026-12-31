@@ -1581,3 +1581,55 @@ fn broken_originals(network: &str) {
     assert!(!owned(&job) && !job["items"].as_array().unwrap().iter().any(owned), "no record of a file that is gone");
     fs::remove_dir_all(&base).unwrap();
 }
+
+/// Retry failed after a restart: of a job that goes on by itself, and of one the owner had paused.
+#[test]
+fn failed_clips_are_retried_in_a_job_taken_up_after_a_restart() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    for paused in [false, true] {
+        let base = make_base("retry-restart", 4);
+        let first = base.join("footage").join(EVENT).join(clip_name(0));
+        let good = fs::read(&first).unwrap();
+        // (written just now, so it may still be on its way: a failure)
+        fs::write(&first, &good[..good.len() / 2]).unwrap();
+        let probe = holding_probe(&base);
+        let c = open(&base, "ffmpeg", &probe, None);
+        c.start().unwrap();
+        let id = c.service.start(&config(&base, "replace", "direct", 1)).unwrap();
+        assert!(until(|| base.join("reached").exists(), 60_000));
+        if paused {
+            c.service.pause(&id).unwrap();
+            fs::write(base.join("released"), b"").unwrap();
+            assert!(until(|| c.service.get(&id).unwrap()["state"] == "paused", 60_000));
+        }
+        c.shutdown();
+        assert_eq!(c.service.get(&id).unwrap()["items"][0]["state"], "failed");
+        for f in ["reached", "released"] {
+            let _ = fs::remove_file(base.join(f));
+        }
+        fs::write(&first, &good).unwrap();
+        let c = open(&base, "ffmpeg", &probe, None);
+        c.start().unwrap();
+        if paused {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        } else {
+            assert!(until(|| base.join("reached").exists(), 60_000), "it goes on");
+        }
+        let job = c.service.retry_failed(&id).unwrap();
+        assert_eq!(job["items"][0]["state"], "queued");
+        fs::write(base.join("released"), b"").unwrap();
+        if paused {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(c.service.get(&id).unwrap()["state"], "paused", "it waits for the Resume");
+            c.service.resume(&id).unwrap();
+        }
+        let job = c.service.when_idle(&id).unwrap();
+        assert_eq!(job["state"], "completed");
+        assert_eq!(job["items"].as_array().unwrap().iter().filter(|i| i["state"] == "completed").count(), 4, "{}", job["items"]);
+        c.shutdown();
+        fs::remove_dir_all(&base).unwrap();
+    }
+}

@@ -785,6 +785,8 @@ pub struct RtState {
     pub consuming: bool,
     /// failed clips are being put back in the queue: the run does not end meanwhile
     pub requeueing: usize,
+    /// ... and were, since the run last looked whether its workers left any of them
+    pub requeued: bool,
     /// a node's clips being checked here, per node (takeCheckSlot)
     pub node_checks: HashMap<String, usize>,
     /// clips whose encode has ended and that are checked or saved (live progress finishing)
@@ -856,6 +858,7 @@ impl Runtime {
                 default_lane: None,
                 consuming: false,
                 requeueing: 0,
+                requeued: false,
                 node_checks: HashMap::new(),
                 finishing: Default::default(),
                 memory_waits: 0,
@@ -1752,8 +1755,19 @@ impl Service {
                 rt.cv.notify_all();
                 return r.map(|()| Snap::of(&rt.manifest()));
             }
-            // (it may have ended just now)
+            // (it may have ended just now: a runtime that is spent is not run again)
+            let rt = self.live_runtime(id)?;
             let m = rt.manifest();
+            // at rest, as after a restart: its clips wait for the Resume with the others
+            if matches!(m.state(), JobState::Paused | JobState::PausedNetwork) {
+                // (as a Resume would refuse it: a clip was left half done)
+                let recovery = m.get("recovery").filter(|r| super::jobstore::normalize::truthy(r));
+                if recovery.is_some_and(|r| m.str("activeItemId").is_some() || r["action"] == "manual-intervention") {
+                    return Err(service_error("RECOVERY_REQUIRED"));
+                }
+                self.requeue_failed(&rt)?;
+                return Ok(Snap::of(&rt.manifest()));
+            }
             if !matches!(m.state(), JobState::Completed | JobState::Failed) {
                 return Err(service_error("JOB_NOT_RETRYABLE"));
             }
@@ -1803,7 +1817,9 @@ impl Service {
             if !s.running {
                 return Ok(false);
             }
-            if s.stopped() || s.recovery_required || s.run_kind == Some("recovery") || Instant::now() >= until {
+            // (a job that goes on after a restart runs within its recovery until it ends)
+            let recovering = s.run_kind == Some("recovery") && !s.consuming;
+            if s.stopped() || s.recovery_required || recovering || Instant::now() >= until {
                 return Err(service_error("JOB_ACTIVE"));
             }
             if s.consuming {
@@ -1862,6 +1878,7 @@ impl Service {
             for item in failed.iter().rev().filter(|i| again.contains(i.id())) {
                 s.queue.push_front(item.id().to_string());
             }
+            s.requeued = true;
         }
         rt.cv.notify_all();
         // (the workers without a clip left have ended)

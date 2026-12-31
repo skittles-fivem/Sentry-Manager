@@ -1316,3 +1316,34 @@ fn failed_clips_go_back_into_the_queue_of_a_running_job() {
         assert_eq!(job["items"].as_array().unwrap().len(), clips);
     }
 }
+
+/// Retry failed just as the job ends: whichever comes first, no clip is left behind in the queue.
+#[test]
+fn a_retry_as_the_last_worker_leaves_loses_no_clip() {
+    for i in 0..12u64 {
+        let outcome: Outcome = Arc::new(|src: &str, n: usize| (src.contains(&clip_name(0)) && n == 0).then_some(("decode-failed", 10)));
+        let h = Harness::new(HarnessOptions { clips: 2, hold: false, verify_ok: true, outcome: Some(outcome), ..Default::default() });
+        let id = h.service().start(&h.config(json!({ "concurrency": 1 }))).unwrap();
+        let states = || h.service().get(&id).unwrap()["items"].as_array().unwrap().iter().map(|i| i["state"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let end = Instant::now() + Duration::from_secs(20);
+        while states() != ["failed", "completed"] && Instant::now() < end {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_micros(i * 150));
+        h.service().retry_failed(&id).unwrap();
+        h.service().when_idle(&id).unwrap();
+        assert_eq!(states(), ["completed", "completed"], "round {i}");
+    }
+}
+
+/// A worker that panics ends its job as failed, as before: the run does not wait for it for ever.
+#[test]
+fn a_worker_that_panics_does_not_leave_the_job_running() {
+    let outcome: Outcome = Arc::new(|src: &str, _| if src.contains(&clip_name(0)) { panic!("a test's panic") } else { None });
+    let h = Harness::new(HarnessOptions { clips: 3, hold: false, verify_ok: true, outcome: Some(outcome), ..Default::default() });
+    let id = h.service().start(&h.config(json!({ "concurrency": 2 }))).unwrap();
+    assert!(until(|| h.service().get(&id).unwrap()["state"] == "failed"), "{}", h.service().get(&id).unwrap()["state"]);
+    h.service().when_idle(&id).unwrap();
+    let job = h.service().get(&id).unwrap();
+    assert_eq!(job["items"].as_array().unwrap().iter().filter(|i| i["state"] == "completed").count(), 2);
+}
