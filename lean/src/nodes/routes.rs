@@ -1,5 +1,5 @@
 //! The Helper servers routes of server/index.js (`/api/nodes*`, 12 routes)
-//! and the node-token routes (`/node/v1/*`, 7), answer for answer. Core
+//! and the node-token routes (`/node/v1/*`, 8), answer for answer. Core
 //! checks `access` before calling `NodesApi::handle` (admin, signed in); the
 //! 🔑 routes also need the password confirmed lately, which `handle` checks
 //! from `Caller::confirmed`, as Node's requireConfirmed does in the handler.
@@ -23,7 +23,7 @@ pub enum Access {
     AdminConfirmed,
 }
 
-pub const ROUTES: [(&str, &str, Access); 19] = [
+pub const ROUTES: [(&str, &str, Access); 20] = [
     ("GET", "/api/nodes", Access::Admin),
     ("POST", "/api/nodes", Access::AdminConfirmed),
     ("DELETE", "/api/nodes/:id", Access::Admin),
@@ -37,6 +37,8 @@ pub const ROUTES: [(&str, &str, Access); 19] = [
     ("DELETE", "/api/nodes/worker/pair", Access::Admin),
     ("POST", "/api/nodes/worker/pair", Access::AdminConfirmed),
     ("GET", "/node/v1/info", Access::NodeToken),
+    // (new: a main asks how all of its clips here are doing at once)
+    ("GET", "/node/v1/jobs", Access::NodeToken),
     ("POST", "/node/v1/jobs", Access::NodeToken),
     ("DELETE", "/node/v1/jobs/:id", Access::NodeToken),
     ("GET", "/node/v1/jobs/:id", Access::NodeToken),

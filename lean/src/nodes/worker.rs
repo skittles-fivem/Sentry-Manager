@@ -188,6 +188,18 @@ struct JobData {
     reserved: u64,
 }
 
+impl JobData {
+    /// What its main is told of it.
+    fn told(&self) -> Value {
+        let mut v = json!({ "id": self.id, "state": self.state, "outTimeUs": self.out_time_us, "fps": self.fps.map(super::jnum), "speed": self.speed.map(super::jnum),
+            "encoder": self.encoder, "error": self.error, "outputBytes": self.output_bytes.filter(|b| *b > 0) });
+        if let Some(why) = self.why.as_ref().filter(|_| self.state == "failed") {
+            v["why"] = json!(why);
+        }
+        v
+    }
+}
+
 struct Job {
     stopped: AtomicBool,
     d: Mutex<JobData>,
@@ -797,7 +809,8 @@ impl NodeWorker {
                 let d = j.d.lock().unwrap();
                 (d.state, d.ended_at, d.seen_at, d.input_bytes)
             };
-            if (state == "done" || state == "failed") && now - ended > DONE_TTL_MS {
+            // (one its main still asks for, waiting for its turn to bring it back, stays)
+            if (state == "done" || state == "failed") && now - ended.max(seen) > DONE_TTL_MS {
                 self.stop_job(&j);
             } else if (state == "encoding" || state == "queued") && now - seen > ORPHAN_MS {
                 self.stop_job(&j);
@@ -1735,6 +1748,9 @@ impl NodeWorker {
         if p == "/node/v1/info" && m == "GET" {
             return Ok(WorkerReply::json(200, &self.info(r.header("x-node-untested") == Some("1"))?));
         }
+        if p == "/node/v1/jobs" && m == "GET" {
+            return Ok(self.jobs_asked_for(r.header(super::follow::JOBS_HEADER).unwrap_or(""), &main_id, now));
+        }
         if p == "/node/v1/jobs" && m == "POST" {
             return Ok(self.receive(r, &main_id, &main_name));
         }
@@ -1786,13 +1802,7 @@ impl NodeWorker {
         };
         job.d.lock().unwrap().seen_at = now;
         if !output && m == "GET" {
-            let d = job.d.lock().unwrap();
-            let mut v = json!({ "id": d.id, "state": d.state, "outTimeUs": d.out_time_us, "fps": d.fps.map(super::jnum), "speed": d.speed.map(super::jnum),
-                "encoder": d.encoder, "error": d.error, "outputBytes": d.output_bytes.filter(|b| *b > 0) });
-            if let Some(why) = d.why.as_ref().filter(|_| d.state == "failed") {
-                v["why"] = json!(why);
-            }
-            return Ok(WorkerReply::json(200, &v));
+            return Ok(WorkerReply::json(200, &job.d.lock().unwrap().told()));
         }
         if !output && m == "DELETE" {
             self.stop_job(&job);
@@ -1813,6 +1823,29 @@ impl NodeWorker {
             });
         }
         Ok(WorkerReply::error(405, "Not allowed."))
+    }
+
+    /// GET /node/v1/jobs: how the clips its main names are doing, all in one answer. One left out is
+    /// not here (any more). Only those named count as asked for: a clip its main forgot is not kept.
+    fn jobs_asked_for(&self, ids: &str, main_id: &str, now: i64) -> WorkerReply {
+        let jobs: Vec<Arc<Job>> = {
+            let st = self.0.state.lock().unwrap();
+            ids.split(',').take(super::follow::JOBS_ANSWERED).filter_map(|id| st.jobs.get(id.trim()).cloned()).collect()
+        };
+        let list: Vec<Value> = jobs.iter().filter_map(|j| {
+            let mut d = j.d.lock().unwrap();
+            if d.main_id != main_id {
+                return None;
+            }
+            d.seen_at = now;
+            Some(d.told())
+        }).collect();
+        WorkerReply::json(200, &json!({ "jobs": list }))
+    }
+
+    #[cfg(test)]
+    pub fn sweep_now(&self) {
+        self.sweep();
     }
 
     /// The jobs held now (for tests).

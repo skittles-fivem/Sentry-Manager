@@ -28,7 +28,8 @@ pub trait RemoteNodes: Send + Sync {
     /// A trusted node's encodes skip the picture check (any lane of it).
     fn trusted(&self, device: &str) -> bool;
     /// A node's rows under Encoder > Parallel conversions: a number for a whole
-    /// node, { lane: 0..8 } for its devices, one request per node.
+    /// node, { lane: 0..8 } for its devices, one request per node. A node that is off is told
+    /// when it is back.
     fn set_slots(&self, device: &str, slots: &Value) -> Result<(), NodeError>;
     /// { 'node:<id>': [the TeslaCam folder of each vehicle on its list] }
     /// (vehicles.studioRoot; a vehicle without one is left out).
@@ -49,7 +50,7 @@ impl RemoteNodes for Nodes {
         Nodes::trusted(self, device)
     }
     fn set_slots(&self, device: &str, slots: &Value) -> Result<(), NodeError> {
-        Nodes::set_slots(self, device, slots).map(|_| ())
+        Nodes::set_job_slots(self, device, slots)
     }
     fn priorities(&self) -> IndexMap<String, Vec<String>> {
         let vehicles = self.ctx().vehicles();
