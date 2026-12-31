@@ -87,7 +87,7 @@ fn left_as_it_is(result: &str) -> Fail {
 }
 
 impl Service {
-    // ---- the save slot and the lead
+    // ---- the clips in hand and the lead (whose turn it is to be saved: turns.rs)
 
     pub fn begin_item(rt: &Runtime, item: &Value) {
         let id = item["id"].as_str().unwrap_or("").to_string();
@@ -112,36 +112,9 @@ impl Service {
         s.finishing.remove(id);
         s.ownerships.remove(id);
         s.children.remove(id);
-        if s.commit_holder.as_deref() == Some(id) {
-            s.commit_holder = None;
-        }
+        s.saves.leave(id);
         if s.lead_item_id.as_deref() == Some(id) {
             s.lead_item_id = s.in_flight.first().cloned();
-        }
-        drop(s);
-        rt.cv.notify_all();
-    }
-
-    fn acquire_commit(&self, rt: &Runtime, id: &str) -> SResult<()> {
-        let mut s = rt.lock();
-        let mut waited = false;
-        while s.commit_holder.as_ref().is_some_and(|h| h != id) {
-            waited = true;
-            s = rt.cv.wait(s).unwrap_or_else(|p| p.into_inner());
-        }
-        if (s.recovery_required && s.recovery_item_id.as_deref() != Some(id)) || (waited && (s.cancel_requested || s.stop_requested)) {
-            drop(s);
-            rt.cv.notify_all();
-            return Err(service_error("CANCELLED"));
-        }
-        s.commit_holder = Some(id.to_string());
-        Ok(())
-    }
-
-    fn release_commit(rt: &Runtime, id: &str) {
-        let mut s = rt.lock();
-        if s.commit_holder.as_deref() == Some(id) {
-            s.commit_holder = None;
         }
         drop(s);
         rt.cv.notify_all();
@@ -2213,10 +2186,10 @@ impl Service {
                 }
                 self.0.o.staging.swap_replacement(&op).map_err(Fail::from)
             } else {
-                self.update(rt, |s| {
+                self.update_for(rt, Some(&id), |s| {
                     let e = s.item(&id).unwrap_or(Value::Null);
                     Some(Patch::new().state(JobState::Copying).set("activeItemId", json!(id)).set("ownedPaths", e.get("ownedPaths").cloned().unwrap_or(json!({}))).set("ownedArtifacts", e.get("ownedArtifacts").cloned().unwrap_or(json!({}))).set("publicationArtifact", e.get("publicationArtifact").cloned().unwrap_or(Value::Null)))
-                })?;
+                }, || {})?;
                 self.prepare_destination(&config, destination)?;
                 self.0.o.staging.commit_publication(&op).map_err(Fail::from)
             }
@@ -2292,7 +2265,7 @@ impl Service {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(100 * attempt));
             }
-            let recorded = self.update_and(rt, |s| {
+            let recorded = self.update_for(rt, Some(&id), |s| {
                 let p = Patch::new().state(JobState::Waiting).set("activeItemId", Value::Null).set("ownedPaths", Value::Null).set("ownedArtifacts", Value::Null).set("publicationArtifact", Value::Null).set("replacementPhase", Value::Null);
                 let was = s.item(&id).unwrap_or(Value::Null);
                 if item_state(&was) == ItemState::Completed {
@@ -2457,7 +2430,7 @@ impl Service {
     /// finalize(runtime)
     pub fn finalize(&self, rt: &Arc<Runtime>) -> SResult<()> {
         {
-            let _chain = rt.persist.lock().unwrap_or_else(|p| p.into_inner());
+            let _chain = rt.persist.take(false);
         }
         let m = rt.manifest();
         let (recovery_required, cancel, stop, stop_while_paused, stop_item, stop_phase) = {
@@ -2594,7 +2567,7 @@ impl Service {
         self.mutate(|| {
             let Ok(rt) = self.ensure_runtime(id) else { return };
             {
-                let _chain = rt.persist.lock().unwrap_or_else(|p| p.into_inner());
+                let _chain = rt.persist.take(false);
                 match self.0.o.store.transition(id, Patch::new().set("moreAfter", Value::Null)) {
                     Ok(next) => rt.lock().manifest = next,
                     Err(e) => super::super::say::warn(format!("[CONVERTER] Job {id} still names its next part: {e}")),

@@ -16,6 +16,7 @@ pub mod feed;
 pub mod lanes;
 mod recover;
 pub mod tools;
+pub mod turns;
 mod work;
 #[cfg(test)]
 mod tests;
@@ -795,7 +796,8 @@ pub struct RtState {
     pub ownerships: HashMap<String, Own>,
     pub in_flight: Vec<String>,
     pub lead_item_id: Option<String>,
-    pub commit_holder: Option<String>,
+    /// whose turn it is to be saved, and who waits for it
+    pub saves: turns::SaveLine,
     pub running: bool,
     pub run_kind: Option<&'static str>,
     /// the step a stop interrupted (the job's state, or the one its pause recorded)
@@ -846,7 +848,8 @@ pub struct RtState {
 pub struct Runtime {
     pub st: Mutex<RtState>,
     pub cv: Condvar,
-    pub persist: Mutex<()>,
+    /// the changes of the job file, one at a time
+    pub persist: turns::Turns,
     pub abort: Mutex<Arc<AtomicBool>>,
 }
 
@@ -876,7 +879,7 @@ impl Runtime {
                 ownerships: HashMap::new(),
                 in_flight: vec![],
                 lead_item_id: None,
-                commit_holder: None,
+                saves: Default::default(),
                 running: false,
                 run_kind: None,
                 stop_phase: None,
@@ -906,7 +909,7 @@ impl Runtime {
                 resumed_in_recovery: false,
             }),
             cv: Condvar::new(),
-            persist: Mutex::new(()),
+            persist: Default::default(),
             abort: Mutex::new(Arc::new(AtomicBool::new(false))),
         })
     }
@@ -924,6 +927,7 @@ impl Runtime {
     }
     pub fn do_abort(&self) {
         self.signal().store(true, Ordering::SeqCst);
+        self.lock().saves.look_again();
         self.cv.notify_all();
     }
 }
@@ -934,7 +938,7 @@ impl RtState {
         if self.recovery_required {
             return self.recovery_item_id.as_deref() == Some(item);
         }
-        if let Some(h) = &self.commit_holder {
+        if let Some(h) = &self.saves.holder {
             return h == item;
         }
         if self.in_flight.len() <= 1 {
@@ -943,7 +947,7 @@ impl RtState {
         self.lead_item_id.as_deref() == Some(item)
     }
     pub fn lead_item_id(&self) -> Option<String> {
-        self.commit_holder.clone().or_else(|| self.lead_item_id.clone())
+        self.saves.holder.clone().or_else(|| self.lead_item_id.clone())
     }
     /// Whether this clip's encode sends the live speed: the lead's, or any while the lead is
     /// not encoding (it is checked, verified or saved).
@@ -1175,14 +1179,16 @@ impl Service {
     /// update(runtime, buildPatch): one job-file write at a time per job. It answers once the change is
     /// on the disk; the changes other clips make meanwhile go there with the same flush.
     pub fn update(&self, rt: &Arc<Runtime>, build: impl FnOnce(&RtState) -> Option<Patch>) -> SResult<Manifest> {
-        self.update_and(rt, build, || {})
+        self.update_for(rt, None, build, || {})
     }
 
-    /// update; `written` is called once the change is made and before the wait for the disk: what
+    /// update, for a clip: before the changes that wait when it is the one being saved. `written` is
+    /// called once the change is made and before the wait for the disk: what
     /// another clip writes from then on is on the disk only with this change.
-    pub fn update_and(&self, rt: &Arc<Runtime>, build: impl FnOnce(&RtState) -> Option<Patch>, written: impl FnOnce()) -> SResult<Manifest> {
+    pub fn update_for(&self, rt: &Arc<Runtime>, item_id: Option<&str>, build: impl FnOnce(&RtState) -> Option<Patch>, written: impl FnOnce()) -> SResult<Manifest> {
+        let first = item_id.is_some_and(|id| rt.lock().saves.is(id));
         let t = mark();
-        let chain = rt.persist.lock().unwrap_or_else(|p| p.into_inner());
+        let chain = rt.persist.take(first);
         t.add("job file 1 wait for its turn");
         let held = mark();
         let (patch, previous) = {
@@ -1236,7 +1242,7 @@ impl Service {
 
     /// itemPatch(runtime, itemId, changes, jobChanges)
     pub fn item_patch(&self, rt: &Arc<Runtime>, item_id: &str, changes: Changes, job: Vec<(&'static str, Value)>) -> SResult<Manifest> {
-        self.update(rt, |s| {
+        self.update_for(rt, Some(item_id), |s| {
             let lead = s.is_lead(item_id);
             if !lead && changes.is_empty() {
                 return None;
@@ -1248,7 +1254,7 @@ impl Service {
                 }
             }
             Some(p.clips(with_item(&s.manifest, item_id, |it| merge(it, &changes))))
-        })
+        }, || {})
     }
 
     /// transactionPersistence(runtime, itemId, { scope }) as the staging area's persist callback
@@ -1261,7 +1267,7 @@ impl Service {
             let phase = snapshot.get("phase").and_then(Value::as_str).and_then(ReplacementPhase::known);
             let combined: Arc<Mutex<Option<Own>>> = Arc::new(Mutex::new(None));
             let c2 = combined.clone();
-            me.update(&rt, |s| {
+            me.update_for(&rt, Some(&item_id), |s| {
                 let item = s.manifest.item(&item_id).map(|i| i.value());
                 let base = match &item {
                     Some(i) => ownership_of(i),
@@ -1291,7 +1297,7 @@ impl Service {
                     p = p.set("replacementPhase", ph.clone().into()).state(JobState::Replacing).set("activeItemId", json!(item_id));
                 }
                 Some(p.set("ownedPaths", Value::Object(comb.paths.clone())).set("ownedArtifacts", Value::Object(comb.arts.clone())).set("publicationArtifact", comb.publication.clone().unwrap_or(Value::Null)).clips(items))
-            })
+            }, || {})
             .map_err(|e| e.to_string())?;
             if let Some(c) = combined.lock().unwrap().take() {
                 rt.lock().ownerships.insert(item_id.clone(), c);

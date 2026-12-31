@@ -134,7 +134,7 @@ impl Service {
     /// leave its recovery as it is), and the job's state.
     fn recovery_revision(&self, rt: &Runtime, id: &str) -> Result<Option<(i64, JobState)>, CError> {
         // (no save between the file and its count)
-        let _chain = rt.persist.lock().unwrap_or_else(|p| p.into_inner());
+        let _chain = rt.persist.take(false);
         let Some(m) = self.0.o.store.load(id)? else { return Ok(None) };
         let saves = rt.lock().config_saves;
         Ok(Some((m.revision() - saves, m.state())))
