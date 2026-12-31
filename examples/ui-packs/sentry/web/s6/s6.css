@@ -2563,8 +2563,8 @@ input.toggle-switch:focus-visible {
 }
 .node-head {
   display: grid;
-  grid-template-columns: minmax(140px, 1fr) auto minmax(200px, 2fr) auto;
-  gap: 12px 24px;
+  grid-template-columns: minmax(135px, 1fr) max-content minmax(0, 1.6fr) minmax(0, max-content);
+  gap: 12px 16px;
   align-items: start;
 }
 .node-name {
@@ -2575,8 +2575,11 @@ input.toggle-switch:focus-visible {
   display: inline-block;
   margin-bottom: 4px;
 }
-.node-clips {
+.node-head .chip {
   white-space: nowrap;
+}
+.node-clips {
+  max-width: 8em;
 }
 .node-actions {
   grid-column: 1 / -1;
