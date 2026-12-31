@@ -60,6 +60,7 @@ pub fn message_of(code: &str) -> &'static str {
         "REPLACEMENT_SPACE_UNAVAILABLE" => "Free space on the original volume could not be checked safely.",
         "FINAL_VALIDATION_FAILED" => "The replaced file did not pass final validation.",
         "ROLLBACK_FAILED" => "Automatic replacement rollback could not be completed.",
+        BACKUP_UNPROVEN => "The kept original cannot be read, or is not the file recorded; it is kept, and so is the converted copy.",
         "TRANSACTION_STATE_PERSIST_FAILED" => "The file transaction phase could not be persisted.",
         "OWNED_CLEANUP_FAILED" => "An owned artifact could not be cleaned up safely.",
         "UNSAFE_OWNED_PATH" => "An owned artifact path failed its safety check.",
@@ -90,7 +91,7 @@ pub struct TxError {
     pub cleanup_pending: Option<Vec<String>>,
     pub valid_final: Option<Box<Saved>>,
     pub rolled_back: Option<(Paths, Artifacts)>,
-    /// UNSAFE_OWNED_PATH and SOURCE_CHANGED only: which check refused and
+    /// UNSAFE_OWNED_PATH, SOURCE_CHANGED and BACKUP_UNPROVEN only: which check refused and
     /// the values that did not match ("check: field observed != recorded;
     /// ..."). No file contents, no secrets; the code and message stay as
     /// they are.
@@ -138,6 +139,18 @@ fn check_detail(check: &str, detail: &str) -> String {
 /// service logs it once, with the clip's name.
 pub fn source_changed(check: &str, detail: impl AsRef<str>) -> TxError {
     TxError { detail: Some(check_detail(check, detail.as_ref())), ..TxError::new("SOURCE_CHANGED") }
+}
+
+/// The converted copy has the clip's name, and the original beside it (its BACKUP- name) cannot be
+/// read or is not the file recorded: neither is touched.
+pub const BACKUP_UNPROVEN: &str = "BACKUP_UNPROVEN";
+
+/// BACKUP_UNPROVEN for the original at `backup`, by what reading it said, with its log line.
+fn backup_unproven(backup: &str, why: &TxError) -> TxError {
+    let name = Path::new(backup).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let d = check_detail(&name, why.detail.as_deref().unwrap_or(&why.code));
+    super::say::warn_each("backup-unproven", format!("[CONVERTER] An original kept beside its converted copy cannot be read, or is not the file recorded ({d}). Nothing is lost: the copy stays at the clip's name and the original beside it"));
+    TxError { detail: Some(d), ..TxError::new(BACKUP_UNPROVEN) }
 }
 
 /// txe(code), with the refusal's detail when the code is UNSAFE_OWNED_PATH
@@ -1035,7 +1048,8 @@ impl Tx {
                 return Err(refuse(code, CHECK, target, "realpath differs from path (linked folder)"));
             }
             let mut f = File::open(target)?;
-            super::fs_hook::event("read-open", Path::new(target));
+            #[allow(unused_variables)]
+            let unreadable = super::fs_hook::event("read-open", Path::new(target)).is_some();
             let before = f.metadata()?;
             if !before.is_file() {
                 return Err(refuse(code, CHECK, target, "fstat: not a regular file"));
@@ -1043,6 +1057,10 @@ impl Tx {
             // (the proof reads what the file system holds, not this machine's cached pages of
             // what was written: a cifs or NFS client would otherwise answer from its own cache)
             drop_cached_pages(&f);
+            #[cfg(test)]
+            if unreadable {
+                return Err(io::Error::from_raw_os_error(libc::EIO).into());
+            }
             let (n, sha) = self.hash_open(&mut f, cancel)?;
             let after = f.metadata()?;
             if !same_identity(&before, &after) || Some(n) != size || Some(before.size()) != size || Some(after.size()) != size || Some(sha.as_str()) != sha256 {
@@ -1546,6 +1564,39 @@ impl Tx {
         Ok(())
     }
 
+    /// The proven backup (`e`) over the copy at the original's name, in one rename: the name is never
+    /// empty. Where that is refused, the copy steps aside to its own TEMP- name first, and has the
+    /// original's name again when the original cannot take it.
+    fn put_back_over(&self, backup: &str, source: &str, candidate: &str, e: &Expected, copy: &Meta) -> R<()> {
+        let (dev, ino) = (copy.device.as_deref().unwrap_or(""), copy.inode.as_deref().unwrap_or(""));
+        match owned::replace_known(Path::new(backup), Path::new(source), e, dev, ino, e.mtime_ns.is_some()) {
+            Ok(r) if r.replaced && !r.ownership_mismatch => {}
+            Ok(r) => return Err(unsafe_path("put-back", backup, &r.reason)),
+            // (done, and only its answer was lost)
+            Err(_) if lstat_or_none(source)?.is_some_and(|st| st.dev().to_string() == e.device && st.ino().to_string() == e.inode) && lstat_or_none(backup)?.is_none() => {}
+            Err(_) => {
+                // (some clients take the old file from the name themselves, and may have got no further)
+                let aside = match lstat_or_none(source)? {
+                    Some(st) if matches_stat(Some(copy), &st) => {
+                        owned::move_noreplace(Path::new(source), Path::new(candidate))?;
+                        true
+                    }
+                    Some(_) => return Err(txe("ROLLBACK_FAILED")),
+                    None => false,
+                };
+                if let Err(err) = self.promote_no_replace(backup, source, "ROLLBACK_FAILED", Some(e), true, e.mtime_ns.is_some()) {
+                    if aside {
+                        let _ = owned::move_noreplace(Path::new(candidate), Path::new(source));
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        sync_directory(&dirname(source))?;
+        self.forget_owned(source);
+        Ok(())
+    }
+
     /// dropBackupAlias: the backup name still a second link of the original at its own name goes.
     fn drop_backup_alias(&self, source: &str, backup: &str) -> R<bool> {
         let (a, b) = (lstat_or_none(source)?, lstat_or_none(backup)?);
@@ -1715,6 +1766,22 @@ impl Tx {
             }
         }
         Ok(out)
+    }
+
+    /// Whether the original a finished replace kept is still there under a removal's quarantine name
+    /// (true when its folder cannot be listed).
+    pub fn original_in_quarantine(&self, paths: &Paths, arts: &Artifacts) -> bool {
+        paths.get("replacementBackup").is_some_and(|b| self.find_quarantined(b, arts.get("replacementBackup")).map_or(true, |left| !left.is_empty()))
+    }
+
+    /// The file that holds the original of an interrupted replace: its backup name, a removal's
+    /// quarantine name, or its own name (`source`).
+    pub fn original_of(&self, source: &str, paths: &Paths, arts: &Artifacts) -> R<String> {
+        let Some(backup) = paths.get("replacementBackup") else { return Ok(source.into()) };
+        if lstat_or_none(backup)?.is_some() {
+            return Ok(backup.clone());
+        }
+        Ok(self.find_quarantined(backup, arts.get("replacementBackup"))?.into_iter().next().unwrap_or_else(|| source.into()))
     }
 
     /// removeQuarantined: a removal stopped between its quarantine rename and the unlink.

@@ -28,6 +28,8 @@ const PAUSED_WHY = {
 function pausedWhy(pause) {
   if (!Object.hasOwn(PAUSED_WHY, pause?.why)) return '';
   const words = PAUSED_WHY[pause.why];
+  // (what its Resume could not put right)
+  if (pause.why === 'interrupted' && codeWords(pause.code)) return `${codeWords(pause.code)}. Press Resume to try again, or set the job aside: both files then stay, until a later conversion can read the original, finds the converted clip good and moves the original to the Recycle Bin (never that of a protected clip)`;
   if (pause.why !== 'resume-failed' || !pause.code) return words;
   return words.replace('go on.', `go on (${codeWords(pause.code) || resultText(pause.code).toLowerCase()}).`);
 }

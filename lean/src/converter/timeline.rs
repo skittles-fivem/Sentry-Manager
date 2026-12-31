@@ -45,6 +45,9 @@ pub struct Timeline {
     pub events: Vec<Event>,
     pub lead_in: LeadIn,
     pub undecodable: Undecodable,
+    /// the file has more than its video track (sound, text): the encode takes the pictures alone,
+    /// and Tesla's own files have nothing else
+    pub other_tracks: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -263,11 +266,21 @@ pub fn sample_offsets(buf: &[u8]) -> CResult<(Vec<u64>, usize)> {
 /// `extract`; `skipped`: the samples FFmpeg's decoder was seen not to show, for a clip whose
 /// zero-length frames the model is not sure of (it is asked only then).
 pub fn extract_seen(buf: &[u8], skipped: Option<&[usize]>) -> CResult<Timeline> {
-    let tree = mp4w::parse(buf)?;
-    let (track, _) = mp4w::select_video_track(&tree)?;
-    let samples = mp4w::build_sample_index(&tree, track)?;
-    let timescale = mp4w::track_timescale(&tree, track, |c, m| terr(c, m))?;
-    let (ls, avcc) = read_avc_config(&tree, track)?;
+    let tree = mp4w::parse_boxes(buf)?;
+    let other_tracks = mp4w::tracks_with_unique_ids(&tree)?.len() > 1;
+    // (what such a file cannot be converted for is most likely what wrote the other track)
+    timeline_of(buf, &tree, skipped).map(|t| Timeline { other_tracks, ..t }).map_err(|e| if other_tracks && e.code == "UNSUPPORTED_CONTAINER" { terr(OTHER_TRACKS, e.message) } else { e })
+}
+
+/// A file with another track beside its video, made in a way the timeline cannot be read of.
+pub const OTHER_TRACKS: &str = "EXTRA_TRACK";
+
+fn timeline_of(buf: &[u8], tree: &Tree, skipped: Option<&[usize]>) -> CResult<Timeline> {
+    mp4w::validate_edit_lists(tree)?;
+    let (track, _) = mp4w::select_video_track(tree)?;
+    let samples = mp4w::build_sample_index(tree, track)?;
+    let timescale = mp4w::track_timescale(tree, track, |c, m| terr(c, m))?;
+    let (ls, avcc) = read_avc_config(tree, track)?;
     let mut frames = FrameNumScanner::new(avcc);
     let mut out = Vec::with_capacity(samples.len());
     let mut events = Vec::new();
@@ -289,12 +302,12 @@ pub fn extract_seen(buf: &[u8], skipped: Option<&[usize]>) -> CResult<Timeline> 
         }
         out.push(TimelineSample { sample_index: s.index, pts_us: pts, duration_us: dur, has_telemetry: !seis.is_empty(), sei_nals: seis });
     }
-    let lead = lead_in::describe(&tree, track, &samples, timescale);
+    let lead = lead_in::describe(tree, track, &samples, timescale);
     let mut undecodable = frames.describe(&samples, timescale, &lead);
     if let Some(skipped) = skipped.filter(|_| undecodable.reason.as_deref() == Some("frame-num")) {
         undecodable = frames.describe_seen(&samples, timescale, &lead, skipped);
     }
-    Ok(Timeline { timescale, length_size: ls, samples: out, events, lead_in: lead, undecodable })
+    Ok(Timeline { timescale, length_size: ls, samples: out, events, lead_in: lead, undecodable, other_tracks: false })
 }
 
 /// An output sample for mapping: its time and (when known) duration, in µs.
@@ -472,6 +485,28 @@ mod tests {
             events,
             lead_in: LeadIn { frames: Some(0), hold: 0, sync_sample_index: Some(0), reason: None, timescale: None, duration_ticks: None },
             undecodable: Undecodable { frames: Some(0), samples: vec![], reason: None, timescale: None, duration_ticks: None, zero_length: vec![], seen_skipped: None },
+            other_tracks: false,
+        }
+    }
+    #[test]
+    fn a_track_beside_the_video_is_seen() {
+        let dir = super::super::testutil::tempdir().unwrap();
+        for (name, sound) in [("plain", false), ("sound", true)] {
+            let file = dir.path().join(format!("{name}.mp4"));
+            let mut args = vec!["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=12:duration=0.5"];
+            if sound {
+                args.extend(["-f", "lavfi", "-i", "sine=duration=0.5", "-c:a", "aac"]);
+            }
+            args.extend(["-c:v", "libx264", "-bf", "0", "-pix_fmt", "yuv420p", "-use_editlist", "0"]);
+            let r = std::process::Command::new("ffmpeg").args(&args).arg(&file).output().unwrap();
+            assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+            assert_eq!(extract(&std::fs::read(&file).unwrap()).unwrap().other_tracks, sound, "{name}");
+            // (sound that starts before the pictures, as ffmpeg writes it by default: said to be that)
+            if sound {
+                let made = std::process::Command::new("ffmpeg").args(["-v", "error", "-y", "-i"]).arg(&file).args(["-f", "lavfi", "-i", "sine=duration=0.5", "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac"]).arg(dir.path().join("edit.mp4")).status().unwrap();
+                assert!(made.success());
+                assert_eq!(extract(&std::fs::read(dir.path().join("edit.mp4")).unwrap()).unwrap_err().code, OTHER_TRACKS);
+            }
         }
     }
     fn outs(n: usize) -> Vec<OutputSample> {

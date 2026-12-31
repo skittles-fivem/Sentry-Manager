@@ -167,6 +167,20 @@ test('every failure code has plain words, the same in every interface, and no co
   assert.match(shared.errorWords(undefined), /^Something went wrong/);
 });
 
+test('every result of a clip that is left as it is has its own words in every interface', async () => {
+  const fs = require('node:fs');
+  const studio = await load();
+  const shared = await loadShared();
+  const service = fs.readFileSync(path.join(__dirname, '../lean/src/converter/service/mod.rs'), 'utf8');
+  const results = [...service.matchAll(/^pub const \w+_RESULT: &str = "([a-z-]+)"/gm)].map((m) => m[1]);
+  assert.ok(results.includes('protected') && results.includes('extra-track'), results.join());
+  for (const code of results) assert.notEqual(shared.resultText(code), code.replace(/-/g, ' '), code);
+  assert.match(shared.resultText('protected'), /protected in Footage/);
+  assert.match(shared.resultText('extra-track'), /sound/);
+  for (const code of ['protected', 'extra-track', 'protection-unreadable']) assert.ok(studio.codeWords(code), code);
+  assert.match(shared.errorWords('PROTECTION_UNREADABLE'), /^The server could not read which recordings are protected/);
+});
+
 test('the clips tables of the other interfaces show a failed clip\'s reason', () => {
   const fs = require('node:fs');
   for (const page of ['flux/web/flux', 'horizon/web/hz', 'aurora/web/aurora', 'daylight/web/dl']) {

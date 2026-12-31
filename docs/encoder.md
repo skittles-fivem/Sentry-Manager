@@ -193,6 +193,43 @@ cut off, damaged or has a frame timing that cannot be carried over is not a
 failure: when originals are replaced it is left as it is and listed under
 Skipped with the reason.
 
+**Protected recordings are never replaced.** When originals are replaced, the
+clips of a recording protected in Footage (by hand or by a star) are left as
+recorded and listed under Skipped as protected. This is looked at when the
+clips are found, before each encode, and once more right before the converted
+clip takes its original's place, so protecting a recording while the job runs
+is enough: at most the clip being saved at that moment is already converted.
+If the server cannot read what is protected, it replaces nothing: the clips
+fail with that reason (*Retry failed* runs them again), and automatic
+conversion starts nothing until it can. An automatic conversion never starts
+for protected clips alone, and does not list the ones it finds; once a
+recording is no longer protected, the next one converts it. A save cut short
+by a stop puts the original back if the clip was protected meanwhile. After a
+restart, until the first scan has finished, the server goes by the footage it
+knew before. A new clip in the folder of a protected drive, up to a day before
+or after it, counts as protected until the next scan shows which drive it
+belongs to. A separate destination converts protected clips too, as it never
+touches an original.
+
+**An original is put back only once it is proven.** The server first reads the
+kept original in full, then gives it the clip's name in one step in place of
+the converted copy. When it cannot be read, or is not the file that was
+recorded, nothing is removed: the converted copy stays at the clip's name, the
+original stays beside it as `BACKUP-<name>`, and the job is paused and says so.
+*Resume* tries again. Setting the job aside leaves both files as they are for
+now: the next job that replaces originals in that folder looks at the pair
+again, and moves an original it can read to the Recycle Bin once the converted
+copy has passed the full check. The original of a protected clip, or of one with
+sound, stays beside its copy, and so does one of which that cannot be read.
+
+**Clips with sound keep their original.** The converted file holds the video
+and its driving data, nothing else. Tesla's own clips have no other track. A
+clip that has one (sound added by another program, for example) is left as it
+is when originals are replaced, and is listed under Skipped with the reason,
+before anything is encoded. With a separate destination it is converted
+without the sound, or fails when the sound's timing cannot be read; the
+original stays either way.
+
 Two frames at one time, as a car's computer writes them when it stalls for a
 moment, are converted: one of them is left out, and every other shown frame
 keeps its time. Where frames were lost around them too, the server decodes the

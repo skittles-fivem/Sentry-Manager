@@ -34,6 +34,8 @@ const RECENT_MS: f64 = 2.0 * 3_600_000.0;
 const READ_ONLY_RESULT: &str = "source-read-only";
 /// a clip's failure when its folder had no room for the replacement beside the original
 const NO_ROOM_RESULT: &str = "insufficient-replacement-space";
+/// ... and when which clips are protected could not be read (service::PROTECTION_UNREADABLE)
+const UNREAD_PROTECTION_RESULT: &str = "protection-unreadable";
 /// The index's marker for clips given up that may convert after all. 2: a folder without room no
 /// longer counts as a failure (1: nor does one that cannot be written)
 const REFUSALS: i64 = 2;
@@ -347,6 +349,8 @@ pub struct AutoOptions {
     /// true while the cheapest electricity rate is in force, None without a plan
     pub is_cheap_now: Option<Arc<dyn Fn(i64) -> Option<bool> + Send + Sync>>,
     pub hold_discovered: Option<Arc<dyn Fn(&Value, &Value) -> bool + Send + Sync>>,
+    /// the clips the owner protected: not converted in place, and no job starts for them alone
+    pub protection: Option<super::service::Protection>,
     /// the devices automatic jobs are given; Err: could not be listed
     pub devices: Option<Arc<dyn Fn() -> Result<Vec<Value>, String> + Send + Sync>>,
     /// which vehicles each helper server takes first ({ 'node:<id>': [sourceRoot] })
@@ -402,6 +406,7 @@ impl AutoOptions {
             on_change: None,
             is_cheap_now: None,
             hold_discovered: None,
+            protection: None,
             devices: None,
             node_priorities: None,
             read_only: None,
@@ -735,6 +740,14 @@ impl Auto {
         let mut new_files = 0;
         let mut held = 0;
         let in_place = config["outputMode"] == "replace";
+        // (not known which are protected: no job starts, and the next check asks again)
+        let protected = match self.o.protection.as_ref().filter(|_| in_place) {
+            Some(read) => Some(read(config, None).map_err(|e| {
+                super::say::warn_each("protection-unread", format!("[CONVERTER] Which clips are protected could not be read, so automatic conversion starts nothing: {e}"));
+                super::service::PROTECTION_UNREADABLE.to_string()
+            })?),
+            None => None,
+        };
         let own_scan = self.o.light_checks && !put_aside;
         // (taken: after a check that fails, the next looks at every file)
         let last = if own_scan { self.checked.lock().unwrap_or_else(|p| p.into_inner()).remove(&key) } else { None };
@@ -778,6 +791,10 @@ impl Auto {
                 if let Some(ix) = self.lock().indexes.get_mut(&key) {
                     Self::remember(ix, d["relativePath"].as_str().unwrap_or(""), d["sourceBytes"].clone(), d["mtimeMs"].clone());
                 }
+                return true;
+            }
+            // (left as it is, and not remembered: it is a new clip once it is not protected any more)
+            if protected.as_ref().is_some_and(|p| p(&d)) {
                 return true;
             }
             if put_aside {
@@ -850,8 +867,9 @@ impl Auto {
                 None
             };
             let refused = state == "failed" && item["failure"]["code"] == READ_ONLY_RESULT && Self::folder_refuses(item);
-            // (a folder that was full is no fault of the clip: the next check tries it again)
-            if state == "failed" && item["failure"]["code"] == NO_ROOM_RESULT {
+            // (a folder that was full is no fault of the clip: the next check tries it again. So it does
+            // when it was not known whether the clip is protected, and once a protected one is not)
+            if (state == "failed" && [NO_ROOM_RESULT, UNREAD_PROTECTION_RESULT].iter().any(|c| item["failure"]["code"] == *c)) || (state == "skipped" && code == super::service::PROTECTED_RESULT) {
                 continue;
             }
             let mut s = self.lock();
@@ -1016,7 +1034,7 @@ impl Auto {
     /// Why a job is at rest, for the pages: { why, since, code }, None when it is not or that is
     /// not known now. `job`: its snapshot or summary. why: "owner", "window" (the hours),
     /// "off-peak", "devices" (none available), "vehicle" (another vehicle has them), "benchmark",
-    /// "resume-failed" (with its code; tried again), "interrupted" (a save: needs Resume),
+    /// "resume-failed" (with its code; tried again), "interrupted" (a save: needs Resume; with its code when the original could not be put back),
     /// "recovering" (an interruption being put right), "share" (away), "auto-off" (its vehicle's
     /// automatic conversion is), "unknown" (the record of the pauses was damaged).
     pub fn pause_reason(&self, job: &Value) -> Option<Value> {
@@ -1077,6 +1095,10 @@ impl Auto {
         }
         if why == "resume-failed" {
             out["code"] = json!(failed);
+        }
+        // (a clip whose original could not be proven, so it was not put back over the copy)
+        if why == "interrupted" && job["activeItemId"].as_str().is_some_and(|clip| super::service::backup_unproven(id, clip)) {
+            out["code"] = json!(super::staging::BACKUP_UNPROVEN);
         }
         Some(out)
     }

@@ -1072,6 +1072,43 @@ pub fn vehicle_root_or_unknown(list: Vec<Vehicle>, p: &Path, healthy: impl Fn(&V
     Err(list.into_iter().enumerate().filter(|(i, _)| unknown.contains(i)).map(|(_, v)| v).collect())
 }
 
+/// The vehicles whose footage a folder can have (vehicles_at).
+pub enum At {
+    /// it is this vehicle's folder or one below it; with the root it matched (vehicle_root_in_quick)
+    In(Vehicle, PathBuf),
+    /// these vehicles' folders are below it, each as it is named and by its real path; often none
+    Above(Vec<(Vehicle, PathBuf)>),
+}
+
+/// The vehicle the folder `p` is in, or those with their folder in it, found as vehicle_in_quick
+/// does. Err, with the vehicles named: one that may have to do with it is not known to, as its share
+/// has not answered yet. A share is always mounted at its place in `footage_root`, so one whose place
+/// is elsewhere is not waited for.
+pub fn vehicles_at(list: Vec<Vehicle>, p: &Path, footage_root: &Path, healthy: impl Fn(&Vehicle) -> bool) -> Result<At, String> {
+    let abs = super::safe_fs::resolve(p);
+    match vehicle_root_or_unknown(list.clone(), p, &healthy) {
+        Ok(Some((v, root))) => return Ok(At::In(v, root)),
+        Ok(None) => {}
+        Err(unknown) => {
+            let meets = |root: &Path| is_inside(&abs, root) || is_inside(root, &abs);
+            let mounts = real_root(footage_root, true);
+            let elsewhere = |v: &Vehicle| v.is_smb() && !meets(&v.root) && mounts.as_ref().is_some_and(|real| real.as_ref().is_none_or(|r| !meets(&r.join(&v.id))));
+            let may: Vec<&str> = unknown.iter().filter(|v| !elsewhere(v)).map(|v| v.name.as_str()).collect();
+            if !may.is_empty() {
+                return Err(format!("the real folder of vehicle {} is not known yet: its share has not answered", may.join(", ")));
+            }
+        }
+    }
+    let mut below = Vec::new();
+    for v in list {
+        let real = real_root(&v.root, healthy(&v)).flatten().filter(|r| *r != v.root);
+        for root in [Some(v.root.clone()), real].into_iter().flatten().filter(|r| is_inside(r, &abs)) {
+            below.push((v.clone(), root));
+        }
+    }
+    Ok(At::Above(below))
+}
+
 /// index.js describeSource (audit lines)
 pub fn describe_source(src: &Value) -> String {
     let s = |k: &str| src.get(k).map(js::string).unwrap_or_else(|| "undefined".into());
@@ -1207,6 +1244,37 @@ mod tests {
         assert!(vehicle_in_quick(list(), &dir.join("elsewhere"), all).unwrap().is_none());
         // and it is not asked again while it is not healthy: its last answer stands
         assert_eq!(vehicle_in_quick(list(), &van, &healthy).unwrap().unwrap().id, "van");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_share_that_is_away_stops_only_a_folder_it_can_hold() {
+        let dir = std::env::temp_dir().join(format!("lean-vehicles-at-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("mnt/footage/nas")).unwrap();
+        std::fs::create_dir_all(dir.join("archive/old")).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        // (the footage folder is a link: a job's folder is a real path)
+        std::os::unix::fs::symlink(dir.join("mnt/footage"), dir.join("footage")).unwrap();
+        let footage = dir.join("footage");
+        let nas = || of_raw(&json!({ "id": "nas", "name": "Old NAS", "source": { "type": "smb", "share": "//nas/cam" } }), &footage).unwrap();
+        let away = |v: &Vehicle| v.id != "nas";
+        let at = |list: Vec<Vehicle>, p: &str| vehicles_at(list, &dir.join(p), &footage, away);
+        assert!(matches!(at(vec![nas()], "archive"), Ok(At::Above(l)) if l.is_empty()), "it is mounted elsewhere");
+        for p in ["footage/nas/TeslaCam", "footage"] {
+            assert!(!matches!(at(vec![nas()], p), Ok(At::Above(l)) if l.is_empty()), "{p}");
+        }
+        for p in ["mnt/footage/nas/TeslaCam", "mnt/footage", "mnt"] {
+            assert!(at(vec![nas()], p).is_err_and(|e| e.contains("Old NAS")), "{p}");
+        }
+        // the folder of another vehicle beside it, and one above that
+        let old = || folder_vehicle("old", "Old", "UTC", dir.join("archive/old"));
+        assert!(matches!(at(vec![nas(), old()], "archive/old/TeslaCam"), Ok(At::In(v, _)) if v.id == "old"));
+        assert!(matches!(at(vec![nas(), old()], "archive"), Ok(At::Above(l)) if l.len() == 1 && l[0].0.id == "old"));
+        // a folder vehicle may be a link to anywhere: only its own answer tells
+        let link = || folder_vehicle("nas", "Link", "UTC", dir.join("footage/link"));
+        assert!(at(vec![link()], "archive").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -52,6 +52,7 @@ fn rest_words(why: &str, code: Option<&str>) -> String {
         "vehicle" => "another vehicle comes first on its devices".into(),
         "benchmark" => "a benchmark runs".into(),
         "resume-failed" => format!("it could not be resumed ({}); it is tried again", code.unwrap_or("OPERATION_FAILED")),
+        "interrupted" if code == Some(super::staging::BACKUP_UNPROVEN) => "the original of a clip cannot be read back, or has changed; it is kept as BACKUP-… beside the converted clip. It needs Resume (tried again) or Discard (both files stay until a later job that replaces originals can check them; if the copy is good and the clip not protected, the original then goes to the Recycle Bin)".into(),
         "interrupted" => "it was stopped while a clip was being saved, and needs Resume".into(),
         "recovering" => "it was interrupted and is not put right yet".into(),
         "share" => "the vehicle's share does not answer".into(),

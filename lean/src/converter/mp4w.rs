@@ -169,15 +169,23 @@ fn parse_range(buf: &[u8], nodes: &mut Vec<BoxNode>, start: u64, end: u64, paren
 
 /// parseMp4(buffer)
 pub fn parse(buf: &[u8]) -> CResult<Tree<'_>> {
+    let tree = parse_boxes(buf)?;
+    validate_edit_lists(&tree)?;
+    Ok(tree)
+}
+
+/// Every track's edit list is one the converter can work with (`parse` refuses the file otherwise).
+pub fn validate_edit_lists(tree: &Tree) -> CResult<()> {
+    tree.find(ROOT, b"trak").into_iter().try_for_each(|t| validate_simple_edit_list(tree, t))
+}
+
+/// `parse` without a look at the edit lists.
+pub fn parse_boxes(buf: &[u8]) -> CResult<Tree<'_>> {
     let len = buf.len() as u64;
     let mut nodes = vec![BoxNode { typ: *b"root", start: 0, size: len, header: 0, content: 0, end: len, parent: None, children: vec![] }];
     let kids = parse_range(buf, &mut nodes, 0, len, ROOT)?;
     nodes[ROOT].children = kids;
-    let tree = Tree { buf, nodes };
-    for t in tree.find(ROOT, b"trak") {
-        validate_simple_edit_list(&tree, t)?;
-    }
-    Ok(tree)
+    Ok(Tree { buf, nodes })
 }
 
 fn validate_simple_edit_list(tree: &Tree, track: usize) -> CResult<()> {

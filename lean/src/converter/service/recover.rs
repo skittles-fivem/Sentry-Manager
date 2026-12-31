@@ -122,7 +122,8 @@ impl Service {
                 rests.recovered(id, None);
                 if let Some(r) = m.get("recovery").filter(|r| truthy(r)) {
                     let why = if r["action"] == "manual-intervention" { "interrupted" } else { "recovering" };
-                    rests.stays(id, m.config(), &json!({ "why": why, "since": m.get("updatedAt") }));
+                    let code = m.str("activeItemId").is_some_and(|clip| super::backup_unproven(id, clip)).then_some(staging::BACKUP_UNPROVEN);
+                    rests.stays(id, m.config(), &json!({ "why": why, "since": m.get("updatedAt"), "code": code }));
                 }
             }
             None => rests.recovered(id, Some("restart")),
@@ -378,6 +379,16 @@ impl Service {
         Ok(())
     }
 
+    /// Whether the original of an interrupted save (wherever it is now) has a track beside its video,
+    /// which its copy does not have (Service::convert leaves such a clip as it is). One that cannot be
+    /// read as a clip that is converted may have.
+    fn has_more_than_pictures(&self, rt: &Runtime, source: &str, own: &Own) -> bool {
+        match self.0.o.staging.original_of(source, &own.paths_typed(), &own.arts_typed()) {
+            Ok(original) => self.0.o.tools.read_timeline(&original, &rt.signal()).map_or(true, |t| t.other_tracks),
+            Err(_) => true,
+        }
+    }
+
     /// performRecovery(runtime, id, inspect, recovered)
     pub fn perform_recovery(&self, rt: &Arc<Runtime>, id: &str, recovered: Manifest) -> SResult<()> {
         let mut recovered = recovered;
@@ -581,14 +592,20 @@ impl Service {
             }
             let rec_phase = rec.get("phase").and_then(Value::as_str).map(ReplacementPhase::parse).or_else(|| recovered.replacement_phase());
             self.update(rt, |_| Some(Patch::new().state(JobState::Replacing).set("activeItemId", json!(item_id)).set("replacementPhase", rec_phase.clone().map(Value::from).unwrap_or(Value::Null)).set("recovery", Value::Null)))?;
-            let park = |phase: Option<ReplacementPhase>| -> SResult<()> {
+            // `unproven`: the original kept beside the converted copy cannot be read, or is not the file
+            // recorded (the clip says so)
+            let park_as = |phase: Option<ReplacementPhase>, unproven: bool| -> SResult<()> {
                 let rp = rec.get("phase").and_then(Value::as_str).map(ReplacementPhase::parse);
+                super::set_backup_unproven(id, &item_id, unproven);
+                let result = if unproven { super::BACKUP_UNPROVEN_RESULT } else { "recovery-required" };
                 self.update(rt, |s| {
                     let ph = phase.clone().or_else(|| s.manifest.replacement_phase()).or(rp.clone());
-                    Some(Patch::new().state(JobState::Paused).set("activeItemId", json!(item_id)).set("replacementPhase", ph.clone().map(Value::from).unwrap_or(Value::Null)).set("recovery", json!({ "fromState": JobState::Replacing, "phase": ph, "action": "manual-intervention" })))
+                    let items = with_item(&s.manifest, &item_id, |i| merge(i, &vec![("resultCode", Some(json!(result)))]));
+                    Some(Patch::new().state(JobState::Paused).set("activeItemId", json!(item_id)).set("replacementPhase", ph.clone().map(Value::from).unwrap_or(Value::Null)).set("recovery", json!({ "fromState": JobState::Replacing, "phase": ph, "action": "manual-intervention" })).items(items))
                 })?;
                 Ok(())
             };
+            let park = |phase: Option<ReplacementPhase>| park_as(phase, false);
             let mut action = action;
             let Some(publication_v) = publication.clone() else {
                 let phase = rec_phase.clone();
@@ -619,7 +636,28 @@ impl Service {
             let mut result: Option<staging::Recovered> = None;
             let mut outcome: Option<&str> = None;
             let mut step = 0;
+            // protected since the save began, or with sound or another track the copy does not have (a
+            // save an older version began), or not known: its original stays, or comes back to its
+            // name, and the clip waits again (its next turn asks once more). Asked once, before the
+            // first step that would do without the original.
+            let mut kept: Option<bool> = None;
             while step < 6 && outcome.is_none() {
+                let copy_recorded = own.arts.contains_key("replacementCandidate") && own.paths.contains_key("replacementCandidate");
+                let instead = match action.as_str() {
+                    "backup-original" => Some("restart-replacement"),
+                    "promote-candidate" => Some("restore-backup"),
+                    // (the copy has the original's name: put back only while the copy's record is
+                    // there, which tells it from any other file)
+                    "delete-backup" if copy_recorded => Some("restore-backup"),
+                    // (the stop came in the middle of the original's removal: it is still there)
+                    "finish-replacement" if copy_recorded && self.0.o.staging.original_in_quarantine(&own.paths_typed(), &own.arts_typed()) => Some("restore-backup"),
+                    _ => None,
+                };
+                if let Some(instead) = instead {
+                    if *kept.get_or_insert_with(|| self.protected_now(rt, &item).unwrap_or(true) || self.has_more_than_pictures(rt, item["sourcePath"].as_str().unwrap_or(""), &own)) {
+                        action = instead.into();
+                    }
+                }
                 if action == "manual-intervention" {
                     outcome = Some("park");
                     break;
@@ -641,7 +679,7 @@ impl Service {
                             step += 1;
                             continue;
                         }
-                        let _ = park(None);
+                        let _ = park_as(None, e.code == staging::BACKUP_UNPROVEN);
                         return Err(Fail::from(e));
                     }
                 };

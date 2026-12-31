@@ -363,6 +363,42 @@ fn listed_below(files: &crate::scanner::FileList, root: &std::path::Path, source
     Some(files.iter().filter_map(|f| Some(crate::converter::scanner::ListedFile { rel: f.rel.as_str().strip_prefix(below.as_str())?.to_string(), size: f.size, mtime_ms: f.mtime_ms })).collect())
 }
 
+/// The clips protected in Footage among those of a job's folder (service::Protection): a vehicle's
+/// folder or one below it, or one with vehicles' folders in it, each asked about its own. A folder
+/// with no vehicle's footage has none.
+fn protected_clips(app: &crate::app::App, config: &Value, only: Option<&Value>) -> Result<crate::converter::service::ProtectedClips, String> {
+    use crate::footage::{protection::protected, vehicles::At};
+    fn rel(clip: &Value) -> &str {
+        clip["relativePath"].as_str().unwrap_or("")
+    }
+    let source = &crate::footage::safe_fs::resolve(std::path::Path::new(config["sourceRoot"].as_str().unwrap_or("")));
+    let below = |p: &std::path::Path, root: &std::path::Path| p.strip_prefix(root).map(|b| b.to_string_lossy().into_owned()).map_err(|e| e.to_string());
+    let vehicles = &app.vehicles;
+    let list = vehicles.try_list().map_err(|e| e.to_string())?;
+    match crate::footage::vehicles::vehicles_at(list, source, vehicles.footage_root(), |v| vehicles.share(&v.id).is_none_or(|s| s.is_healthy()))? {
+        At::In(vehicle, root) => {
+            let below = below(source, &root)?;
+            let rel_of = move |clip: &Value| if below.is_empty() { rel(clip).to_string() } else { format!("{below}/{}", rel(clip)) };
+            let protected = protected(app, &vehicle, only.map(&rel_of).as_deref())?;
+            Ok(Arc::new(move |clip: &Value| protected.holds(&rel_of(clip))))
+        }
+        At::Above(inside) => {
+            let mut each = Vec::new();
+            for (vehicle, root) in inside {
+                let front = format!("{}/", below(&root, source)?);
+                let own = only.map(|clip| rel(clip).strip_prefix(front.as_str()));
+                // (asked about a clip that is not this vehicle's)
+                if own == Some(None) {
+                    continue;
+                }
+                let protected = protected(app, &vehicle, own.flatten())?;
+                each.push((front, protected));
+            }
+            Ok(Arc::new(move |clip: &Value| each.iter().any(|(front, protected)| rel(clip).strip_prefix(front.as_str()).is_some_and(|own| protected.holds(own)))))
+        }
+    }
+}
+
 /// The Recycle Bin, for an original a replace left beside its converted copy
 /// (converter/leftovers.rs case c, footage/bin.rs adopt_original).
 struct OriginalsBin {
@@ -748,6 +784,7 @@ fn paused_words(why: &str, code: Option<&str>) -> String {
         "vehicle" => "Another vehicle comes first on its devices. Choose other devices for this one in the Encoder tab, or wait.".into(),
         "benchmark" => "A speed test is running. It goes on once that has ended.".into(),
         "resume-failed" => format!("It could not be resumed ({}). It is tried again by itself; check the server's free space and the vehicle's share.", code.unwrap_or("OPERATION_FAILED")),
+        "interrupted" if code == Some(crate::converter::staging::BACKUP_UNPROVEN) => "The original of a clip cannot be read back, or has changed. It is kept as BACKUP-… beside the converted clip. Press Resume in the Encoder tab to try again, or set the job aside: both files then stay, until a later conversion can read the original, finds the converted clip good and moves the original to the Recycle Bin (never that of a protected clip).".into(),
         "interrupted" => "It was stopped while a clip was being saved. Press Resume in the Encoder tab.".into(),
         "recovering" => "It was interrupted and has not been put right yet. Press Resume in the Encoder tab.".into(),
         "share" => "The vehicle's share does not answer. Check that it is on and connected; the conversion then goes on by itself.".into(),
@@ -1082,6 +1119,9 @@ pub fn spawn(srv: &Arc<Server>) {
                     };
                     listed_below(&files, &v.root, std::path::Path::new(source))
                 }));
+                // the recordings protected in Footage: their originals are never replaced
+                let w = Arc::downgrade(&s);
+                o.protection = Some(Arc::new(move |config: &Value, only: Option<&Value>| protected_clips(w.upgrade().ok_or("the server is stopping")?.app(), config, only)));
                 // a helper server being benchmarked: no automatic conversion starts or resumes meanwhile
                 let w = Arc::downgrade(&s);
                 o.node_benchmark = Some(Arc::new(move || w.upgrade().is_some_and(|srv| srv.nodes().is_some_and(|n| n.bench.busy()))));
@@ -1331,6 +1371,198 @@ mod replaced_tests {
 #[cfg(test)]
 mod event_queue_tests {
     use super::*;
+
+    #[test]
+    fn a_jobs_protected_clips_are_those_footage_shows_protected() {
+        use crate::footage::bin::set_protected;
+        let f = crate::footage::testing::on_core("conv-protect");
+        let car = std::fs::canonicalize(f.dir.join("footage/car")).unwrap();
+        let ev = "TeslaCam/SentryClips/2026-11-08_13-20-00";
+        let (front, back) = (format!("{ev}/2026-11-08_13-15-37-front.mp4"), format!("{ev}/2026-11-08_13-15-37-back.mp4"));
+        // two minutes of one drive, and one of another
+        let recent = |t: &str| format!("TeslaCam/RecentClips/2026-11-08_{t}-front.mp4");
+        for rel in [&front, &back, &recent("08-00-00"), &recent("08-01-00"), &recent("12-00-00")] {
+            std::fs::create_dir_all(car.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(car.join(rel), b"clip").unwrap();
+        }
+        let holds = |root: &std::path::Path, rels: &[&str]| -> Vec<bool> {
+            let config = json!({ "sourceRoot": root, "outputMode": "replace" });
+            let all = protected_clips(&f.app, &config, None).unwrap();
+            rels.iter()
+                .map(|rel| {
+                    let clip = json!({ "relativePath": rel });
+                    let one = protected_clips(&f.app, &config, Some(&clip)).unwrap()(&clip);
+                    assert_eq!(all(&clip), one, "{rel}: asked about alone it is the same");
+                    one
+                })
+                .collect()
+        };
+        let later = format!("{ev}/2026-11-08_13-16-37-front.mp4");
+        let every = [front.clone(), back.clone(), later, recent("08-00-00"), recent("08-01-00"), recent("12-00-00")];
+        let every = every.each_ref().map(String::as_str);
+        assert_eq!(holds(&car, &every), [false; 6]);
+        // one file of each is protected, and the footage was never scanned: not known what else is
+        set_protected(&f.app, "car", &[front.clone(), recent("08-00-00")], true).unwrap();
+        let unknown = |root: &std::path::Path| protected_clips(&f.app, &json!({ "sourceRoot": root, "outputMode": "replace" }), None).err();
+        assert!(unknown(&car).is_some_and(|e| e.contains("Car") && e.contains("not scanned yet")));
+        f.app.scan_now("car", false).unwrap();
+        // with the scan, each recording as a whole
+        assert_eq!(holds(&car, &every), [true, true, true, true, true, false]);
+        // a job of a folder below the vehicle's
+        assert_eq!(holds(&car.join("TeslaCam"), &[front.strip_prefix("TeslaCam/").unwrap(), recent("12-00-00").strip_prefix("TeslaCam/").unwrap()]), [true, false]);
+        // a folder of no vehicle has none
+        assert_eq!(holds(&f.dir.join("elsewhere"), &[&front]), [false]);
+        // released: at once for the file, and the recording with it
+        set_protected(&f.app, "car", &[front.clone(), recent("08-00-00")], false).unwrap();
+        f.app.rebuild("car", None);
+        assert_eq!(holds(&car, &every), [false; 6]);
+        // the vehicle's folder set a level down: known once it is scanned
+        set_protected(&f.app, "car", &[front.clone()], true).unwrap();
+        f.app.vehicles.update("car", &json!({ "source": { "type": "path", "path": car.join("TeslaCam") } })).unwrap();
+        assert!(unknown(&car.join("TeslaCam")).is_some());
+        answers(&f.app, "car");
+        f.app.scan_now("car", false).unwrap();
+        assert_eq!(holds(&car.join("TeslaCam"), &[front.strip_prefix("TeslaCam/").unwrap(), recent("08-00-00").strip_prefix("TeslaCam/").unwrap()]), [true, false]);
+        // not read: no answer
+        f.db.fail_setting_reads("vehicles");
+        assert!(protected_clips(&f.app, &json!({ "sourceRoot": car }), None).is_err());
+        f.db.mend_reads();
+    }
+
+    /// Whether each clip of an in-place job on `root` is protected, the same asked about alone.
+    fn kept(app: &crate::app::App, root: &std::path::Path, rels: &[&str]) -> Vec<bool> {
+        let config = json!({ "sourceRoot": root, "outputMode": "replace" });
+        let all = protected_clips(app, &config, None).unwrap();
+        rels.iter()
+            .map(|rel| {
+                let clip = json!({ "relativePath": rel });
+                assert_eq!(all(&clip), protected_clips(app, &config, Some(&clip)).unwrap()(&clip), "{rel}");
+                all(&clip)
+            })
+            .collect()
+    }
+
+    fn answers(app: &crate::app::App, id: &str) {
+        for _ in 0..400 {
+            if app.vehicles.share(id).is_some_and(|s| s.is_healthy()) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!("the folder of {id} does not answer");
+    }
+
+    fn write(root: &std::path::Path, rels: &[&str]) {
+        for rel in rels {
+            std::fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(root.join(rel), b"clip").unwrap();
+        }
+    }
+
+    /// A restart before the first scan: what the last saved list has of a protected drive, and what
+    /// came after it, is protected; read once, and let go of with the scan.
+    #[test]
+    fn a_protected_drive_is_protected_as_a_whole_before_the_first_scan() {
+        let f = crate::footage::testing::on_core("conv-restart");
+        let car = std::fs::canonicalize(f.dir.join("footage/car")).unwrap();
+        let recent = |t: &str| format!("TeslaCam/RecentClips/{t}-front.mp4");
+        let had = [recent("2026-11-08_08-00-00"), recent("2026-11-08_08-01-00"), recent("2026-11-08_12-00-00"), "TeslaCam/RecentClips/2026-11-08_12-00-00-back.mp4".to_string()];
+        write(&car, &had.each_ref().map(String::as_str));
+        f.app.scan_now("car", false).unwrap();
+        crate::footage::bin::set_protected(&f.app, "car", &had[..1], true).unwrap();
+        // the server starts again; the drive went on meanwhile, and there is another weeks later
+        f.app.state.write().unwrap().clear();
+        let late = [recent("2026-11-08_08-02-00"), recent("2026-11-08_08-03-00"), recent("2026-12-08_08-02-00")];
+        write(&car, &late.each_ref().map(String::as_str));
+        let every: Vec<&str> = had.iter().chain(&late).map(String::as_str).collect();
+        assert_eq!(kept(&f.app, &car, &every), [true, true, false, false, true, true, false]);
+        assert_eq!(f.app.footage.last_lists.lock().unwrap().len(), 1);
+        // (kept: not read again for each clip)
+        f.app.catalog.forget("car").unwrap();
+        assert_eq!(kept(&f.app, &car, &every[..2]), [true, true]);
+        f.app.scan_now("car", false).unwrap();
+        assert!(f.app.footage.last_lists.lock().unwrap().is_empty());
+        assert_eq!(kept(&f.app, &car, &every), [true, true, false, false, true, true, false]);
+    }
+
+    /// Between two scans: the minutes of a protected drive that came after the last one are protected
+    /// until the next one tells what they belong to.
+    #[test]
+    fn minutes_that_came_after_the_last_scan_belong_to_the_protected_drive() {
+        let f = crate::footage::testing::on_core("conv-late");
+        let car = std::fs::canonicalize(f.dir.join("footage/car")).unwrap();
+        let recent = |t: &str| format!("TeslaCam/RecentClips/{t}-front.mp4");
+        let had = [recent("2026-11-08_08-00-00"), recent("2026-11-08_08-01-00"), recent("2026-11-08_12-00-00")];
+        write(&car, &had.each_ref().map(String::as_str));
+        f.app.scan_now("car", false).unwrap();
+        // the drive's next minutes, some of the drive after it, one of weeks later and one elsewhere
+        let late = [recent("2026-11-08_08-02-00"), recent("2026-11-08_08-03-00"), recent("2026-11-08_12-01-00"), recent("2026-12-08_08-02-00"), "TeslaCam/RecentClips/2026-11-08/2026-11-08_08-02-00-back.mp4".to_string()];
+        write(&car, &late.each_ref().map(String::as_str));
+        let every: Vec<&str> = had.iter().chain(&late).map(String::as_str).collect();
+        assert_eq!(kept(&f.app, &car, &every), [false; 8], "nothing is protected");
+        crate::footage::bin::set_protected(&f.app, "car", &had[..1], true).unwrap();
+        // (which drive a new minute goes on is not known yet: the listed one of 12:00 is another)
+        assert_eq!(kept(&f.app, &car, &every), [true, true, false, true, true, true, false, false]);
+        assert!(f.app.footage.last_lists.lock().unwrap().is_empty(), "asked of the scan in memory");
+        f.app.scan_now("car", false).unwrap();
+        assert_eq!(kept(&f.app, &car, &every), [true, true, false, true, true, false, false, false], "the scan knows");
+        // released: at once for the late ones too
+        crate::footage::bin::set_protected(&f.app, "car", &[&had[..2], &late[..2]].concat(), false).unwrap();
+        f.app.rebuild("car", None);
+        let more = recent("2026-11-08_08-04-00");
+        write(&car, &[&more]);
+        assert_eq!(kept(&f.app, &car, &[&had[0], &more]), [false, false]);
+    }
+
+    /// One file of a protected event is deleted on the NAS, then the event is released in Footage: the
+    /// row of the file that is gone protects nothing.
+    #[test]
+    fn a_leftover_row_of_a_deleted_file_does_not_keep_its_event_protected() {
+        let f = crate::footage::testing::on_core("conv-leftover");
+        let car = std::fs::canonicalize(f.dir.join("footage/car")).unwrap();
+        let ev = "TeslaCam/SavedClips/2026-11-08_13-20-00";
+        let [front, back, thumb] = ["2026-11-08_13-15-37-front.mp4", "2026-11-08_13-15-37-back.mp4", "thumb.png"].map(|n| format!("{ev}/{n}"));
+        write(&car, &[&front, &back, &thumb]);
+        f.app.scan_now("car", false).unwrap();
+        crate::footage::bin::set_protected(&f.app, "car", &[front.clone(), back.clone(), thumb.clone()], true).unwrap();
+        std::fs::remove_file(car.join(&thumb)).unwrap();
+        f.app.scan_now("car", false).unwrap();
+        assert_eq!(kept(&f.app, &car, &[&front, &back]), [true, true]);
+        crate::footage::bin::set_protected(&f.app, "car", &[front.clone(), back.clone()], false).unwrap();
+        f.app.rebuild("car", None);
+        assert!(f.app.core.db().protected_set("car").unwrap().contains(&thumb), "its row is still there");
+        assert_eq!(kept(&f.app, &car, &[&front, &back]), [false, false]);
+    }
+
+    /// A job on a folder above vehicles leaves the clips each of them protects.
+    #[test]
+    fn a_job_above_the_vehicles_asks_each_of_them() {
+        let f = crate::footage::testing::on_core("conv-above");
+        let footage = std::fs::canonicalize(f.dir.join("footage")).unwrap();
+        // (the second vehicle's folder is a link to one beside it)
+        std::fs::create_dir_all(footage.join("disk2/van")).unwrap();
+        std::os::unix::fs::symlink(footage.join("disk2/van"), footage.join("van")).unwrap();
+        f.app.vehicles.add(&json!({ "id": "van", "name": "Van", "source": { "type": "path", "path": f.dir.join("footage/van").to_string_lossy() } })).unwrap();
+        let clip = |t: &str| format!("TeslaCam/SavedClips/2026-11-08_{t}/2026-11-08_{t}-front.mp4");
+        let (a, b) = (clip("13-20-00"), clip("14-20-00"));
+        for v in ["car", "disk2/van"] {
+            write(&footage.join(v), &[&a, &b]);
+        }
+        for v in ["car", "van"] {
+            answers(&f.app, v);
+            f.app.scan_now(v, false).unwrap();
+        }
+        crate::footage::bin::set_protected(&f.app, "car", std::slice::from_ref(&a), true).unwrap();
+        crate::footage::bin::set_protected(&f.app, "van", std::slice::from_ref(&b), true).unwrap();
+        let rels = [format!("car/{a}"), format!("car/{b}"), format!("disk2/van/{a}"), format!("disk2/van/{b}"), format!("car2/{a}")];
+        assert_eq!(kept(&f.app, &footage, &rels.each_ref().map(String::as_str)), [true, false, false, true, false]);
+        assert_eq!(kept(&f.app, &footage.join("disk2"), &[&format!("van/{b}")]), [true]);
+        assert_eq!(kept(&f.app, &footage.join("disk2/van"), &[&b]), [true]);
+        // one that cannot be told: nothing is
+        f.app.state.write().unwrap().remove("van");
+        f.app.catalog.forget("van").unwrap();
+        assert!(protected_clips(&f.app, &json!({ "sourceRoot": footage }), None).is_err_and(|e| e.contains("Van")));
+    }
 
     #[test]
     fn a_page_that_stops_reading_is_closed_not_buffered_forever() {
@@ -1646,6 +1878,7 @@ mod cheap_now_tests {
         assert!(rows(true).is_empty());
         assert_eq!(db.get(PAUSED_TOLD).unwrap(), Some(json!({})));
         assert!(paused_words("resume-failed", Some("ENOSPC")).contains("(ENOSPC)"));
+        assert!(paused_words("interrupted", Some("BACKUP_UNPROVEN")).contains("BACKUP-…") && paused_words("interrupted", None).contains("being saved"));
     }
 
     #[test]

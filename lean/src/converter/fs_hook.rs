@@ -8,7 +8,7 @@
 //! Events: "open-new" (a file created exclusively), "write" (before each
 //! chunk: Some(_) writes only its first half, then "written-part"),
 //! "copied" (the copy closed), "read-open" (a file opened to be read back
-//! in full), "truncated" (the writer emptied the encode).
+//! in full: Some(_) and it cannot be read), "truncated" (the writer emptied the encode).
 
 use std::path::Path;
 

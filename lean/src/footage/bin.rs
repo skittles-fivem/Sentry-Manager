@@ -856,6 +856,17 @@ fn deleted_already(vehicle: &str) -> Fail {
     Fail::new(409, format!("This item's files are no longer in the Recycle Bin of {vehicle}: they were deleted already, so they cannot be restored. Delete the item to take it off the list."))
 }
 
+/// Move a file out of the bin to its own name, following no symlink out of the share (safe_fs) and
+/// never over a file that has the name (AlreadyExists).
+fn move_back(root: &Path, from: &Path, to: &Path) -> std::io::Result<()> {
+    safe_fs::mkdirp_inside(root, to.parent().unwrap_or(root))?;
+    match safe_fs::rename_inside_noreplace(root, from, to) {
+        // (a file system with neither such a rename nor hard links: looked at once more, then renamed)
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS)) && !exists(to) => safe_fs::rename_inside(root, from, to),
+        r => r,
+    }
+}
+
 /// Put an item back where it was; files whose spot is taken stay in the bin.
 /// { restored, conflicts }; a full scan follows in the background.
 pub fn restore(app: &Arc<App>, item_id: &str) -> Res<Value> {
@@ -905,8 +916,12 @@ pub fn restore(app: &Arc<App>, item_id: &str) -> Res<Value> {
                 left.push(BinFile { conflict: true, ..f.clone() });
                 continue;
             }
-            // following no symlink out of the share (safe_fs)
-            let r = safe_fs::mkdirp_inside(&root, to.parent().unwrap_or(&root)).and_then(|_| safe_fs::rename_inside(&root, &from, &to));
+            let r = move_back(&root, &from, &to);
+            // (a file came to the name just now: as one that was there already)
+            if r.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) {
+                left.push(BinFile { conflict: true, ..f.clone() });
+                continue;
+            }
             if let Err(e) = r {
                 let why = if safe_fs::is_escape(&e) { e.to_string() } else { io_message(&e, "rename", &from, Some(&to)) };
                 log(app, Level::Warn, &format!("Restore of {} refused: {why}", f.rel));
@@ -1198,6 +1213,25 @@ mod tests {
         assert_eq!(delete_forever(&c.app, &id).unwrap(), 12);
         assert!(c.app.core.db().bin_item(&id).unwrap().is_none());
         assert_eq!(std::fs::read(&x).unwrap(), b"original", "the clip is untouched");
+    }
+
+    /// The name was free when the restore looked, and a file has it by the time it is moved.
+    #[test]
+    fn a_file_is_never_moved_back_over_one_that_came_to_its_name_meanwhile() {
+        let c = crate::footage::testing::on_core("bin-taken");
+        let root = c.dir.join("footage/car");
+        let (from, to) = (root.join(BIN_DIR).join("it/a.mp4.binned"), root.join("SavedClips/ev/a.mp4"));
+        std::fs::create_dir_all(from.parent().unwrap()).unwrap();
+        std::fs::write(&from, b"original").unwrap();
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::write(&to, b"newcomer").unwrap();
+        assert_eq!(move_back(&root, &from, &to).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!((std::fs::read(&from).unwrap(), std::fs::read(&to).unwrap()), (b"original".to_vec(), b"newcomer".to_vec()));
+        // (its folder made again, too)
+        std::fs::remove_dir_all(root.join("SavedClips")).unwrap();
+        move_back(&root, &from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(&to).unwrap(), b"original");
     }
 
     /// An item of one clip in the Recycle Bin: (its id, the clip's rel).

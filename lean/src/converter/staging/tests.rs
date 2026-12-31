@@ -665,6 +665,202 @@ fn a_rollback_with_no_original_anywhere_keeps_the_backup_record() {
     assert!(last["ownedPaths"].get("replacementBackup").is_some(), "the backup's record is kept: {last}");
 }
 
+/// The disk and the records as a stop in the middle of a replace leaves them, by what is where:
+/// "swapped" (the copy at the clip's name, the original at its backup name), "aside" (nothing at the
+/// clip's name yet) and "quarantined" (the original's removal had begun). The file that holds the
+/// original, and the operation that puts it back.
+fn stopped<'a>(env: &Env, persist: PersistFn<'a>, state: &str) -> (String, Op<'a>) {
+    let p = env.tx.prepare_replacement(&env.op(persist)).unwrap();
+    fs::rename(&env.source, &p.backup).unwrap();
+    let (mut paths, mut arts) = (p.owned_paths.clone(), p.owned_artifacts.clone());
+    paths.insert("replacementBackup".into(), p.backup.clone());
+    arts.insert("replacementBackup".into(), owned_meta(&p.backup, &p.backup_nonce, "owned"));
+    if state != "aside" {
+        fs::rename(&paths["replacementCandidate"], &env.source).unwrap();
+    }
+    let mut at = p.backup.clone();
+    if state == "quarantined" {
+        at = s(&env.footage.join(".sentry-owned-remove-0123456789abcdef"));
+        fs::rename(&p.backup, &at).unwrap();
+    }
+    (at, Op { owned_paths: paths, owned_artifacts: arts, ..env.op(persist) })
+}
+
+/// Reads of the files `is` says fail as on a share that dropped, until this is let go of.
+struct Unreadable(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+fn unreadable(is: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Unreadable {
+    let serial = crate::converter::owned::TEST_HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    *crate::converter::fs_hook::HOOK.write().unwrap() = Some(Arc::new(move |event: &str, path: &Path| (event == "read-open" && is(path)).then_some(0)));
+    Unreadable(serial)
+}
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        *crate::converter::fs_hook::HOOK.write().unwrap() = None;
+    }
+}
+
+/// The original kept beside its copy is damaged, or cannot be read, when it is to be put back: the
+/// copy has the clip's name and the original is still beside it, both recorded. Once it reads as
+/// recorded again, the next try puts it back.
+#[test]
+fn a_backup_that_cannot_be_proven_is_never_put_over_the_copy_and_neither_is_lost() {
+    for state in ["swapped", "aside", "quarantined"] {
+        for damaged in [true, false] {
+            let case = format!("{state}, damaged: {damaged}");
+            let env = setup("unproven");
+            let rec = env.recorder();
+            let (at, op) = stopped(&env, &rec, state);
+            let mut held = env.original.clone();
+            let gone = if damaged {
+                held[1234] ^= 1;
+                // (the same file, of the same size)
+                fs::write(&at, &held).unwrap();
+                None
+            } else {
+                let own = env.footage.clone();
+                Some(unreadable(move |p| p.starts_with(&own) && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("BACKUP-"))))
+            };
+            let e = env.tx.rollback_replacement(&op).err().expect("refused");
+            assert_eq!(e.code, BACKUP_UNPROVEN, "{case}: {e}");
+            let why = e.detail.unwrap();
+            assert!(why.starts_with("BACKUP-") && why.contains(if damaged { "sha256 differs from record" } else { "io EIO" }), "{case}: {why}");
+            let backup = &op.owned_paths["replacementBackup"];
+            assert_eq!(fs::read(&env.source).unwrap(), env.conversion, "{case}: the clip is there");
+            assert_eq!(fs::read(backup).unwrap(), held, "{case}: and its original beside it");
+            assert_eq!(env.names().len(), 2, "{case}: {:?}", env.names());
+            let last = env.writes.lock().unwrap().last().unwrap().clone();
+            assert_eq!(last["phase"], "rollback-failed", "{case}");
+            assert!(last["ownedPaths"].get("replacementBackup").is_some() && last["ownedPaths"].get("replacementCandidate").is_some(), "{case}: {last}");
+            drop(gone);
+            fs::write(backup, &env.original).unwrap();
+            let r = env.tx.rollback_replacement(&op).unwrap_or_else(|e| panic!("{case}: {e} {:?}", e.detail));
+            assert!(r.owned_paths.get("replacementBackup").is_none(), "{case}");
+            assert_eq!(fs::read(&env.source).unwrap(), env.original, "{case}");
+            assert_eq!(env.names().len(), 1, "{case}: {:?}", env.names());
+        }
+    }
+}
+
+/// The original takes its name back from the copy in one step. Where a share refuses that, the copy
+/// steps aside first, and is back at the name when the original cannot take it.
+#[test]
+fn the_original_takes_its_name_back_in_one_step() {
+    for refused in [vec![], vec!["replace-before"], vec!["replace-before", "promote-before"]] {
+        let env = setup("put-back");
+        let rec = env.recorder();
+        let (backup, op) = stopped(&env, &rec, "swapped");
+        let _serial = crate::converter::owned::TEST_HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let steps = Arc::new(Mutex::new(vec![]));
+        let (seen, from_here, no) = (steps.clone(), PathBuf::from(&backup), refused.clone());
+        *crate::converter::owned::TEST_HOOK.write().unwrap() = Some(Arc::new(move |event: &str, from: &Path, to: &Path| {
+            if from != from_here.as_path() || event == "verify-open" {
+                return Ok(());
+            }
+            seen.lock().unwrap().push((event.to_string(), to.exists()));
+            if no.contains(&event) { Err(io::Error::from_raw_os_error(libc::EPERM)) } else { Ok(()) }
+        }));
+        let r = env.tx.rollback_replacement(&op);
+        *crate::converter::owned::TEST_HOOK.write().unwrap() = None;
+        let steps = steps.lock().unwrap().clone();
+        assert_eq!(steps[0], ("replace-before".to_string(), true), "with the copy still at the name");
+        if refused.len() == 2 {
+            assert_eq!(r.err().expect("refused").code, "ROLLBACK_FAILED");
+            assert_eq!(fs::read(&env.source).unwrap(), env.conversion, "the copy is back at the name");
+            assert_eq!(fs::read(&backup).unwrap(), env.original);
+            assert_eq!(env.names().len(), 2);
+        } else {
+            assert!(r.is_ok());
+            assert_eq!(steps.len(), if refused.is_empty() { 2 } else { 3 }, "{steps:?}");
+            assert_eq!(fs::read(&env.source).unwrap(), env.original);
+            assert_eq!(env.names().len(), 1);
+            assert_eq!(env.writes.lock().unwrap().last().unwrap()["phase"], "backup-restored");
+        }
+    }
+}
+
+/// The step that ends a put-back takes only the original for it. The copy is at the clip's name (it
+/// could not be read when the state was looked at) and the original under the name of its removal: the
+/// original goes back. Found nowhere: refused, with every record kept.
+#[test]
+fn a_put_back_does_not_end_while_the_original_has_its_removal_name() {
+    for lost in [false, true] {
+        let env = setup("rollback-complete");
+        let rec = env.recorder();
+        let (at, op) = stopped(&env, &rec, "quarantined");
+        let away = env.root.join("elsewhere.mp4");
+        if lost {
+            fs::rename(&at, &away).unwrap();
+        }
+        let r = env.tx.recover_replacement(&Op { action: Some("rollback-complete".into()), ..op });
+        let last = env.writes.lock().unwrap().last().unwrap().clone();
+        if lost {
+            assert_eq!(r.err().expect("refused").code, "ROLLBACK_FAILED");
+            assert_eq!(fs::read(&env.source).unwrap(), env.conversion, "the copy stays");
+            assert!(last["ownedPaths"].get("replacementBackup").is_some() && last["ownedPaths"].get("replacementCandidate").is_some(), "{last}");
+        } else {
+            let r = r.unwrap_or_else(|e| panic!("{e} {:?}", e.detail));
+            assert!(r.phase == Some(ReplacementPhase::BackupRestored) && r.owned_paths.is_empty());
+            assert_eq!(fs::read(&env.source).unwrap(), env.original);
+            assert_eq!(env.names().len(), 1, "{:?}", env.names());
+        }
+    }
+}
+
+/// The original at its name again, with the copy that stepped aside for it still there: the copy
+/// goes. The original is known by its bytes too, on a share whose files have other numbers since.
+#[test]
+fn a_put_back_with_the_original_at_its_name_ends() {
+    for renumbered in [false, true] {
+        let env = setup("rollback-aside");
+        let rec = env.recorder();
+        let (backup, mut op) = stopped(&env, &rec, "aside");
+        fs::rename(&backup, &env.source).unwrap();
+        if renumbered {
+            op.owned_artifacts.get_mut("replacementBackup").unwrap().device = Some("1".into());
+        }
+        let r = env.tx.recover_replacement(&Op { action: Some("rollback-complete".into()), ..op }).unwrap_or_else(|e| panic!("{e} {:?}", e.detail));
+        assert!(r.phase == Some(ReplacementPhase::BackupRestored) && r.owned_paths.is_empty() && r.cleanup_pending.is_empty());
+        assert_eq!(fs::read(&env.source).unwrap(), env.original);
+        assert_eq!(env.names().len(), 1, "{:?}", env.names());
+    }
+}
+
+/// A replace that fails after its swap (the final check), with a backup damaged meanwhile: said as
+/// that, both files kept.
+#[test]
+fn a_failed_replace_with_a_damaged_backup_keeps_both_files() {
+    let env = setup("swap-unproven");
+    let rec = env.recorder();
+    let prepared = env.tx.prepare_replacement(&env.op(&rec)).unwrap();
+    let backup = prepared.backup.clone();
+    let refuse = |_: &Path| {
+        use std::os::unix::fs::FileExt;
+        fs::File::options().write(true).open(&backup).unwrap().write_all_at(b"x", 77).unwrap();
+        false
+    };
+    let e = env.tx.swap_replacement(&Op { prepared: Some(&prepared), persist: Some(&rec), verify_readable: Some(&refuse), ..Default::default() }).err().expect("refused");
+    assert_eq!(e.code, BACKUP_UNPROVEN);
+    assert_eq!(fs::read(&env.source).unwrap(), env.conversion);
+    assert_eq!(fs::read(&backup).unwrap().len(), env.original.len());
+    assert_eq!(env.writes.lock().unwrap().last().unwrap()["phase"], "rollback-failed");
+}
+
+/// The step that removes the original of a finished replace says so too, when that is not the file
+/// recorded.
+#[test]
+fn a_damaged_original_of_a_finished_replace_is_not_removed() {
+    let env = setup("delete-unproven");
+    let rec = env.recorder();
+    let (backup, op) = stopped(&env, &rec, "swapped");
+    let mut held = env.original.clone();
+    held[0] ^= 1;
+    fs::write(&backup, &held).unwrap();
+    let e = env.tx.recover_replacement(&Op { action: Some("delete-backup".into()), ..op }).err().expect("refused");
+    assert_eq!(e.code, BACKUP_UNPROVEN);
+    assert_eq!(fs::read(&env.source).unwrap(), env.conversion);
+    assert_eq!(fs::read(&backup).unwrap(), held);
+}
+
 #[test]
 fn remove_exact_owned_names_each_record_field_that_differs() {
     let env = setup("remove-exact");
