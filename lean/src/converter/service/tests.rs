@@ -1656,8 +1656,17 @@ fn a_clip_the_model_is_not_sure_of_is_converted_as_the_decoder_shows_it() {
     // from sample k on the numbers are some lower than they were: frames were lost across the wrap
     let k = (2..n - 4).rev().find(|&k| (k..n - 1).all(|j| nums[j + 1] == nums[j] + 1) && nums[k] >= 6).unwrap();
     let odd = testutil::with_frame_nums(&good, &(k..n).map(|j| (j, nums[j] - 4)).collect::<Vec<_>>());
+    // the frames the decoder shows of it: the ones it skips begin at `from`
+    let dir = testutil::tempdir().unwrap();
+    let file = dir.path().join("odd.mp4");
+    fs::write(&file, &odd).unwrap();
+    let out = std::process::Command::new("ffprobe").args(["-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pkt_pos", "-of", "csv=p=0"]).arg(&file).output().unwrap();
+    let (offsets, real) = timeline::sample_offsets(&odd).unwrap();
+    let skipped = super::tools::not_shown(&offsets, real, &String::from_utf8_lossy(&out.stdout)).unwrap();
+    let from = skipped[0];
+    assert!(skipped.contains(&(from + 1)), "{skipped:?}");
     let mut seen_some = false;
-    for (name, bytes, zero) in [("elsewhere", &odd, 1), ("there", &odd, k), ("after", &odd, k + 2)] {
+    for (name, bytes, zero) in [("elsewhere", &odd, 1), ("there", &odd, k), ("after", &odd, k + 2), ("on the screen", &odd, from - 1)] {
         let clip = testutil::with_zero_length(bytes, &[zero]);
         assert_eq!(timeline::extract(&clip).unwrap().undecodable.reason.as_deref(), Some("frame-num"), "{name}: the model is not sure");
         let base = make_base("odd-timing", 1);
@@ -1673,6 +1682,14 @@ fn a_clip_the_model_is_not_sure_of_is_converted_as_the_decoder_shows_it() {
         let job = c.service.when_idle(&id).unwrap();
         c.shutdown();
         let item = &job["items"][0];
+        // its last frame before the skipped ones lasts no time, and stays on the screen for all of
+        // theirs: left out it would be lost, so the original is kept
+        if zero == from - 1 {
+            assert_eq!((item["state"].as_str(), item["resultCode"].as_str()), (Some("skipped"), Some("source-timing-unsupported")), "{name}: {item}");
+            assert_eq!(fs::read(&at).unwrap(), clip);
+            fs::remove_dir_all(&base).unwrap();
+            continue;
+        }
         assert_eq!((item["state"].as_str(), item["resultCode"].as_str()), (Some("completed"), Some("converted")), "{name}: {item}");
         let probe = std::process::Command::new("ffprobe").args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts", "-of", "csv=p=0"]).arg(&at).output().unwrap();
         let made: Vec<i64> = String::from_utf8_lossy(&probe.stdout).lines().filter_map(|l| l.trim_end_matches(',').parse().ok()).collect();

@@ -1989,8 +1989,11 @@ impl Service {
                 }
             }
             // a clip whose shown frames were seen, not known: its pictures are compared as well
-            if let Some(compare) = self.0.o.compare_picture.as_ref().filter(|_| seen) {
-                let same = compare(source, &adopted.path, &signal, Some(inspected.duration_seconds));
+            if seen {
+                let same = match &self.0.o.compare_picture_cpu {
+                    Some(compare) => compare(source, &adopted.path, &signal, Some(inspected.duration_seconds)),
+                    None => json!({ "ok": false, "reason": "no-picture-check" }),
+                };
                 timing.mark("picture");
                 if rt.aborted() || rt.lock().stopped() {
                     return Err(service_error("CANCELLED"));
@@ -2004,6 +2007,10 @@ impl Service {
                     }
                     if let Some(lost) = self.source_lost(rt, source) {
                         return Err(lost);
+                    }
+                    // (the check itself did not run through: tried again, as any failure is)
+                    if same["reason"] == "decode-failed" {
+                        return Err(service_error("PICTURE_CHECK_FAILED"));
                     }
                     return Err(if config["outputMode"] == "replace" { left_as_it_is(super::TIMING_RESULT) } else { service_error("SOURCE_TIMING_UNSUPPORTED") });
                 }
