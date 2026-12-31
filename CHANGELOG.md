@@ -12,8 +12,8 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 
 ### New
 
-- Speed tuner: with Constant quality picked, the Encoder's Benchmark now looks for the quickest settings on each of your graphics cards, using your own clips. It keeps a setting only if it is faster, looks as good when measured against the original, and makes files at most 5% bigger. Later conversions use it by themselves.
-- Smallest (CPU only) can now make AV1. On night clips it took 60 to 70% less time than H.265, for about the same size and picture quality.
+- Speed tuner: with Constant quality picked, the Encoder's Benchmark now looks for the quickest settings on each of your graphics cards, using your own clips. It keeps a setting only if it is faster, looks as good when measured against the original, and never makes files bigger. Later conversions use it by themselves.
+- Smallest (CPU only) can now make AV1. In tests on HW3 and HW4 clips it took about half the time of H.265, and the files were 11% (HW4) to 41% (HW3) smaller at about the same measured picture quality.
 
 ### Improved
 

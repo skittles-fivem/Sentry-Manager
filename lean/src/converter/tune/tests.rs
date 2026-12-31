@@ -37,7 +37,7 @@ fn find(p: &Paper, encoder: &str) -> Found {
 #[test]
 fn the_quickest_setting_that_keeps_quality_and_size_wins() {
     // p1 is the quickest but too big once its pictures are as good; p2 holds both; p3 is slower
-    let p = Paper::new(&[("", 10.0, 1e6, 30.0), ("p1", 3.0, 1e6, 28.6), ("p2", 4.0, 0.94e6, 29.7), ("p3", 7.0, 1e6, 30.0)]);
+    let p = Paper::new(&[("", 10.0, 1e6, 30.0), ("p1", 3.0, 1e6, 28.6), ("p2", 4.0, 0.92e6, 29.7), ("p3", 7.0, 1e6, 30.0)]);
     let f = find(&p, "hevc_nvenc");
     assert_eq!(f.setting, Some(Setting { recipe: "p2".into(), q: 29, on_gpu: false }));
     assert_eq!(f.speedup, 2.5);
@@ -216,8 +216,50 @@ fn a_clip_left_out_does_not_count_its_picture_size() {
     }
     let dir = crate::converter::testutil::tempdir().unwrap();
     let encoder = Selected { family: "h265".into(), codec: "hevc_nvenc".into(), hardware: true, remote: false, timed_out: false, device: None };
-    let lab = |clips: &[(&str, (u32, u32))]| FfmpegLab { runner: &Told, ffmpeg: "ffmpeg", codec: "h265", encoder: &encoder, level: "small", clips: clips.iter().map(|c| (PathBuf::from(c.0), c.1)).collect(), decodes: vec![], folder: dir.path(), cancel: Default::default() };
+    let lab = |clips: &[(&str, (u32, u32))]| FfmpegLab { runner: &Told, ffmpeg: "ffmpeg", codec: "h265", encoder: &encoder, level: "small", clips: clips.iter().map(|c| (PathBuf::from(c.0), c.1)).collect(), decodes: vec![], folder: dir.path(), cancel: Default::default(), at_once: 0 };
     let f = tune(lab(&[("good.mp4", (1448, 938)), ("odd.mp4", (2896, 1876))]), &|_, _| {}).unwrap().unwrap();
     assert_eq!(f.pictures, vec![(1448, 938)]);
     assert_eq!(tune(lab(&[("odd.mp4", (2896, 1876))]), &|_, _| {}).unwrap_err(), "NO_CLIP_TO_MEASURE");
+}
+
+/// A GPU is timed with as many encodes at once as a conversion runs; one that refuses that many is
+/// timed with one per clip.
+#[test]
+fn a_gpu_is_timed_under_a_conversions_load() {
+    struct Gpu {
+        most: usize,
+        now: std::sync::Mutex<(usize, usize)>,
+        at_once: std::sync::Mutex<Vec<usize>>,
+    }
+    impl Runner for Gpu {
+        fn run(&self, _c: &str, args: &[String], _o: &RunOptions) -> Result<crate::converter::process::ProcResult, String> {
+            if args.iter().any(|a| a == "-lavfi") {
+                return Ok(crate::converter::process::ProcResult { status: Some(0), stderr: "SSIM Y:0.950000 (13.0)\nXPSNR  y: 40.0  u: 41.0".into(), ..Default::default() });
+            }
+            let refused = {
+                let mut n = self.now.lock().unwrap();
+                n.0 += 1;
+                n.1 = n.1.max(n.0);
+                n.0 > self.most
+            };
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            std::fs::write(args.last().unwrap(), b"encoded").unwrap();
+            let mut n = self.now.lock().unwrap();
+            n.0 -= 1;
+            if n.0 == 0 {
+                self.at_once.lock().unwrap().push(n.1);
+                n.1 = 0;
+            }
+            Ok(crate::converter::process::ProcResult { status: Some(i32::from(refused)), ..Default::default() })
+        }
+    }
+    let encoder = Selected { family: "h265".into(), codec: "hevc_nvenc".into(), hardware: true, remote: false, timed_out: false, device: None };
+    let clips = vec![(PathBuf::from("a.mp4"), (1280, 960)), (PathBuf::from("b.mp4"), (1280, 960))];
+    for (most, expected) in [(64, GPU_AT_ONCE), (3, 2)] {
+        let gpu = Gpu { most, now: Default::default(), at_once: Default::default() };
+        let dir = crate::converter::testutil::tempdir().unwrap();
+        let lab = FfmpegLab { runner: &gpu, ffmpeg: "ffmpeg", codec: "h265", encoder: &encoder, level: "small", clips: clips.clone(), decodes: vec![], folder: dir.path(), cancel: Default::default(), at_once: 0 };
+        tune(lab, &|_, _| {}).unwrap().unwrap();
+        assert_eq!(gpu.at_once.lock().unwrap().last(), Some(&expected), "at most {most}");
+    }
 }

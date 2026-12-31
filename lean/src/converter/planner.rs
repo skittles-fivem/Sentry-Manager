@@ -314,10 +314,15 @@ pub fn default_x265_pools(platform: &str, cpus: usize) -> usize {
     if platform == "linux" { cpus } else { 0 }
 }
 
-/// Smallest (CPU only) in AV1: SVT-AV1's preset and CRF. On night clips of an HW3 car
-/// (ffmpeg 8.1.4, SVT-AV1 4.3.1, 4 CPUs) the same size and picture quality as the H.265
-/// one in about a third of its time.
-pub const SMALLEST_AV1: (&str, &str) = ("9", "36");
+/// Smallest (CPU only) in AV1: SVT-AV1's preset and CRF. Against the H.265 one, on 24
+/// ten-second clips (12 of an HW3 car, 12 of an HW4 one, day and night, front and other cameras):
+/// 41% smaller on HW3 and 11 to 12% on HW4, at about the same mean VMAF, in about half the time.
+/// (CRF 36 matched it on HW3 night clips only: HW4's came out 11 to 14% bigger.)
+pub const SMALLEST_AV1: (&str, &str) = ("9", "39");
+/// ... and SVT-AV1's level of parallelism. Left to itself it sizes its buffers by every online
+/// CPU (3.9 GiB for an HW4 front clip at 32). At 4 one clip alone is as quick, takes 1.9 GiB, and
+/// so more of them run at once (cpu_gate::CpuClass::Av1Smallest).
+pub const SMALLEST_AV1_PARALLEL: u32 = 4;
 
 /// The Smallest (CPU only) profile: libx265 veryfast at CRF 27 with B-frames, or
 /// SVT-AV1 (SMALLEST_AV1), peaks capped at maxrate bit/s (None: no cap)
@@ -460,7 +465,8 @@ pub fn build_encode_args(a: &EncodeArgs) -> Result<Vec<String>, String> {
         args.extend(v(&["-forced_idr", "1"]));
     }
     if enc == "libsvtav1" {
-        args.extend(v(&["-svtav1-params", "keyint=2s"]));
+        let parallel = if a.smallest.is_some() { format!(":lp={SMALLEST_AV1_PARALLEL}") } else { String::new() };
+        args.extend(["-svtav1-params".into(), format!("keyint=2s{parallel}")]);
     }
     if enc == "libx265" {
         args.extend(["-preset".into(), (if a.smallest.is_some() { "veryfast" } else { recipe_preset.unwrap_or(x265) }).into()]);
@@ -1009,7 +1015,7 @@ mod tests {
         let args = |maxrate, bitrate, keep_order| build_encode_args(&EncodeArgs { codec: "av1", encoder: "libsvtav1", bitrate, smallest: Some(Smallest { maxrate }), keep_order, cpu_preset: Some("faster"), ..Default::default() });
         let a = args(Some(3_000_000), None, false).unwrap();
         let after = |a: &[String], k: &str| a.iter().position(|x| x == k).map(|i| a[i + 1].clone()).unwrap_or_default();
-        assert_eq!(["-crf", "-preset", "-maxrate", "-bufsize", "-tag:v"].map(|k| after(&a, k)), ["36", "9", "3000000", "6000000", "av01"]);
+        assert_eq!(["-crf", "-preset", "-maxrate", "-bufsize", "-tag:v", "-svtav1-params"].map(|k| after(&a, k)), ["39", "9", "3000000", "6000000", "av01", "keyint=2s:lp=4"]);
         // (its frames are stored as shown: nothing to put back in order)
         assert!(!a.iter().any(|x| x == "-movflags"));
         // at the original's own times

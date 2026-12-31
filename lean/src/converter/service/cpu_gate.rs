@@ -36,13 +36,18 @@ pub const SIDE_PIXELS: u64 = 1448 * 938;
 pub enum CpuClass {
     /// libsvtav1, libaom-av1, librav1e
     Av1,
+    /// libsvtav1 for Smallest (CPU only): its parallelism is set (planner::SMALLEST_AV1_PARALLEL),
+    /// so its memory does not grow with the CPUs
+    Av1Smallest,
     /// libx265
     H265,
 }
 
 impl CpuClass {
-    pub fn of(encoder: &str) -> Option<CpuClass> {
+    /// (smallest: a Smallest (CPU only) encode)
+    pub fn of(encoder: &str, smallest: bool) -> Option<CpuClass> {
         match encoder {
+            "libsvtav1" if smallest => Some(CpuClass::Av1Smallest),
             "libsvtav1" | "libaom-av1" | "librav1e" => Some(CpuClass::Av1),
             "libx265" => Some(CpuClass::H265),
             _ => None,
@@ -51,6 +56,7 @@ impl CpuClass {
     pub fn key(self) -> &'static str {
         match self {
             CpuClass::Av1 => "av1",
+            CpuClass::Av1Smallest => "av1Smallest",
             CpuClass::H265 => "h265",
         }
     }
@@ -89,12 +95,14 @@ impl Host {
 /// An encode's memory (ffmpeg's peak, its decode included) before one was measured here, for
 /// a 2896x1876 front camera: for SVT-AV1 1.75 GiB plus 0.085 GiB per online CPU (measured:
 /// 2.06 GiB at 4 CPUs, about 4.5 GiB at 32); for x265 1.1 GiB plus 6 MiB per CPU (measured:
-/// 1.12 GiB at 4, about 1.2 at 32). Another camera takes SIDE_CAMERA_SHARE.
+/// 1.12 GiB at 4, about 1.2 at 32); for Smallest in AV1 2.1 GiB whatever the CPUs (measured:
+/// 1.93 GiB at 32). Another camera takes SIDE_CAMERA_SHARE.
 pub fn seed_per_encode(class: CpuClass, online_cpus: usize, front: bool) -> u64 {
     let cpus = online_cpus.max(1) as f64;
     let gb = GIB as f64;
     let full = match class {
         CpuClass::Av1 => 1.75 * gb + 0.085 * gb * cpus,
+        CpuClass::Av1Smallest => 2.1 * gb,
         CpuClass::H265 => 1.1 * gb + 0.006 * gb * cpus,
     };
     (if front { full } else { full * SIDE_CAMERA_SHARE }) as u64
@@ -476,7 +484,7 @@ impl CpuGate {
     /// and why no more (the pages show it under "Clips at once" when it is below the setting)
     pub fn limits_json(&self, host: &Host) -> Value {
         let mut out = serde_json::Map::new();
-        for class in [CpuClass::Av1, CpuClass::H265] {
+        for class in [CpuClass::Av1, CpuClass::Av1Smallest, CpuClass::H265] {
             let l = self.limit_for(class, true, host);
             out.insert(
                 class.key().into(),
@@ -760,14 +768,31 @@ mod tests {
         // x265 medium at 4 CPUs: 1.12 GiB; at 32 about 1.2 GiB (five peaked at 6 GB)
         assert!(gib(seed_per_encode(CpuClass::H265, 4, true)) >= 1.12);
         assert!((1.15..1.4).contains(&gib(seed_per_encode(CpuClass::H265, 32, true))));
+        // Smallest in AV1 (lp=4): 1.93 GiB at 32 CPUs, and no more with more of them
+        assert!((1.93..2.3).contains(&gib(seed_per_encode(CpuClass::Av1Smallest, 32, true))));
+        assert_eq!(seed_per_encode(CpuClass::Av1Smallest, 4, true), seed_per_encode(CpuClass::Av1Smallest, 128, true));
+    }
+
+    /// Twice as many HW4 front clips at once as AV1 at SVT-AV1's own parallelism, and the pages
+    /// are told so
+    #[test]
+    fn smallest_in_av1_runs_more_at_once() {
+        let h = host(24 * GIB, 32);
+        let g = CpuGate::new();
+        let (own, smallest) = (g.limit_for(CpuClass::Av1, true, &h).at_once, g.limit_for(CpuClass::Av1Smallest, true, &h).at_once);
+        assert_eq!((own, smallest), (4, 8));
+        let j = g.limits_json(&h);
+        assert_eq!((j["av1"]["atOnce"].as_u64(), j["av1Smallest"]["atOnce"].as_u64()), (Some(4), Some(8)));
     }
 
     #[test]
     fn the_classes() {
-        assert_eq!(CpuClass::of("libsvtav1"), Some(CpuClass::Av1));
-        assert_eq!(CpuClass::of("libaom-av1"), Some(CpuClass::Av1));
-        assert_eq!(CpuClass::of("libx265"), Some(CpuClass::H265));
-        assert_eq!(CpuClass::of("hevc_vaapi"), None);
-        assert_eq!(CpuClass::of("av1_nvenc"), None);
+        assert_eq!(CpuClass::of("libsvtav1", false), Some(CpuClass::Av1));
+        assert_eq!(CpuClass::of("libsvtav1", true), Some(CpuClass::Av1Smallest));
+        assert_eq!(CpuClass::of("libx265", true), Some(CpuClass::H265));
+        assert_eq!(CpuClass::of("libaom-av1", false), Some(CpuClass::Av1));
+        assert_eq!(CpuClass::of("libx265", false), Some(CpuClass::H265));
+        assert_eq!(CpuClass::of("hevc_vaapi", false), None);
+        assert_eq!(CpuClass::of("av1_nvenc", false), None);
     }
 }

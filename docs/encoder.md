@@ -145,7 +145,10 @@ the vehicles, with *Remove*.
   stay on an Intel GPU, faster CPU presets. Each one's quality number is moved
   until its pictures measure as good as today's against the original (SSIM and
   XPSNR, clip by clip). It is kept only if it is then at least 1.1 times as
-  fast and at most 5% bigger, and measures so a second time. If nothing is,
+  fast and no bigger, and measures so a second time. On a GPU 8 encodes are
+  timed at once (one per clip where it refuses that many), as a conversion
+  loads it: reading the originals is often what takes the time, and then no
+  setting is quicker. If nothing is,
   everything stays as it is. What it finds is saved per GPU, codec and quality level
   (`/data/converter-index/speed-tune.json`) and used by every later conversion
   at that level, for clips of a picture size it measured (a benchmark of another
@@ -159,10 +162,12 @@ the vehicles, with *Remove*.
 - **Smallest (CPU only)** encodes on this server's CPU at a constant quality.
   In H.265: libx265 (CRF 27, `veryfast`), with B-frames, which the
   other profiles leave out, and peaks capped at 60% of each clip's own
-  bitrate. In AV1: SVT-AV1 (CRF 36, preset 9) with the same cap. On five
-  10-second night clips of an HW3 car (4 CPUs) AV1 took 60 to 70% less time
-  per clip than H.265 for about the same size and the same or better measured picture
-  quality (VMAF, SSIM). On ten Tesla clips the H.265 one came out at 38% of the originals' size
+  bitrate. In AV1: SVT-AV1 (CRF 39, preset 9, `lp=4`) with the same cap. On 24
+  10-second clips (12 of an HW3 car, 12 of an HW4 one, day and night) AV1
+  took about half the time of H.265 (8 at once, 32 CPUs), and its files were
+  41% (HW3) and 11 to 12% (HW4) smaller at about the same mean VMAF; single
+  noisy night clips measured up to 2.4 VMAF lower. `lp=4` keeps an HW4 front clip near 2 GB, so
+  more run at once. On ten Tesla clips the H.265 one came out at 38% of the originals' size
   (*Constant quality* Small: 41%) at about the same picture quality, and
   took less time on the same CPU. Every frame keeps its original time
   (checked when the clip is verified). GPUs and nodes are not used for it
@@ -239,7 +244,7 @@ two would. So the server runs at most as many CPU encodes at once as fit:
   memory when there is none), less the app's own memory and 1 GB, divided by
   what one encode takes: an estimate (AV1: about 1.75 GB plus 0.085 GB per
   online CPU for a front camera, measured 2.06 GB at 4 CPUs and about 4.5 GB
-  at 32; x265: about 1.1 GB plus 6 MB per CPU; a side camera about a third
+  at 32; *Smallest* in AV1: about 2.1 GB; x265: about 1.1 GB plus 6 MB per CPU; a side camera about a third
   of that; a clip counts as a front camera's by its picture, so an HW3 car's
   1280x960 front clips count as side ones), or the most an encode of that kind has used on this server so
   far, whichever is more. Each CPU encode also gets at least 2 of the CPUs
@@ -265,7 +270,7 @@ two would. So the server runs at most as many CPU encodes at once as fit:
   CPU: at most 2 large (HW4) front-camera clips at once on this server (each
   uses about 4.5 GB of its 15 GB memory with 32 CPUs; smaller clips, from
   other cameras and HW3 cars, use less, so more of them run)." The `devices` answer carries it as `cpuLimits`
-  (per codec: `atOnce`, `reason` memory, cpus, after-out-of-memory or none,
+  (per codec, and `av1Smallest`: `atOnce`, `reason` memory, cpus, after-out-of-memory or none,
   `perEncodeBytes`, `memoryBytes`, `cpus`, `usableCpus`), and the job's live
   progress has `waitingForMemory` while clips wait for memory.
 

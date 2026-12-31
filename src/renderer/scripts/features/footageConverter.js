@@ -390,7 +390,8 @@ function withNodeCounts(ui, lanes, devices, { missing = false, storage } = {}) {
 const CPU_LIMIT_NAMES = { av1: 'AV1', h265: 'H.265' };
 function cpuLimitLine(answer, run = {}, message = (_key, fallback, params) => String(fallback).replace(/\{(\w+)\}/g, (match, name) => params?.[name] ?? match)) {
     const key = run.codec === 'av1' ? 'av1' : 'h265';
-    const limit = answer?.cpuLimits?.[key];
+    // (Smallest in AV1 takes less memory per clip: its own limit)
+    const limit = (key === 'av1' && run.profileId === 'smallest' && answer?.cpuLimits?.av1Smallest) || answer?.cpuLimits?.[key];
     if (!limit || !Number.isSafeInteger(limit.atOnce) || limit.atOnce < 1 || limit.reason === 'none') return '';
     let setting;
     const lanes = Array.isArray(run.lanes) ? run.lanes.filter((l) => l && Number(l.concurrency) > 0) : [];

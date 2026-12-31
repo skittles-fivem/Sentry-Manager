@@ -24,8 +24,13 @@ use std::time::Instant;
 
 /// a setting is kept only when it takes at most 1/MIN_SPEEDUP of today's time
 pub const MIN_SPEEDUP: f64 = 1.10;
-/// ... and its files are at most this much of today's size, all clips together
-pub const MAX_GROWTH: f64 = 1.05;
+/// ... and its files are at most this much of today's size, all clips together (never bigger:
+/// what is converted is kept for years, the time is spent once)
+pub const MAX_GROWTH: f64 = 1.0;
+/// Encodes timed at once on a GPU, the clips in turn. Several share its one or two decoders, and
+/// a conversion runs that many: with one encode per clip a preset looked up to 1.28 times as fast
+/// that gained 1.14 in a conversion, and 1.17 where it gained 1.03 (RTX 4070 Ti, 8 at once).
+const GPU_AT_ONCE: usize = 8;
 /// how far below today's the pictures may measure: all clips' mean, then any one clip
 const MEAN_SLACK: Quality = Quality { ssim: 0.0005, xpsnr: 0.05 };
 const CLIP_SLACK: Quality = Quality { ssim: 0.002, xpsnr: 0.25 };
@@ -263,6 +268,9 @@ pub struct FfmpegLab<'a> {
     /// an own, empty folder
     pub folder: &'a Path,
     pub cancel: Arc<AtomicBool>,
+    /// encodes run at once on a GPU: GPU_AT_ONCE, or one per clip where the GPU refuses that many
+    /// (0: not found out yet, see tune())
+    pub at_once: usize,
 }
 
 /// The clips to measure: one of every picture size first, then the largest, at most CLIPS
@@ -333,14 +341,16 @@ impl FfmpegLab<'_> {
         self.run(&args).map(|_| ())
     }
 
-    /// Every clip encoded: together on a GPU (as a conversion runs them, so its start-up and the
-    /// decode are weighed as they count there), one after another on the CPU
+    /// Every clip encoded: on a GPU at_once of them together, the clips in turn (as a conversion
+    /// runs them, so its start-up and the decode are weighed as they count there), one after
+    /// another on the CPU
     fn encode_all(&self, s: &Setting, decode: &[String]) -> Result<f64, String> {
         let started = Instant::now();
         let one = |(i, (clip, _)): (usize, &(PathBuf, (u32, u32)))| self.encode(clip, &self.out(i), s, decode);
+        let n = self.at_once.max(self.clips.len());
         if self.encoder.hardware {
             std::thread::scope(|scope| {
-                let all: Vec<_> = self.clips.iter().enumerate().map(|c| scope.spawn(move || one(c))).collect();
+                let all: Vec<_> = self.clips.iter().cycle().take(n).enumerate().map(|c| scope.spawn(move || one(c))).collect();
                 all.into_iter().map(|t| t.join().unwrap_or_else(|_| Err("FAILED".into()))).collect::<Vec<_>>().into_iter().collect::<Result<Vec<()>, String>>()
             })?;
         } else {
@@ -398,7 +408,15 @@ pub fn tune(lab: FfmpegLab, progress: &dyn Fn(usize, usize)) -> Result<Option<Fo
     // (this first encode also wakes the GPU and fills the file cache: search times it again)
     // a clip that does not line up with its own encode (frames before its first keyframe, say)
     // measures nothing: left out
-    let today = lab.trial(&Setting::default())?;
+    lab.at_once = if lab.encoder.hardware { GPU_AT_ONCE } else { 0 };
+    let today = match lab.trial(&Setting::default()) {
+        // (some GPUs and drivers allow only a few encodes at once: one per clip there)
+        Err(e) if e != CANCELLED && lab.encoder.hardware => {
+            lab.at_once = 0;
+            lab.trial(&Setting::default())?
+        }
+        t => t?,
+    };
     let lined_up: Vec<bool> = today.quality.iter().map(|q| q.ssim >= LINED_UP.ssim && q.xpsnr >= LINED_UP.xpsnr).collect();
     let mut keep = lined_up.iter();
     lab.clips.retain(|_| *keep.next().unwrap_or(&false));

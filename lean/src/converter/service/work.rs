@@ -1520,7 +1520,7 @@ impl Service {
             let fallback = if from_node { Some(self.take_fallback_slot(rt)?) } else { None };
             // a CPU encoder whose memory grows with the CPUs: at most as many at once as fit
             // (keyed by the encoder chosen now: a GPU lane's clip can fall back to the CPU)
-            let cpu_class = if selected.hardware || selected.remote { None } else { cpu_gate::CpuClass::of(&selected.codec) };
+            let cpu_class = if selected.hardware || selected.remote { None } else { cpu_gate::CpuClass::of(&selected.codec, smallest.is_some()) };
             let ticket = match cpu_class {
                 Some(c) => Some(self.take_cpu_slot(rt, c, front)?),
                 None => None,

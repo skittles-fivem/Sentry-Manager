@@ -816,6 +816,7 @@ impl Converter {
                 decodes: [accel(true), accel(false)].into_iter().flatten().collect(),
                 folder: &folder,
                 cancel: cancel.clone(),
+                at_once: 0,
             },
             progress,
         );

@@ -34,6 +34,11 @@ test('fewer AV1 clips at once than set on the CPU say so, with the memory each t
   // Smallest runs on the CPU in either codec, whatever the devices are
   assert.match(cpuLimitLine(OWNER, { codec: 'h265', profileId: 'smallest', concurrency: 12 }), /^H\.265 on the CPU: at most 9 large \(HW4\) front-camera clips at once/);
   assert.match(cpuLimitLine(OWNER, { codec: 'av1', profileId: 'smallest', concurrency: 12 }), /^AV1 on the CPU: at most 2 large \(HW4\) front-camera clips at once/);
+  // ... and its AV1, which takes less memory per clip, has its own limit
+  const own = { ...OWNER, cpuLimits: { ...OWNER.cpuLimits, av1Smallest: { ...OWNER.cpuLimits.av1, atOnce: 5, perEncodeBytes: 2.1 * GIB } } };
+  assert.match(cpuLimitLine(own, { codec: 'av1', profileId: 'smallest', concurrency: 12 }), /^AV1 on the CPU: at most 5 .*each uses about 2\.1 GB/);
+  assert.match(cpuLimitLine(own, { codec: 'av1', profileId: 'balanced', concurrency: 12 }), /^AV1 on the CPU: at most 2 /);
+  assert.equal(cpuLimitLine(own, { codec: 'av1', profileId: 'smallest', concurrency: 5 }), '');
   // no answer, or an old server without cpuLimits
   assert.equal(cpuLimitLine(null, { codec: 'av1', concurrency: 5 }), '');
   assert.equal(cpuLimitLine({ devices: [] }, { codec: 'av1', concurrency: 5 }), '');

@@ -140,7 +140,7 @@ const converterEnglish = Object.freeze({
     errorAutoWindow: "Choose different start and end hours for the time window.",
     profileOptionQuality: "Constant quality — size varies by scene…",
     profileOptionSmallest: "Smallest (CPU only): H.265 or AV1…",
-    smallestHint: "Encoded on this server's CPU at a constant quality, with peaks capped at 60% of each clip's own bitrate: the smallest files at about the same visual quality. In tests on night clips AV1 took 60 to 70% less time per clip than H.265, for about the same size and quality; it needs more memory, so fewer clips may run at once. GPUs and nodes are not used: Constant quality uses them. A clip that would not get smaller is encoded again under its original bitrate.",
+    smallestHint: "Encoded on this server's CPU at a constant quality, with peaks capped at 60% of each clip's own bitrate: the smallest files at about the same visual quality. In tests on HW3 and HW4 clips AV1 took about half the time of H.265, and its files were 11% (HW4) to 41% (HW3) smaller at about the same measured quality. GPUs and nodes are not used: Constant quality uses them. A clip that would not get smaller is encoded again under its original bitrate.",
     qualityLevelLabel: "Quality level",
     qualityHigh: "High — keeps the most detail",
     qualityBalanced: "Balanced (recommended)",
