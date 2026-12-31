@@ -3,10 +3,10 @@
 //! (lean/parity/nodes.js). The end-to-end ones need openssl and ffmpeg with
 //! libx264 and libx265 (and node for parity); they say "skipped" without.
 
-use super::benchmark::{pick_samples, suggest, NodeBenchmark};
+use super::benchmark::{pick_samples, suggest, NodeBenchmark, Pick};
 use super::cancel::Cancel;
 use super::client::{request, Body, Options, Target};
-use super::ctx::{Level, NodesCtx, Vehicle, WorkerRuntime};
+use super::ctx::{Level, ListedClip, NodesCtx, Vehicle, WorkerRuntime};
 use super::main_side::{parse_address, take_upload_slot, EncodeRequest, Nodes};
 use super::picture::{compare_pictures, ffmpeg_decoder, judge_frames, DecodeOptions, RunDecode, Shifts, H, W};
 use super::routes::{ApiOptions, NodesApi, Request};
@@ -515,7 +515,7 @@ fn benchmark_samples_skip_names_with_characters_of_more_than_one_byte() {
         std::fs::write(recent.join(n), vec![0u8; 2048]).unwrap();
     }
     let codec = |_: &Path| Some("h264".to_string());
-    let (files, _) = pick_samples(&dir, 4, &codec, 1024, 5000);
+    let (files, _) = pick(&dir, None, &codec);
     let names: Vec<String> = files.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
     assert_eq!(names, vec!["2026-10-21_10-00-00-front.mp4"]);
     let _ = std::fs::remove_dir_all(dir);
@@ -537,7 +537,7 @@ fn benchmark_samples_are_h264_tesla_clips_newest_first_one_camera_each() {
         std::fs::write(recent.join(n), vec![0u8; 2048]).unwrap();
     }
     let codec = |p: &Path| Some(if p.to_string_lossy().contains("10-20") { "h265" } else { "h264" }.to_string());
-    let (files, converted) = pick_samples(&dir, 4, &codec, 1024, 5000);
+    let (files, converted) = pick(&dir, None, &codec);
     let names: Vec<String> = files.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
     assert_eq!(names, vec!["2026-10-21_10-00-00-front.mp4", "2026-10-21_10-00-00-back.mp4"]);
     assert!(!converted);
@@ -556,10 +556,10 @@ fn benchmark_originals_past_hundreds_of_converted_clips() {
     }
     std::fs::write(saved.join("2026-01-01_00-00-00-back.mp4"), vec![0u8; 2048]).unwrap();
     let codec = |p: &Path| Some(if p.to_string_lossy().ends_with("-back.mp4") { "h264" } else { "h265" }.to_string());
-    let (files, converted) = pick_samples(&dir, 4, &codec, 1024, 5000);
+    let (files, converted) = pick(&dir, None, &codec);
     assert_eq!(files.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>(), vec!["2026-01-01_00-00-00-back.mp4"]);
     assert!(!converted);
-    let (none, conv) = pick_samples(&dir, 4, &|_| Some("h265".into()), 1024, 5000);
+    let (none, conv) = pick(&dir, None, &|_| Some("h265".into()));
     assert_eq!(none.len(), 4);
     assert!(conv, "converted clips stand in when no original is left");
     let _ = std::fs::remove_dir_all(dir);
@@ -2262,5 +2262,45 @@ fn a_nodes_cpu_takes_two_such_clips_at_once_and_its_gpu_goes_on() {
     assert_eq!(on_cpu.load(Ordering::SeqCst), 4);
     wait_empty(&dir);
     w.close();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn pick(root: &Path, listed: Option<Vec<ListedClip>>, codec_of: &dyn Fn(&Path) -> Option<String>) -> (Vec<PathBuf>, bool) {
+    pick_samples(root, listed, &Pick { limit: 4, codec_of, min_bytes: 1024, max_checks: 5000, looked: &|_| true })
+}
+
+/// In an archive that is converted, the clips the footage list knows as H.265 are not opened (a node's
+/// benchmark stood at "Picking sample clips" for as long as thousands of files take on hard disks).
+#[test]
+fn benchmark_samples_are_found_without_opening_the_clips_known_as_converted() {
+    let dir = tmp("samples3");
+    let recent = dir.join("RecentClips").join("2026-10-20");
+    std::fs::create_dir_all(&recent).unwrap();
+    let name = |n: usize| format!("2026-10-20_{:02}-{:02}-00-front.mp4", n / 60, n % 60);
+    let list = |unknown: usize| -> Vec<ListedClip> { (0..900).map(|n| ListedClip { path: recent.join(name(n)), size: Some(2048), codec: (n != unknown).then_some("h265") }).collect() };
+    for n in 0..900 {
+        std::fs::write(recent.join(name(n)), vec![0u8; 2048]).unwrap();
+    }
+    let opened = Mutex::new(vec![]);
+    let codec = |p: &Path| {
+        let n = p.file_name().unwrap().to_string_lossy().into_owned();
+        opened.lock().unwrap().push(n.clone());
+        Some(if n == name(5) { "h264" } else { "h265" }.to_string())
+    };
+    // (a folder per day is searched without the list too)
+    assert_eq!(pick(&dir, None, &|_| Some("h264".into())).0.len(), 4);
+    // one original left, the oldest but five, its codec not read yet
+    let (files, converted) = pick(&dir, Some(list(5)), &codec);
+    assert_eq!((files, converted), (vec![recent.join(name(5))], false));
+    assert_eq!(std::mem::take(&mut *opened.lock().unwrap()), vec![name(5)], "no other clip is opened");
+    // none left: converted ones, of those that are still there
+    std::fs::remove_file(recent.join(name(899))).unwrap();
+    let (files, converted) = pick(&dir, Some(list(900)), &codec);
+    assert_eq!((files, converted), ((895..899).rev().map(|n| recent.join(name(n))).collect::<Vec<_>>(), true));
+    assert!(opened.lock().unwrap().is_empty());
+    // Stop is heard while the clips are looked at
+    let stop = |n: usize| n < 30;
+    let (files, _) = pick_samples(&dir, None, &Pick { limit: 4, codec_of: &codec, min_bytes: 1024, max_checks: 5000, looked: &stop });
+    assert_eq!((files.len(), opened.lock().unwrap().len()), (4, 30));
     let _ = std::fs::remove_dir_all(dir);
 }

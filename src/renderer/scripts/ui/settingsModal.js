@@ -8,6 +8,7 @@ import { escapeHtml } from '../lib/utils.js';
 import { getCurrentLanguage, setLanguage, getAvailableLanguages, onLanguageChange, t } from '../lib/i18n.js';
 import { initFeatureBadges, FEATURE_BADGE_KEYS } from '../features/exportVideo.js';
 import { setMapTileProvider, getSelectedProviderId, setMapLabels, getMapLabelsEnabled } from './mapStyles.js';
+import { clickedAway } from '../lib/clickAway.js';
 
 
 /**
@@ -198,7 +199,7 @@ export function initSettingsModal() {
 
     if (settingsModal) {
         settingsModal.onclick = (e) => {
-            if (e.target === settingsModal) closeSettings();
+            if (clickedAway(e, settingsModal)) closeSettings();
         };
     }
 
@@ -757,7 +758,7 @@ export function initSettingsModal() {
             confirmBtn.onclick = () => settle(true);
             dismissBtn.onclick = () => settle(false);
             if (closeBtn) closeBtn.onclick = () => settle(false);
-            modal.onclick = (e) => { if (e.target === modal) settle(false); };
+            modal.onclick = (e) => { if (clickedAway(e, modal)) settle(false); };
             document.addEventListener('keydown', onKeyDown, true);
             modal.classList.remove('hidden');
         });
@@ -1042,7 +1043,7 @@ export function initDevSettingsModal() {
 
     if (devSettingsModal) {
         devSettingsModal.onclick = (e) => {
-            if (e.target === devSettingsModal) closeDevSettings();
+            if (clickedAway(e, devSettingsModal)) closeDevSettings();
         };
     }
 
@@ -1327,7 +1328,7 @@ export function initChangelogModal() {
 
     if (changelogModal) {
         changelogModal.onclick = (e) => {
-            if (e.target === changelogModal) closeChangelog();
+            if (clickedAway(e, changelogModal)) closeChangelog();
         };
     }
 

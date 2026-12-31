@@ -6,7 +6,7 @@
 //! fastest is suggested.
 
 use super::cancel::Cancel;
-use super::ctx::{Level, NodesCtx};
+use super::ctx::{Level, ListedClip, NodesCtx};
 use super::main_side::{EncodeRequest, Nodes, BUSY_LINE};
 use crate::converter::contracts::js_round;
 use serde_json::{json, Value};
@@ -22,6 +22,7 @@ pub const MIN_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_BYTES: u64 = 200 * 1024 * 1024;
 const WITHIN: f64 = 0.05;
 const MAX_CHECKS: usize = 5000;
+const GROUPS: [&str; 3] = ["RecentClips", "SavedClips", "SentryClips"];
 const CAMERAS: [&str; 6] = ["front", "back", "left_repeater", "right_repeater", "left_pillar", "right_pillar"];
 
 /// CLIP_NAME: the camera of a Tesla clip's name, or None.
@@ -40,54 +41,118 @@ fn camera_of(name: &str) -> Option<&str> {
     CAMERAS.contains(&cam).then_some(cam)
 }
 
-fn event_folder(name: &str) -> bool {
+/// A folder of an event (2026-12-28_10-20-30) or of a day's clips (2026-12-28).
+fn clip_folder(name: &str) -> bool {
     let b = name.as_bytes();
-    b.len() >= 11 && b[..4].iter().all(u8::is_ascii_digit) && b[4] == b'-' && b[5..7].iter().all(u8::is_ascii_digit) && b[7] == b'-' && b[8..10].iter().all(u8::is_ascii_digit) && b[10] == b'_'
+    b.len() >= 10 && b[..4].iter().all(u8::is_ascii_digit) && b[4] == b'-' && b[5..7].iter().all(u8::is_ascii_digit) && b[7] == b'-' && b[8..10].iter().all(u8::is_ascii_digit) && b.get(10).is_none_or(|c| *c == b'_')
 }
 
-/// pickSamples(root, { limit, codecOf, minBytes, maxChecks }) -> (files, converted)
-pub fn pick_samples(root: &Path, limit: usize, codec_of: &dyn Fn(&Path) -> Option<String>, min_bytes: u64, max_checks: usize) -> (Vec<PathBuf>, bool) {
-    let mut found: Vec<PathBuf> = Vec::new();
-    for group in ["RecentClips", "SavedClips", "SentryClips"] {
+/// The search for sample clips ends after this long with what it has found.
+const PICK_FOR: Duration = Duration::from_secs(45);
+
+/// The clips below `root` as its folders have them now, with nothing known of each.
+fn clips_on_disk(root: &Path) -> Vec<ListedClip> {
+    let mut found = Vec::new();
+    for group in GROUPS {
         let dir = root.join(group);
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let Ok(t) = e.file_type() else { continue };
             if t.is_file() && camera_of(&name).is_some() {
-                found.push(dir.join(&name));
-            } else if t.is_dir() && event_folder(&name) {
+                found.push(ListedClip { path: dir.join(&name), size: None, codec: None });
+            } else if t.is_dir() && clip_folder(&name) {
                 if let Ok(inner) = std::fs::read_dir(dir.join(&name)) {
                     for f in inner.flatten() {
                         let n = f.file_name().to_string_lossy().into_owned();
                         if camera_of(&n).is_some() {
-                            found.push(dir.join(&name).join(n));
+                            found.push(ListedClip { path: dir.join(&name).join(n), size: None, codec: None });
                         }
                     }
                 }
             }
         }
     }
+    found
+}
+
+/// Those of the footage list that the folders' search would find.
+fn clips_listed(root: &Path, list: Vec<ListedClip>) -> Vec<ListedClip> {
+    list.into_iter()
+        .filter(|c| {
+            let Ok(rel) = c.path.strip_prefix(root) else { return false };
+            let parts: Vec<_> = rel.iter().map(|p| p.to_string_lossy()).collect();
+            let place = match parts.len() {
+                2 => true,
+                3 => clip_folder(&parts[1]),
+                _ => false,
+            };
+            place && GROUPS.contains(&parts[0].as_ref()) && camera_of(&parts[parts.len() - 1]).is_some()
+        })
+        .collect()
+}
+
+/// How a search for sample clips goes on: `limit` clips are wanted, a clip whose codec is not known
+/// is opened with `codec_of`, at most `max_checks` of them; `looked` is told their number and
+/// answers whether to go on.
+pub struct Pick<'a> {
+    pub limit: usize,
+    pub codec_of: &'a dyn Fn(&Path) -> Option<String>,
+    pub min_bytes: u64,
+    pub max_checks: usize,
+    pub looked: &'a dyn Fn(usize) -> bool,
+}
+
+/// pickSamples(root, { limit, codecOf, minBytes, maxChecks }) -> (files, converted).
+/// `listed`: the vehicle's clips as the footage list has them (None: the folders are searched). In a
+/// converted archive the newest thousands are H.265, and opening each one took many minutes: those
+/// the list knows are not opened.
+pub fn pick_samples(root: &Path, listed: Option<Vec<ListedClip>>, o: &Pick) -> (Vec<PathBuf>, bool) {
+    let limit = o.limit;
+    let began = Instant::now();
+    let mut found = match listed {
+        Some(list) => clips_listed(root, list),
+        None => clips_on_disk(root),
+    };
     let base = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // newest first (names alike in form: byte order is ICU's here)
-    found.sort_by_key(|p| std::cmp::Reverse(base(p)));
+    found.sort_by_key(|c| std::cmp::Reverse(base(&c.path)));
+    let fits = |size: u64| size >= o.min_bytes && size <= MAX_BYTES;
     let (mut originals, mut converted) = (Vec::new(), Vec::new());
     let mut checks = 0;
-    for file in found {
-        if originals.len() >= limit * 6 || checks >= max_checks {
+    for clip in found {
+        if originals.len() >= limit * 6 || checks >= o.max_checks || !(o.looked)(checks) {
             break;
         }
-        let Ok(st) = std::fs::metadata(&file) else { continue };
-        if !st.is_file() || st.len() < min_bytes || st.len() > MAX_BYTES {
+        if began.elapsed() >= PICK_FOR && !(originals.is_empty() && converted.is_empty()) {
+            break;
+        }
+        if clip.size.is_some_and(|s| !fits(s)) {
+            continue;
+        }
+        match clip.codec {
+            Some("h265") => {
+                if converted.len() < limit * 6 {
+                    converted.push(clip.path);
+                }
+                continue;
+            }
+            Some("av1") => continue,
+            _ => {}
+        }
+        // (one listed as an original is opened too: it may have been converted since)
+        if !std::fs::metadata(&clip.path).is_ok_and(|st| st.is_file() && fits(st.len())) {
             continue;
         }
         checks += 1;
-        match codec_of(&file).as_deref() {
-            Some("h264") => originals.push(file),
-            Some("h265") if converted.len() < limit * 6 => converted.push(file),
+        match (o.codec_of)(&clip.path).as_deref() {
+            Some("h264") => originals.push(clip.path),
+            Some("h265") if converted.len() < limit * 6 => converted.push(clip.path),
             _ => {}
         }
     }
+    // (listed ones were not looked at yet)
+    converted.retain(|p| std::fs::metadata(p).is_ok_and(|st| st.is_file()));
     let have_originals = !originals.is_empty();
     let pool = if have_originals { originals } else { converted };
     let mut picked: Vec<PathBuf> = Vec::new();
@@ -178,11 +243,12 @@ impl NodeBenchmark {
         self.0.running.lock().unwrap().is_some()
     }
 
-    fn samples(&self) -> (Vec<PathBuf>, bool) {
+    fn samples(&self, looked: &dyn Fn(usize) -> bool) -> (Vec<PathBuf>, bool) {
         let mut fallback = None;
         for v in self.0.ctx.vehicles() {
             let Some(root) = v.studio_root else { continue };
-            let picked = pick_samples(&root, SAMPLES, &|p| crate::mp4::video_codec(p).ok().flatten(), self.0.min_bytes, MAX_CHECKS);
+            let codec_of = |p: &Path| crate::mp4::video_codec(p).ok().flatten();
+            let picked = pick_samples(&root, self.0.ctx.listed_clips(&v.id), &Pick { limit: SAMPLES, codec_of: &codec_of, min_bytes: self.0.min_bytes, max_checks: MAX_CHECKS, looked });
             if !picked.0.is_empty() && !picked.1 {
                 return picked;
             }
@@ -252,7 +318,17 @@ impl NodeBenchmark {
     fn benchmark(&self, id: &str, codec: &str, signal: &Cancel) -> Result<(), String> {
         std::fs::create_dir_all(&self.0.work_dir).map_err(|e| e.to_string())?;
         self.set(id, |s| s.phase = Some("Picking sample clips".into()));
-        let (files, converted) = self.samples();
+        // (Stop ends the search, and a long one tells how far it is)
+        let looked = |n: usize| {
+            if n > 0 && n % 20 == 0 {
+                self.set(id, |s| s.phase = Some(format!("Picking sample clips, {n} looked at")));
+            }
+            !signal.aborted()
+        };
+        let (files, converted) = self.samples(&looked);
+        if signal.aborted() {
+            return Ok(());
+        }
         if files.is_empty() {
             return Err("No Tesla clips were found on the vehicles' footage to lend the node.".into());
         }

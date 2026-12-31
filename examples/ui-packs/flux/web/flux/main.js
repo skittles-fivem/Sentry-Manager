@@ -2,6 +2,7 @@
 import { $, $$, esc, icon, api, state, store, bus, current, setVehicle, loadVehicles, loadNotes, toast, infoDialog, invoke, clockPref, signedOut } from './core.js';
 import { hiddenRoute } from '/web/hiddenTabs.js';
 import { whatsNewAfterSignIn, openChangelog } from './whatsnew.js';
+import { clickedAway } from '/web/clickAway.js';
 
 // each page's code is fetched the first time it is opened (the first page needs only its own)
 const PAGES = [
@@ -365,7 +366,7 @@ palList.addEventListener('click', (e) => {
   const li = e.target.closest('li[data-i]');
   if (li) runPalette(Number(li.dataset.i));
 });
-pal.addEventListener('click', (e) => { if (e.target === pal) pal.close(); });
+pal.addEventListener('click', (e) => { if (clickedAway(e, pal)) pal.close(); });
 $('#cmdk-btn').onclick = openPalette;
 $('#cmdk-btn').querySelector('.cmdk-kbd').textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K';
 

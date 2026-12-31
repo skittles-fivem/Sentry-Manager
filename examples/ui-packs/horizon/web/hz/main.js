@@ -3,6 +3,7 @@
 import { qs, qsa, h, ico, api, conv, app, car, pickCar, loadCars, loadNotes, bus, toast, sheet, act, clockPref, whatsNew } from './core.js';
 import { hiddenRoute } from '/web/hiddenTabs.js';
 import { errorWords } from '/web/clipFailure.js';
+import { clickedAway } from '/web/clickAway.js';
 
 export const PAGES = [
   { id: 'dashboard', label: 'Dashboard', short: 'Dash', icon: 'dash' },
@@ -382,7 +383,7 @@ qs('#tuner').addEventListener('wheel', (e) => {
 }, { passive: true });
 
 // dialogs: a click on the backdrop closes
-qs('#hz-dlg').addEventListener('click', (e) => { if (e.target.id === 'hz-dlg') e.target.close('no'); });
+qs('#hz-dlg').addEventListener('click', (e) => { if (clickedAway(e, e.currentTarget)) e.currentTarget.close('no'); });
 // and Tab goes round inside an open dialog, never out to the page or the browser
 qs('#hz-dlg').addEventListener('keydown', (e) => {
   if (e.key !== 'Tab') return;

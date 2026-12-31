@@ -2,6 +2,7 @@
 // Updates. The data and the "once per account" rule are the shared helper's
 // (/web/changelog.js); this draws it as a glass dialog.
 import { icon } from './icons.js';
+import { clickedAway } from '/web/clickAway.js';
 
 const KIND_ICON = { new: 'wand_stars', improved: 'trending_up', fixed: 'check_circle', security: 'lock' };
 
@@ -44,7 +45,7 @@ export async function openWhatsNew(builds = null) {
   const close = dlg.querySelector('.wn-close');
   close.onclick = () => dlg.close();
   dlg.addEventListener('click', (e) => {
-    if (e.target === dlg) dlg.close();
+    if (clickedAway(e, dlg)) dlg.close();
   });
   // Tab and Shift+Tab go round the dialog's own buttons and links
   dlg.addEventListener('keydown', (e) => {

@@ -3197,7 +3197,13 @@
       <div class="form-actions wn-foot"><button class="btn solid" type="button">Close</button></div>`;
     dlg.querySelectorAll('.wn-x, .wn-foot .btn').forEach((b) => { b.onclick = () => dlg.close(); });
     // a click on the dimmed page around it closes it too
-    dlg.addEventListener('click', (e) => { if (e.target === dlg) dlg.close(); });
+    // (not one that ends text selected from inside it: web/clickAway.js)
+    let from = null;
+    dlg.addEventListener('pointerdown', (e) => { from = e.target; }, true);
+    dlg.addEventListener('click', (e) => {
+      if (e.target === dlg && (!from || from === dlg)) dlg.close();
+      from = null;
+    });
     // Tab goes round inside it, never out to the browser's bar
     dlg.addEventListener('keydown', (e) => {
       if (e.key !== 'Tab') return;

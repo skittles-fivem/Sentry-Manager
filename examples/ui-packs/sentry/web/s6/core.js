@@ -190,8 +190,12 @@ export function sheet(el, { anchor, popover = false } = {}) {
     dlg.remove();
     anchor?.focus();
   });
+  // (not a click that ends text selected from inside it: web/clickAway.js)
+  let from = null;
+  dlg.addEventListener('pointerdown', (e) => { from = e.target; }, true);
   dlg.addEventListener('click', (e) => {
-    if (e.target === dlg) dlg.close();
+    if (e.target === dlg && (!from || from === dlg)) dlg.close();
+    from = null;
   });
   dlg.showModal();
   if (popover && anchor && matchMedia('(min-width:761px)').matches) {
