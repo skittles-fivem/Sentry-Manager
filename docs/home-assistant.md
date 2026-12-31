@@ -36,7 +36,9 @@ port 8883). Leave it off for the Mosquitto add-on on your own network.
   failing, a *Health problem* sensor;
 - footage and Recycle Bin size over every vehicle, shares down, memory used;
 - the conversion: its state (idle, encoding, paused…), progress in %, clips
-  done and failed, *Converting*, *Automatic conversion*, *Clips at once*;
+  done and failed, *Converting*, *Automatic conversion* (unknown while it can't
+  be read), *Clips at once* (over all devices; it can be set, 1 to 64, for a
+  conversion without numbers per device);
 - an **Update** entity: the build you run and the newest, with what it brings.
   Home Assistant can't install it: update as you always do (see
   [Updates](updates.md));

@@ -363,7 +363,7 @@ impl ItemIn {
     }
 }
 
-/// A job's config, normalized, with its JSON and its size: a job with many nodes has a long list
+/// A job's config, normalized, with its JSON as written to disk and its size: a job with many nodes has a long list
 /// of lanes in it, which is neither checked nor put into words again by a change that leaves it.
 #[derive(Debug)]
 pub struct Config {
@@ -376,7 +376,7 @@ impl Config {
     fn new(value: Value) -> R<Config> {
         let mut budget = Budget::default();
         budget.walk(&value, 1)?;
-        Ok(Config { json: serde_json::to_string(&value).unwrap(), budget, value })
+        Ok(Config { json: serde_json::to_string(&*super::contracts::config_for_older(&value)).unwrap(), budget, value })
     }
     pub fn value(&self) -> &Value {
         &self.value
@@ -492,7 +492,10 @@ impl Manifest {
     }
     /// The whole manifest as one value (a copy).
     pub fn to_value(&self) -> Value {
-        serde_json::from_str(&self.to_json()).unwrap()
+        let mut out: Value = serde_json::from_str(&self.to_json()).unwrap();
+        // (its config as it is, not as it is written for older versions)
+        out["config"] = self.config().clone();
+        out
     }
 }
 

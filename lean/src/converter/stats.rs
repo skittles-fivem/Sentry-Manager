@@ -9,6 +9,10 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+/// The clips being encoded that are named one by one in the encoder block at most. A page draws one
+/// block for each up to here, and sums them per server above it (`workerCount`, `servers`).
+pub const WORKERS_LISTED: usize = 64;
+
 pub const RUNNING: [&str; 8] = ["discovering", "waiting", "staging", "encoding", "writing-telemetry", "verifying", "copying", "replacing"];
 
 fn running(state: &Value) -> bool {
@@ -66,10 +70,40 @@ pub fn concurrency_of(job: &Value, slots: Option<i64>) -> Value {
     }
 }
 
-fn device_entries(workers: &[Value], gpus: &Value) -> Vec<Value> {
+/// The speed of these encodes together, null while none has told its own
+fn fps_of(workers: &[&Value]) -> Value {
+    let known: Vec<f64> = workers.iter().filter_map(|w| w["fps"].as_f64()).filter(|f| f.is_finite()).collect();
+    if known.is_empty() {
+        return Value::Null;
+    }
+    num(r1(known.iter().sum()))
+}
+
+/// What each server does now: this one (id null) and each node with a clip, by name: the clips it
+/// encodes, the ones sent to it that wait for their turn there, and its speed. Empty while no node
+/// takes part.
+fn server_entries(encoding: &[&Value], waiting: &[&Value]) -> Vec<Value> {
+    let node = |w: &Value| w["deviceId"].as_str().filter(|_| w["remote"] == true).and_then(super::contracts::node_key_of).map(str::to_string);
+    let mut by: indexmap::IndexMap<Option<String>, (Value, Vec<&Value>, usize)> = Default::default();
+    for (w, turn) in encoding.iter().map(|w| (*w, false)).chain(waiting.iter().map(|w| (*w, true))) {
+        // ("<node> · <device>", or "<node> (node)" for one that lists no devices)
+        let name = || w["node"].as_str().map_or(Value::Null, |n| json!(n.rsplit_once(" · ").map_or(n, |(node, _)| node).trim_end_matches(" (node)")));
+        let e = by.entry(node(w)).or_insert_with(|| (name(), vec![], 0));
+        if turn { e.2 += 1 } else { e.1.push(w) }
+    }
+    if !by.keys().any(Option::is_some) {
+        return vec![];
+    }
+    let mut out: Vec<Value> = by.into_iter().map(|(id, (name, list, waits))| json!({ "id": id, "name": name, "encoding": list.len(), "waiting": waits, "fps": fps_of(&list) })).collect();
+    let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+    out.sort_by(|a, b| b["id"].is_null().cmp(&a["id"].is_null()).then_with(|| super::jobstore::locale_cmp(&text(&a["name"]), &text(&b["name"]))).then_with(|| text(&a["id"]).cmp(&text(&b["id"]))));
+    out
+}
+
+fn device_entries(workers: &[&Value], gpus: &Value) -> Vec<Value> {
     let lanes = workers.iter().any(|w| !w["deviceId"].is_null());
     let mut groups: indexmap::IndexMap<String, (Value, Vec<&Value>)> = indexmap::IndexMap::new();
-    for w in workers {
+    for w in workers.iter().copied() {
         let key = if lanes { w["deviceId"].clone() } else { Value::Null };
         groups.entry(key.to_string()).or_insert((key, vec![])).1.push(w);
     }
@@ -85,7 +119,7 @@ fn device_entries(workers: &[Value], gpus: &Value) -> Vec<Value> {
             json!({
                 "id": id, "name": name, "node": node,
                 "encoder": if truthy(&first["encoder"]) { first["encoder"].clone() } else { Value::Null },
-                "hardware": hw, "workers": list.len(),
+                "hardware": hw, "workers": list.len(), "fps": fps_of(&list),
                 "video": gpu.map(|g| g.get("video").cloned().unwrap_or(Value::Null)).unwrap_or(Value::Null),
                 "busy": gpu.map(|g| g.get("busy").cloned().unwrap_or(Value::Null)).unwrap_or(Value::Null)
             })
@@ -118,14 +152,14 @@ impl EncoderStats {
             return Value::Null;
         }
         let id = job.map(|j| j["id"].as_str().unwrap_or("").to_string());
-        let mine: Vec<Value> = workers.iter().filter(|w| id.as_ref().map_or(true, |i| w["jobId"] == i.as_str())).filter(|w| w["waitingOnNode"] != true && w["started"] != false).cloned().collect();
+        let (waiting, mine): (Vec<&Value>, Vec<&Value>) = workers.iter().filter(|w| id.as_ref().map_or(true, |i| w["jobId"] == i.as_str())).partition(|w| w["waitingOnNode"] == true || w["started"] == false);
         for known in [&self.last_device, &self.cpu_known] {
             known.lock().unwrap().retain(|k, _| id.as_deref() == Some(k.as_str()));
         }
         if let (Some(i), Some(m)) = (&id, mine.first()) {
-            self.last_device.lock().unwrap().insert(i.clone(), m.clone());
+            self.last_device.lock().unwrap().insert(i.clone(), (*m).clone());
         }
-        let first = mine.first().cloned().or_else(|| if job.is_some_and(|j| running(&j["state"])) { self.last_device.lock().unwrap().get(id.as_ref().unwrap()).cloned() } else { None });
+        let first = mine.first().map(|m| (*m).clone()).or_else(|| if job.is_some_and(|j| running(&j["state"])) { self.last_device.lock().unwrap().get(id.as_ref().unwrap()).cloned() } else { None });
         let gpu = gpu_for(&snapshot["gpus"], first.as_ref().map(|f| &f["device"]).unwrap_or(&Value::Null)).cloned();
         let (clips, saved) = job.map(job_progress).unwrap_or((0, 0.0));
         let run = id.as_ref().and_then(|i| energy["byJob"].get(i)).filter(|r| super::jobstore::normalize::truthy(r)).cloned();
@@ -196,7 +230,8 @@ impl EncoderStats {
         });
         json!({
             "jobId": id, "state": job.map(|j| j["state"].clone()).unwrap_or(Value::Null),
-            "running": job.is_some_and(|j| running(&j["state"])), "workers": mine,
+            "running": job.is_some_and(|j| running(&j["state"])), "workers": mine.iter().take(WORKERS_LISTED).collect::<Vec<_>>(),
+            "workerCount": mine.len(), "fps": fps_of(&mine), "servers": server_entries(&mine, &waiting),
             "concurrency": job.map(|j| concurrency_of(j, slots)).unwrap_or(Value::Null),
             "device": device, "devices": devices, "run": run_block
         })

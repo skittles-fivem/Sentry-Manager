@@ -397,6 +397,34 @@ the new one (it asks for your password). It is saved only when the same node
 answers there, and the node keeps its name, its vehicles and its rows under
 Parallel conversions.
 
+**Many nodes.** Up to 1,024 nodes can be paired. There is no limit for all
+devices of a conversion together: each device of this server converts up to 64
+clips at once, each device of a node up to 8, and a conversion without numbers
+per device up to 64. (A list of devices is refused above 4,096 rows or 16,384
+clips at once, which no real setup comes near.) With more than 8 nodes the
+pages fold them:
+
+- **Encoder** and **Encoding per vehicle** say each number and how many nodes
+  have it ("128 nodes: 120 with 8 at once each · 6 with 4 at once each · 2
+  off"). *Clips at once on each node* sets all of them at the same time: on
+  each node's first GPU, or its CPU when it has none, and also on nodes that
+  are off now, which get it when they are back. A node that can't encode the
+  chosen codec is left as it is. Under *Each node on its own*, with a field to
+  find one, every node still has its own numbers.
+- What is converting is shown as a line for each server (its clips of the
+  number set, the ones waiting there, its speed and power) instead of a block
+  for each clip.
+- **Nodes** shows a line for each node, the offline ones first, that opens to
+  its card. The find field takes a name, an address, a GPU or "offline".
+
+**Going back to an older version** with such a conversion or such settings: a
+version from before this takes at most 64 clips at once and 16 devices in all.
+It leaves a longer list out and converts on this server's own default device,
+5 clips at once, without the nodes. A conversion that was running goes on that
+way, and stays that way after an update back to this version; start it again
+to use the nodes. The saved settings of a vehicle keep their list until the
+older version saves them. Settings within the old limits change nothing.
+
 **Vehicles first** (per node, on the Nodes page) gives a node its own
 vehicles for automatic conversion, in order. Automatic conversion then runs
 a conversion per vehicle at the same time, each on devices of its own: a

@@ -14,7 +14,8 @@ const DAYS_KEPT: usize = 62;
 const JOBS_KEPT: usize = 200;
 const NODE_GAP_MS: i64 = 90_000;
 const PEAK_MAX_W: f64 = 100_000.0;
-const PEAKS_KEPT: usize = 64;
+/// (a server each, and a bound: a node no longer paired keeps its place)
+const PEAKS_KEPT: usize = 4_096;
 
 /// The local calendar date of t.
 pub fn local_date(t: i64) -> NaiveDate {
@@ -178,7 +179,9 @@ impl Energy {
     /// Remember w (W at time t) when it is the highest seen for key.
     pub fn note_peak(&mut self, key: &str, w: Option<f64>, t: f64) {
         let Some(w) = finite(w) else { return };
-        if w <= 0.0 || w > PEAK_MAX_W || key.encode_utf16().count() > 200 {
+        // ("all": every server together)
+        let most = if key == "all" { PEAK_MAX_W * 100.0 } else { PEAK_MAX_W };
+        if w <= 0.0 || w > most || key.encode_utf16().count() > 200 {
             return;
         }
         let at = if t.is_finite() && t != 0.0 { t } else { 0.0 };
@@ -539,8 +542,11 @@ mod tests {
         for i in 0..70 {
             e.note_peak(&format!("node:{i}"), Some(10.0), 1.0);
         }
-        assert_eq!(e.peak("node:62"), Some(10.0));
-        assert_eq!(e.peak("node:63"), None, "64 kept");
+        assert_eq!(e.peak("node:69"), Some(10.0), "a fleet's too");
+        for i in 0..PEAKS_KEPT {
+            e.note_peak(&format!("node:{i}"), Some(10.0), 1.0);
+        }
+        assert_eq!(e.peak(&format!("node:{}", PEAKS_KEPT - 1)), None, "only so many kept");
         let mut again = Energy::new(2000, None);
         again.load(&e.to_json());
         assert_eq!(again.peak("self"), Some(80.0));

@@ -694,7 +694,7 @@ fn normalize_config(v: &Value) -> R<Value> {
         out.insert("concurrency".into(), Value::from(total));
     } else if let Some(c) = m.get("concurrency") {
         match safe_int_of(c) {
-            Some(n) if (contracts::CONCURRENCY_MIN..=crate::nodes::probe::cap(contracts::CONCURRENCY_MAX)).contains(&n) => {
+            Some(n) if (contracts::CONCURRENCY_MIN..=contracts::CONCURRENCY_MAX).contains(&n) => {
                 out.insert("concurrency".into(), Value::from(n));
             }
             _ => return invalid(),

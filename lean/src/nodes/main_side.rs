@@ -30,7 +30,8 @@ pub const SETTINGS_KEY: &str = "nodes";
 /// What each node had used when it last answered: written when one stops answering and when this
 /// server stops, so one that is off stays in the totals after a restart.
 pub const POWERS_KEY: &str = "nodes-last-power";
-pub const MAX_NODES: usize = 8;
+/// (a bound that no real fleet comes near: nothing here is sized for it)
+pub const MAX_NODES: usize = 1_024;
 pub const INFO_TTL_MS: i64 = 30_000;
 /// a node that has not tested one of its devices yet is asked again this soon
 const UNTESTED_TTL_MS: i64 = 3_000;

@@ -183,10 +183,14 @@ impl NodesApi {
             };
             worker.insert("available".into(), json!(ctx.tls_available()));
             worker.insert("name".into(), json!(ctx.hostname()));
-            let nodes = match self.nodes.overview() {
+            let mut nodes = match self.nodes.overview() {
                 Ok(n) => n,
                 Err(e) => return Some(fail(e)),
             };
+            // (with each node: a page then needs no request per node)
+            for n in &mut nodes {
+                n["benchmark"] = json!(self.bench.view(&super::js_text(&n["id"])));
+            }
             return Some(Reply::ok(json!({ "nodes": nodes, "worker": worker })));
         }
         if route("POST", "/api/nodes").is_some() {

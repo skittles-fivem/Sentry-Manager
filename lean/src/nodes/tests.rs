@@ -889,6 +889,7 @@ fn nodes_a_change_refused_part_way_saves_none_of_it_a_removed_vehicle_leaves_eve
     assert!(began.elapsed() < Duration::from_secs(5));
     assert_eq!(page.body["nodes"][0]["address"], json!("127.0.0.1:1"));
     assert!(page.body["nodes"][0].get("pairedAt").is_none(), "undefined is left out, as JSON.stringify does");
+    assert_eq!(page.body["nodes"][0].get("benchmark"), Some(&Value::Null), "each node's benchmark comes with it");
     assert_eq!(page.body["worker"]["available"], json!(true));
     // the other routes' refusals
     let call = |m: &str, p: &str, body: Value| api.handle(&Request { method: m, path: p, body: &body, caller: &c }).unwrap();
