@@ -500,7 +500,9 @@ impl Tx {
         Err(if error.tx { error } else { txe("DESTINATION_WRITE_FAILED") })
     }
 
-    /// rollbackReplacement: the original back at its name, the copy gone.
+    /// rollbackReplacement: the original back at its name, the copy gone. The backup is proven
+    /// first, then takes the copy's place in one rename; a backup that cannot be proven stays, and
+    /// so does the copy, at the clip's name (BACKUP_UNPROVEN).
     pub fn rollback_replacement(&self, op: &Op) -> R<Saved> {
         let (source, source_root, _) = self.assert_source_or_missing_contained(op.source.as_deref(), op.source_root.as_deref())?;
         let artifact = norm_artifact(op.publication_artifact.as_ref())?;
@@ -533,20 +535,32 @@ impl Tx {
                 if cm.is_none() || !matches_stat(cm.as_ref(), ss) {
                     return Err(txe("ROLLBACK_FAILED"));
                 }
-                if let Err(e) = self.remove_exact_owned(&source, cm.as_ref(), false, true, None, None) {
-                    if e.tx && e.code == "OWNED_CLEANUP_FAILED" {
-                        arts.get_mut("replacementCandidate").unwrap().state = ArtifactState::CleanupPending;
-                    }
-                    return Err(e);
-                }
             }
-            if lstat_or_none(&backup)?.is_some() {
-                if lstat_or_none(&source)?.is_some() {
-                    return Err(txe("ROLLBACK_FAILED"));
-                }
+            if bs.is_some() {
                 let Some(bm) = arts.get("replacementBackup").cloned() else { return Err(txe("ROLLBACK_FAILED")) };
-                self.read_exact_meta(&backup, &bm, "ROLLBACK_FAILED")?;
-                let (_, removed) = self.promote_no_replace(&backup, &source, "ROLLBACK_FAILED", Some(&bm.expected()), true, false)?;
+                let proof = self.read_exact_meta(&backup, &bm, "UNSAFE_OWNED_PATH").and_then(|p| if matches_identity(Some(&bm), &p.stat) { Ok(p) } else { Err(unsafe_path("put-back", &backup, identity_diffs(&bm, &p.stat))) });
+                let proof = match proof {
+                    Ok(p) => p,
+                    Err(e) => {
+                        // (nothing at the clip's name, and its copy whole beside it: the clip is there
+                        // again while the original waits)
+                        if ss.is_none() {
+                            let whole = arts.get("replacementCandidate").filter(|m| m.state == ArtifactState::Owned && m.size == Some(artifact.size) && m.sha256.as_deref() == Some(&artifact.sha256)).map(Meta::expected);
+                            let Some(copy) = whole.filter(|_| lstat_or_none(&candidate).is_ok_and(|c| c.is_some())) else { return Err(txe("ROLLBACK_FAILED")) };
+                            let (_, removed) = self.promote_no_replace(&candidate, &source, "ROLLBACK_FAILED", Some(&copy), true, false)?;
+                            if !removed {
+                                arts.get_mut("replacementCandidate").unwrap().state = ArtifactState::CleanupPending;
+                            }
+                        }
+                        return Err(backup_unproven(&backup, &e));
+                    }
+                };
+                // (read in full just now: by its identity and time from here on)
+                let be = quick_expected(&bm, proven_mtime(&proof).as_deref(), Some(&proof.stat)).unwrap_or_else(|| bm.expected());
+                let removed = match arts.get("replacementCandidate").filter(|_| ss.is_some()) {
+                    Some(copy) => self.put_back_over(&backup, &source, &candidate, &be, copy).map(|_| true)?,
+                    None => self.promote_no_replace(&backup, &source, "ROLLBACK_FAILED", Some(&be), true, be.mtime_ns.is_some())?.1,
+                };
                 if !removed {
                     arts.get_mut("replacementBackup").unwrap().state = ArtifactState::CleanupPending;
                 } else {
@@ -591,10 +605,10 @@ impl Tx {
             persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::BackupRestored).artifact(persisted.as_ref()).pending(&pending))?;
             Ok(Saved { final_path: source.clone(), output_bytes: 0, phase: Some(ReplacementPhase::BackupRestored), owned_paths: paths.clone(), owned_artifacts: arts.clone(), cleanup_pending: pending })
         })();
-        r.map_err(|_| {
+        r.map_err(|e| {
             let pending = cleanup_pending_of(&arts);
             let _ = persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::RollbackFailed).artifact(persisted.as_ref()).pending(&pending));
-            let mut f = txe("ROLLBACK_FAILED");
+            let mut f = if e.code == BACKUP_UNPROVEN { e } else { txe("ROLLBACK_FAILED") };
             f.cleanup_pending = Some(pending);
             f
         })
@@ -840,7 +854,7 @@ impl Tx {
             let rolled = match self.rollback_replacement(&rop) {
                 Ok(r) => r,
                 Err(re) => {
-                    if re.tx && re.code == "ROLLBACK_FAILED" {
+                    if re.tx && ["ROLLBACK_FAILED", BACKUP_UNPROVEN].contains(&re.code.as_str()) {
                         return Err(re);
                     }
                     let mut f = txe("ROLLBACK_FAILED");

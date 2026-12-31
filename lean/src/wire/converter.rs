@@ -784,6 +784,7 @@ fn paused_words(why: &str, code: Option<&str>) -> String {
         "vehicle" => "Another vehicle comes first on its devices. Choose other devices for this one in the Encoder tab, or wait.".into(),
         "benchmark" => "A speed test is running. It goes on once that has ended.".into(),
         "resume-failed" => format!("It could not be resumed ({}). It is tried again by itself; check the server's free space and the vehicle's share.", code.unwrap_or("OPERATION_FAILED")),
+        "interrupted" if code == Some(crate::converter::staging::BACKUP_UNPROVEN) => "The original of a clip cannot be read back, or has changed. It is kept as BACKUP-… beside the converted clip. Press Resume in the Encoder tab to try again, or set the job aside to leave both files as they are.".into(),
         "interrupted" => "It was stopped while a clip was being saved. Press Resume in the Encoder tab.".into(),
         "recovering" => "It was interrupted and has not been put right yet. Press Resume in the Encoder tab.".into(),
         "share" => "The vehicle's share does not answer. Check that it is on and connected; the conversion then goes on by itself.".into(),
@@ -1864,6 +1865,7 @@ mod cheap_now_tests {
         assert!(rows(true).is_empty());
         assert_eq!(db.get(PAUSED_TOLD).unwrap(), Some(json!({})));
         assert!(paused_words("resume-failed", Some("ENOSPC")).contains("(ENOSPC)"));
+        assert!(paused_words("interrupted", Some("BACKUP_UNPROVEN")).contains("BACKUP-…") && paused_words("interrupted", None).contains("being saved"));
     }
 
     #[test]

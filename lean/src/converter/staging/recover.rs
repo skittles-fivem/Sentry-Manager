@@ -217,23 +217,24 @@ impl Tx {
                 self.read_exact_artifact(&source, &artifact, "FINAL_VALIDATION_FAILED", None)?;
                 persist(op, Snap::new(&paths, &arts).step("recovery-delete-backup-intent").artifact(pa))?;
                 let mut pending = vec![];
-                match self.remove_replacement_backup(&backup, arts.get("replacementBackup"), &source, &artifact, None, None, None) {
-                    Ok(_) => {
-                        paths.shift_remove("replacementBackup");
-                        arts.shift_remove("replacementBackup");
+                // (not removed: every record stays as it is, for the next try to go on from)
+                if let Err(e) = self.remove_replacement_backup(&backup, arts.get("replacementBackup"), &source, &artifact, None, None, None) {
+                    let failed = e.tx && e.code == "OWNED_CLEANUP_FAILED";
+                    if (failed || e.code == "UNSAFE_OWNED_PATH") && lstat_or_none(&backup)?.is_some() {
+                        return Err(backup_unproven(&backup, &e));
                     }
-                    Err(e) if e.tx && e.code == "OWNED_CLEANUP_FAILED" => {
-                        arts.get_mut("replacementBackup").unwrap().state = ArtifactState::CleanupPending;
-                        pending.push("replacementBackup".into());
+                    // (gone, and only its folder could not be synced)
+                    if !failed || !self.find_quarantined(&backup, arts.get("replacementBackup"))?.is_empty() {
+                        return Err(e);
                     }
-                    Err(e) => return Err(e),
                 }
+                paths.shift_remove("replacementBackup");
+                arts.shift_remove("replacementBackup");
                 snapshot_cleanup(self, pa, &mut paths, &mut arts, &mut pending)?;
                 paths.shift_remove("replacementCandidate");
                 arts.shift_remove("replacementCandidate");
-                let phase = if arts.contains_key("replacementBackup") { ReplacementPhase::FinalValidated } else { ReplacementPhase::BackupDeleted };
-                persist(op, Snap::new(&paths, &arts).phase(phase.clone()).artifact(pa).pending(&pending))?;
-                Ok(Recovered::phase(phase, paths, arts, pending))
+                persist(op, Snap::new(&paths, &arts).phase(ReplacementPhase::BackupDeleted).artifact(pa).pending(&pending))?;
+                Ok(Recovered::phase(ReplacementPhase::BackupDeleted, paths, arts, pending))
             }
             "restore-backup" => {
                 let rop = self.rollback_op(op, &source, &source_root, &paths, &arts, &artifact);

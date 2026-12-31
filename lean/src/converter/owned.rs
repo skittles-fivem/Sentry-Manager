@@ -221,6 +221,7 @@ pub fn hash_handle(f: &mut File, size: u64) -> io::Result<(String, u64)> {
 /// openVerified: open without following links and prove it is the expected
 /// file. The handle stays open for the caller's next step.
 pub fn open_verified(target: &Path, e: &Expected, identity_only: bool) -> io::Result<Opened> {
+    test_hook("verify-open", target, target)?;
     let mut f = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(target) {
         Ok(f) => f,
         Err(err) => {
@@ -521,19 +522,28 @@ pub struct ReplaceResult {
 /// `expected_target` names (device, inode) with that same file at `keep`.
 pub fn replace_over(from: &Path, to: &Path, keep: &Path, expected: &Expected, target_dev: &str, target_ino: &str, identity_only: bool) -> io::Result<ReplaceResult> {
     test_hook("replace-before", from, to)?;
-    let r = replace_over_inner(from, to, keep, expected, target_dev, target_ino, identity_only)?;
+    let r = replace_over_inner(from, to, Some(keep), expected, target_dev, target_ino, identity_only)?;
+    test_hook("replace-after", from, to)?;
+    Ok(r)
+}
+
+/// rename(2) the verified `from` over `to`, which must still be the file `target_dev`:`target_ino`
+/// (whose only name goes with it).
+pub fn replace_known(from: &Path, to: &Path, expected: &Expected, target_dev: &str, target_ino: &str, identity_only: bool) -> io::Result<ReplaceResult> {
+    test_hook("replace-before", from, to)?;
+    let r = replace_over_inner(from, to, None, expected, target_dev, target_ino, identity_only)?;
     test_hook("replace-after", from, to)?;
     Ok(r)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn replace_over_inner(from: &Path, to: &Path, keep: &Path, expected: &Expected, target_dev: &str, target_ino: &str, identity_only: bool) -> io::Result<ReplaceResult> {
+fn replace_over_inner(from: &Path, to: &Path, keep: Option<&Path>, expected: &Expected, target_dev: &str, target_ino: &str, identity_only: bool) -> io::Result<ReplaceResult> {
     let distinct = {
-        let (a, b, c) = (resolve(from), resolve(to), resolve(keep));
-        a != b && b != c && a != c
+        let (a, b, c) = (resolve(from), resolve(to), keep.map(resolve));
+        a != b && c.is_none_or(|c| b != c && a != c)
     };
-    if !valid_path(from) || !valid_path(to) || !valid_path(keep) || !distinct {
-        return Err(code_err("ENOTSUP", "Replacing requires three distinct absolute paths."));
+    if !valid_path(from) || !valid_path(to) || keep.is_some_and(|k| !valid_path(k)) || !distinct {
+        return Err(code_err("ENOTSUP", "Replacing requires distinct absolute paths."));
     }
     let no = |reason: String| ReplaceResult { replaced: false, ownership_mismatch: true, reason };
     if !valid_expected(expected) || !digits(target_dev) || !digits(target_ino) {
@@ -550,7 +560,7 @@ fn replace_over_inner(from: &Path, to: &Path, keep: &Path, expected: &Expected, 
         Some(m) if m.dev().to_string() != target_dev || m.ino().to_string() != target_ino => Some(format!("dev:ino {}:{} != {}:{}", m.dev(), m.ino(), target_dev, target_ino)),
         Some(_) => None,
     };
-    let (at_to, at_keep) = (target_diff(&lstat(to)), target_diff(&lstat(keep)));
+    let (at_to, at_keep) = (target_diff(&lstat(to)), keep.and_then(|k| target_diff(&lstat(k))));
     if at_to.is_some() || at_keep.is_some() {
         let mut d = Vec::new();
         if let Some(x) = at_to {

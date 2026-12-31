@@ -1034,7 +1034,7 @@ impl Auto {
     /// Why a job is at rest, for the pages: { why, since, code }, None when it is not or that is
     /// not known now. `job`: its snapshot or summary. why: "owner", "window" (the hours),
     /// "off-peak", "devices" (none available), "vehicle" (another vehicle has them), "benchmark",
-    /// "resume-failed" (with its code; tried again), "interrupted" (a save: needs Resume),
+    /// "resume-failed" (with its code; tried again), "interrupted" (a save: needs Resume; with its code when the original could not be put back),
     /// "recovering" (an interruption being put right), "share" (away), "auto-off" (its vehicle's
     /// automatic conversion is), "unknown" (the record of the pauses was damaged).
     pub fn pause_reason(&self, job: &Value) -> Option<Value> {
@@ -1095,6 +1095,10 @@ impl Auto {
         }
         if why == "resume-failed" {
             out["code"] = json!(failed);
+        }
+        // (a clip whose original could not be proven, so it was not put back over the copy)
+        if why == "interrupted" && job["activeItemId"].as_str().is_some_and(|clip| super::service::backup_unproven(id, clip)) {
+            out["code"] = json!(super::staging::BACKUP_UNPROVEN);
         }
         Some(out)
     }

@@ -16,8 +16,10 @@
 //! The clip (node-reference/job-clip.mp4: 2 s, 12 fps, 320x240 H.264 with
 //! Tesla telemetry) was made by lean/parity/converterJobs.js clip.
 
+use super::super::error::CResult;
 use super::super::jobstore::{Manifest, Patch, StoreHooks};
 use super::super::runtime::{Converter, RuntimeOptions};
+use super::super::timeline::Timeline;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -163,6 +165,20 @@ fn config(base: &Path, mode: &str, network: &str, concurrency: i64) -> Value {
 
 fn open(base: &Path, ffmpeg: &str, ffprobe: &str, hooks: Option<Arc<dyn StoreHooks>>) -> Converter {
     open_with(base, ffmpeg, ffprobe, hooks, None)
+}
+
+/// A converter that does not look for sound (OlderTools).
+fn open_older(base: &Path) -> Option<Converter> {
+    let point = std::env::var("LEAN_CRASH_POINT").ok()?;
+    let c = Converter::open(RuntimeOptions {
+        tune: Some(Box::new(|o| {
+            o.read_host = Arc::new(super::cpu_gate::roomy_host);
+            o.tools = Arc::new(OlderTools(o.tools.clone()));
+        })),
+        hooks: Some(Arc::new(Point(point))),
+        ..RuntimeOptions::new(fs::canonicalize(base.join("data")).unwrap(), fs::canonicalize(base.join("temp")).unwrap(), "ffmpeg", "ffprobe")
+    });
+    Some(c.unwrap())
 }
 
 fn open_with(base: &Path, ffmpeg: &str, ffprobe: &str, hooks: Option<Arc<dyn StoreHooks>>, protection: Option<super::Protection>) -> Converter {
@@ -581,7 +597,7 @@ fn crash_child_entry() {
             ("backup-renamed", "promote-after" | "link-after") if to_backup => die(),
             ("before-final", "promote-before" | "replace-before") if final_move => die(),
             ("after-final", "promote-after" | "replace-after") if final_move => die(),
-            ("put-back", "promote-after" | "link-after") if final_move && f.starts_with("BACKUP-") => die(),
+            ("put-back", "promote-after" | "link-after" | "replace-after") if final_move && f.starts_with("BACKUP-") => die(),
             ("quarantined", "quarantined") if f.starts_with("BACKUP-") && t.starts_with(".sentry-owned-remove-") => die(),
             ("rolled-back", "promote-before" | "replace-before") if f.starts_with("TEMP-") && t.ends_with("front.mp4") => Err(std::io::Error::from_raw_os_error(libc::EPERM)),
             _ => Ok(()),
@@ -606,7 +622,8 @@ fn crash_child_entry() {
         }
     }));
     let kept = std::env::var("LEAN_CRASH_KEPT").is_ok_and(|v| v == "1");
-    let c = open_with(&base, &ffmpeg, &ffprobe, Some(Arc::new(Point(point.clone()))), kept.then(|| all_protected(Ok(true))));
+    let c = if std::env::var("LEAN_CRASH_OLDER").is_ok_and(|v| v == "1") { open_older(&base) } else { None };
+    let c = c.unwrap_or_else(|| open_with(&base, &ffmpeg, &ffprobe, Some(Arc::new(Point(point.clone()))), kept.then(|| all_protected(Ok(true)))));
     c.start().unwrap();
     if kept {
         // (a second stop, while the first one's save is put right)
@@ -650,6 +667,43 @@ fn crash_with(base: &Path, point: &str, mode: &str, network: &str, concurrency: 
         .unwrap()
 }
 
+/// The tools of a version that did not look for sound.
+struct OlderTools(Arc<dyn super::Tools>);
+impl super::Tools for OlderTools {
+    fn inspect_video(&self, source: &str, cancel: &Arc<std::sync::atomic::AtomicBool>) -> CResult<super::tools::Inspected> {
+        self.0.inspect_video(source, cancel)
+    }
+    fn read_timeline(&self, source: &str, cancel: &std::sync::atomic::AtomicBool) -> CResult<Timeline> {
+        self.0.read_timeline(source, cancel).map(|t| Timeline { other_tracks: false, ..t })
+    }
+    fn write_telemetry(&self, codec: &str, candidate: &str, timeline: &Timeline, cancel: &std::sync::atomic::AtomicBool) -> CResult<()> {
+        self.0.write_telemetry(codec, candidate, timeline, cancel)
+    }
+    fn verify(&self, r: &super::tools::VerifyRequest) -> super::super::verifier::Verdict {
+        self.0.verify(r)
+    }
+    fn select(&self, codec: &str) -> CResult<super::super::planner::Selected> {
+        self.0.select(codec)
+    }
+    fn select_cpu_fallback(&self, codec: &str) -> CResult<super::super::planner::Selected> {
+        self.0.select_cpu_fallback(codec)
+    }
+    fn ffmpeg_path(&self) -> &str {
+        self.0.ffmpeg_path()
+    }
+}
+
+/// `crash`, by a version that did not look for sound.
+fn crash_older(base: &Path, point: &str, no_links: bool) -> std::process::Output {
+    let exe = std::env::current_exe().unwrap();
+    Command::new(exe)
+        .args(["--exact", "converter::service::tests::crash_child_entry", "--nocapture", "--test-threads=1"])
+        .envs([("LEAN_CRASH_POINT", point), ("LEAN_CRASH_OLDER", "1"), ("LEAN_CRASH_NOLINKS", if no_links { "1" } else { "" })])
+        .env("LEAN_CRASH_BASE", base)
+        .output()
+        .unwrap()
+}
+
 /// Every clip protected, none, or not known.
 fn all_protected(answer: Result<bool, &'static str>) -> super::Protection {
     Arc::new(move |_: &Value, _: Option<&Value>| answer.map(|all| Arc::new(move |_: &Value| all) as super::ProtectedClips).map_err(str::to_string))
@@ -673,6 +727,9 @@ fn an_interrupted_save_keeps_the_original_of_a_clip_protected_since() {
         ("final-recorded", false, None),
         ("backup-renamed", true, None),
         ("final-recorded", true, None),
+        // (in the middle of the original's removal)
+        ("quarantined", false, None),
+        ("quarantined", false, Some("put-back-begun")),
         ("final-recorded", false, Some("put-back-begun")),
         ("final-recorded", false, Some("put-back")),
         ("backup-renamed", true, Some("put-back-begun")),
@@ -705,6 +762,145 @@ fn an_interrupted_save_keeps_the_original_of_a_clip_protected_since() {
             assert_eq!(leftovers(&base), Vec::<String>::new(), "{case}");
             fs::remove_dir_all(&base).unwrap();
         }
+    }
+}
+
+/// The file that holds the original beside its copy, by name.
+fn kept_beside(base: &Path) -> Option<PathBuf> {
+    fs::read_dir(base.join("footage").join(EVENT)).unwrap().map(|e| e.unwrap().path()).find(|p| {
+        let n = p.file_name().unwrap().to_string_lossy().to_string();
+        n.starts_with("BACKUP-") || n.starts_with(".sentry-owned-remove-")
+    })
+}
+
+/// The original of an interrupted save turns out to be damaged, or cannot be read, when the save is
+/// put right: in each state a stop can leave, whether the clip is protected, that is not known, or
+/// it is not. The copy has the clip's name, the original stays beside it, and the job says so and
+/// waits. Once the original reads as recorded, one Resume ends the job.
+#[test]
+fn an_interrupted_save_whose_original_cannot_be_proven_loses_neither_file() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    let _serial = super::super::owned::TEST_HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // (stopped at, without hard links, stopped once more while it is put right)
+    let cases = [
+        ("backup-renamed", true, None),
+        ("backup-recorded", true, None),
+        ("after-final", false, None),
+        ("final-recorded", false, None),
+        ("final-recorded", true, None),
+        ("quarantined", false, None),
+        ("quarantined", false, Some("put-back-begun")),
+        ("final-recorded", false, Some("put-back-begun")),
+        ("backup-renamed", true, Some("put-back-begun")),
+    ];
+    for (point, no_links, again) in cases {
+        for (damaged, answer) in [(true, Ok(true)), (false, Ok(true)), (true, Ok(false)), (false, Ok(false)), (true, Err("database is locked"))] {
+            if again.is_some() && answer != Ok(true) {
+                continue;
+            }
+            let case = format!("{point}, no links: {no_links}, again: {again:?}, damaged: {damaged}, {answer:?}");
+            let base = make_base("crash-unproven", 1);
+            let (names, before) = names_and_hashes(&base);
+            crash(&base, point, "replace", "direct", 1, no_links);
+            if let Some(again) = again {
+                crash_with(&base, again, "replace", "direct", 1, no_links, true);
+            }
+            let beside = kept_beside(&base).unwrap_or_else(|| panic!("{case}: the original is beside its copy"));
+            let good = fs::read(&beside).unwrap();
+            assert_eq!(good, fs::read(&fixtures().clip).unwrap(), "{case}");
+            if damaged {
+                use std::os::unix::fs::FileExt;
+                let at = good.len() / 2;
+                fs::File::options().write(true).open(&beside).unwrap().write_all_at(&[good[at] ^ 1], at as u64).unwrap();
+            } else {
+                // (as on a share that dropped: whoever opens it to read it back gets nothing)
+                let folder = fs::canonicalize(beside.parent().unwrap()).unwrap();
+                let is = move |p: &Path| p.parent() == Some(folder.as_path()) && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("BACKUP-") || n.to_string_lossy().starts_with(".sentry-owned-remove-"));
+                let is2 = is.clone();
+                *super::super::fs_hook::HOOK.write().unwrap() = Some(Arc::new(move |event: &str, p: &Path| (event == "read-open" && is(p)).then_some(0)));
+                *super::super::owned::TEST_HOOK.write().unwrap() = Some(Arc::new(move |event: &str, p: &Path, _: &Path| if event == "verify-open" && is2(p) { Err(std::io::Error::from_raw_os_error(libc::EIO)) } else { Ok(()) }));
+            }
+            let held = sha(&beside);
+            let c = open_with(&base, "ffmpeg", "ffprobe", None, Some(all_protected(answer)));
+            c.start().unwrap();
+            let id = c.store.list().unwrap()[0].id().to_string();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let job = c.service.when_idle(&id).unwrap();
+            if point == "quarantined" && answer == Ok(false) {
+                // (not protected, and the copy is good: the original's removal goes on where it stopped,
+                // or is left for later, the file that is not the recorded one as it is)
+                assert_eq!(codec_of(&base.join("footage").join(EVENT).join(&names[0])), "hevc", "{case}");
+                assert_eq!(kept_beside(&base).map(|p| sha(&p)), Some(held), "{case}");
+            } else {
+                assert_eq!((&job["state"], &job["recovery"]["action"]), (&json!("paused"), &json!("manual-intervention")), "{case}: {job}");
+                assert_eq!(job["items"][0]["resultCode"], "backup-unproven", "{case}: {job}");
+let pause = c.auto.pause_reason(&job).unwrap();
+                assert_eq!((&pause["why"], &pause["code"]), (&json!("interrupted"), &json!("BACKUP_UNPROVEN")), "{case}: what the paused job's line says");
+                let both = |case: &str| {
+                    let (now, hashes) = names_and_hashes(&base);
+                    assert_eq!(now.len(), 2, "{case}: {now:?}");
+                    assert_eq!((now[1].as_str(), hashes[1].as_str()), (format!("BACKUP-{}", names[0]).as_str(), held.as_str()), "{case}");
+                    assert_eq!(codec_of(&base.join("footage").join(EVENT).join(&now[0])), "hevc", "{case}: {} has its copy", now[0]);
+                };
+                both(&case);
+                // a Resume and a Cancel while it is still so change nothing
+                assert!(c.service.resume(&id).is_err() && c.service.cancel(&id).is_err(), "{case}");
+                both(&case);
+            }
+            *super::super::fs_hook::HOOK.write().unwrap() = None;
+            *super::super::owned::TEST_HOOK.write().unwrap() = None;
+            if job["state"] == "paused" {
+                fs::write(kept_beside(&base).unwrap(), &good).unwrap();
+                c.service.resume(&id).unwrap_or_else(|e| panic!("{case}: {e} {}", c.service.get(&id).unwrap()));
+                let job = c.service.when_idle(&id).unwrap();
+                assert_eq!(job["state"], "completed", "{case}: {job}");
+                // (put back, and asked again: converted once more when it is not protected)
+                let (now, hashes) = names_and_hashes(&base);
+                assert_eq!(now, names, "{case}");
+                let item = &job["items"][0];
+                match answer {
+                    Ok(true) => assert_eq!((&item["resultCode"], &hashes), (&json!("protected"), &before), "{case}"),
+                    Ok(false) => assert_eq!((&item["resultCode"], codec_of(&base.join("footage").join(EVENT).join(&now[0])).as_str()), (&json!("converted"), "hevc"), "{case}"),
+                    Err(_) => assert_eq!((&item["resultCode"], &hashes), (&json!("protection-unreadable"), &before), "{case}"),
+                }
+                assert_eq!(leftovers(&base), Vec::<String>::new(), "{case}");
+            }
+            c.shutdown();
+            fs::remove_dir_all(&base).unwrap();
+        }
+    }
+}
+
+/// A save an older version began, of a clip with sound: its original stays, or is back at its name.
+#[test]
+fn an_interrupted_save_keeps_the_original_of_a_clip_with_sound() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    use std::os::unix::process::ExitStatusExt;
+    for (point, no_links) in [("slot-entered", false), ("backup-renamed", false), ("backup-renamed", true), ("after-final", false), ("final-recorded", false), ("quarantined", false)] {
+        let case = format!("{point}, no links: {no_links}");
+        let base = make_base("crash-sound", 1);
+        let clip = base.join("footage").join(EVENT).join(clip_name(0));
+        let made = Command::new("ffmpeg").args(["-v", "error", "-y", "-i"]).arg(&fixtures().clip).args(["-f", "lavfi", "-i", "sine=duration=1", "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-use_editlist", "0"]).arg(&clip).status().unwrap();
+        assert!(made.success());
+        let had = names_and_hashes(&base);
+        let died = crash_older(&base, point, no_links);
+        assert_eq!(died.status.signal(), Some(libc::SIGKILL), "{case}: {}", String::from_utf8_lossy(&died.stderr));
+        let c = open(&base, "ffmpeg", "ffprobe", None);
+        c.start().unwrap();
+        let id = c.store.list().unwrap()[0].id().to_string();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let job = c.service.when_idle(&id).unwrap();
+        c.shutdown();
+        assert_eq!((&job["state"], &job["items"][0]["resultCode"]), (&json!("completed"), &json!("extra-track")), "{case}: {job}");
+        assert_eq!(names_and_hashes(&base), had, "{case}");
+        assert_eq!(leftovers(&base), Vec::<String>::new(), "{case}");
+        fs::remove_dir_all(&base).unwrap();
     }
 }
 

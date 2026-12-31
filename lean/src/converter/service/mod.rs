@@ -198,6 +198,22 @@ pub fn failure_detail(job: &str, item: &str) -> Option<String> {
     g.as_ref().and_then(|m| m.of.get(&(job.to_string(), item.to_string())).map(|d| d.text.clone()))
 }
 
+/// The clips parked with their original beside the converted copy, not proven (BACKUP_UNPROVEN), as
+/// (job id, item id). In memory only: a start that puts a job right looks at the files again.
+static UNPROVEN: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+pub fn set_backup_unproven(job: &str, item: &str, unproven: bool) {
+    let mut u = UNPROVEN.lock().unwrap_or_else(|p| p.into_inner());
+    u.retain(|(j, i)| (j.as_str(), i.as_str()) != (job, item));
+    if unproven {
+        u.push((job.to_string(), item.to_string()));
+    }
+}
+
+pub fn backup_unproven(job: &str, item: &str) -> bool {
+    UNPROVEN.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|(j, i)| (j.as_str(), i.as_str()) == (job, item))
+}
+
 /// A failed clip's snapshot with its refusal detail; one this process never
 /// saw (the clip failed before a restart) says so.
 fn with_failure_detail(job: &str, v: &Value) -> Option<Value> {
@@ -487,6 +503,9 @@ pub const LEFT_RESULTS: [&str; 4] = [CUT_OFF_RESULT, DAMAGED_RESULT, TIMING_RESU
 pub const PROTECTED_RESULT: &str = "protected";
 /// which clips are protected could not be read, so no original is replaced
 pub const PROTECTION_UNREADABLE: &str = "PROTECTION_UNREADABLE";
+/// the result of a clip whose replace stopped with the converted copy at its name and the original
+/// beside it, which cannot be read or is not the file recorded: both are kept, and the job waits
+pub const BACKUP_UNPROVEN_RESULT: &str = "backup-unproven";
 /// a file changed this lately may still be written: what is wrong with it is not taken for damage
 pub const SETTLED_MS: f64 = 10.0 * 60_000.0;
 
@@ -1750,6 +1769,7 @@ impl Service {
                 self.0.jobs.lock().unwrap().remove(id);
             }
             self.0.o.store.discard(id).map_err(Fail::from)?;
+            UNPROVEN.lock().unwrap_or_else(|p| p.into_inner()).retain(|(j, _)| j != id);
             self.emit_raw("discarded", id, None, vec![]);
             Ok(json!({ "jobId": id, "discarded": true }))
         })

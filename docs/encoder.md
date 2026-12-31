@@ -209,6 +209,13 @@ or after it, counts as protected until the next scan shows which drive it
 belongs to. A separate destination converts protected clips too, as it never
 touches an original.
 
+**An original is put back only once it is proven.** The server first reads the
+kept original in full, then gives it the clip's name in one step in place of
+the converted copy. When it cannot be read, or is not the file that was
+recorded, nothing is removed: the converted copy stays at the clip's name, the
+original stays beside it as `BACKUP-<name>`, and the job is paused and says so.
+*Resume* tries again; setting the job aside leaves both files as they are.
+
 **Clips with sound keep their original.** The converted file holds the video
 and its driving data, nothing else. Tesla's own clips have no other track. A
 clip that has one (sound added by another program, for example) is left as it

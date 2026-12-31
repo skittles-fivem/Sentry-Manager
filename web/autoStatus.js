@@ -28,6 +28,8 @@ const PAUSED_WHY = {
 function pausedWhy(pause) {
   if (!Object.hasOwn(PAUSED_WHY, pause?.why)) return '';
   const words = PAUSED_WHY[pause.why];
+  // (what its Resume could not put right)
+  if (pause.why === 'interrupted' && codeWords(pause.code)) return `${codeWords(pause.code)}. Press Resume to try again, or set the job aside to leave both files as they are`;
   if (pause.why !== 'resume-failed' || !pause.code) return words;
   return words.replace('go on.', `go on (${codeWords(pause.code) || resultText(pause.code).toLowerCase()}).`);
 }

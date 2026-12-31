@@ -2362,7 +2362,7 @@ impl Service {
             super::super::say::warn_each("clip-failure", format!("[CONVERTER] Unexpected clip failure: {e:?}"));
         }
         let ownership = Self::ownership_for(rt, item_id);
-        if ownership.as_ref().is_some_and(|o| o.paths.contains_key("replacementBackup")) || e.is("ROLLBACK_FAILED") || e.replacement_record_stale {
+        if ownership.as_ref().is_some_and(|o| o.paths.contains_key("replacementBackup")) || e.is("ROLLBACK_FAILED") || e.is(staging::BACKUP_UNPROVEN) || e.replacement_record_stale {
             {
                 let mut s = rt.lock();
                 if !s.recovery_required {
@@ -2375,7 +2375,9 @@ impl Service {
             self.terminate_children(rt);
             Self::wake_paused(rt);
             let phase = rt.manifest().replacement_phase().unwrap_or(ReplacementPhase::RollbackFailed);
-            self.item_patch(rt, item_id, vec![("state", Some(ItemState::Processing.into())), ("resultCode", Some(json!("recovery-required"))), ("failure", None)], vec![
+            let unproven = e.is(staging::BACKUP_UNPROVEN);
+            super::set_backup_unproven(rt.manifest().id(), item_id, unproven);
+            self.item_patch(rt, item_id, vec![("state", Some(ItemState::Processing.into())), ("resultCode", Some(json!(if unproven { super::BACKUP_UNPROVEN_RESULT } else { "recovery-required" }))), ("failure", None)], vec![
                 ("state", JobState::Paused.into()),
                 ("activeItemId", json!(item_id)),
                 ("replacementPhase", phase.clone().into()),

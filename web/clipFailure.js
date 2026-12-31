@@ -98,6 +98,7 @@ const CODE_WORDS = [
     ['whyExists', 'another file has its name already', 'destination-collision replacement-collision partial-collision'],
     ['whyCleanup', 'temporary files are still to be removed', 'cleanup-pending completed-cleanup-pending converted-cleanup-pending owned-cleanup-failed'],
     ['whyRecovery', 'stopped while a file was being saved; resume the job', 'recovery-required manual-intervention recovery-failed rollback-failed replacement-record-stale'],
+    ['whyBackupUnproven', 'the original of a clip can\'t be read back or has changed; it is kept as BACKUP-… beside the converted clip', 'backup-unproven'],
     ['whyStopped', 'stopped before it was done', 'cancelled interrupted node-withdrawn'],
     ['whyShare', 'the share did not answer', 'enotconn enetdown ehostunreach econnreset etimedout eio ehostdown estale eagain econnaborted enetunreach'],
     ['whyReadOnly', 'its folder is read-only', 'source-read-only erofs'],
