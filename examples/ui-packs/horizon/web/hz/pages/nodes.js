@@ -32,7 +32,7 @@ export default {
           <p class="mono small faint">${h(n.address)}</p>
           ${n.online ? '' : `<p class="small badtx">${h(n.error || '')}</p>`}
           <dl class="kv" style="margin-top:8px"><dt>${Array.isArray(n.devices) && n.devices.length ? 'Devices' : 'Encoders'}</dt><dd>${encOf(n)}</dd>
-            <dt>Clips</dt><dd class="num">${n.online && n.slots ? (n.encoding === null ? `${h(n.busy ?? 0)} of ${h(n.slots)} busy` : `${h(n.encoding)} of ${h(n.slots)} converting${n.busy > n.encoding ? ` · ${h(n.busy - n.encoding)} waiting` : ''}`) : '—'}</dd>
+            <dt>Clips</dt><dd class="num">${benches[n.id]?.state === 'running' ? 'a dyno run is on' : n.online && n.slots ? (n.encoding === null ? `${h(n.busy ?? 0)} of ${h(n.slots)} busy` : `${h(n.encoding)} of ${h(n.slots)} converting${n.busy > n.encoding ? ` · ${h(n.busy - n.encoding)} waiting` : ''}`) : '—'}</dd>
             <dt>Paired</dt><dd>${h(stamp(n.pairedAt))}</dd><dt>Fingerprint</dt><dd class="mono small wrap-any">${h(n.fingerprint || '—')}</dd></dl>
           <div class="nsub"><b class="small">Vehicles first</b><p class="small faint">${list.length ? "Automatic conversion sends these vehicles' clips here first, in this order." : 'None: it helps whichever vehicle is converting.'}</p>
             ${list.length ? `<ol class="carlist">${list.map((id, i) => `<li><span class="num faint">${i + 1}</span><span class="grow">${h(carName(id))}</span><button class="btn icon ghost" type="button" data-up="${h(n.id)}" data-car="${h(id)}" aria-label="Move ${h(carName(id))} up"${i ? '' : ' disabled'}>${ico('up')}</button><button class="btn icon ghost" type="button" data-rm="${h(n.id)}" data-car="${h(id)}" aria-label="Remove ${h(carName(id))}">${ico('x')}</button></li>`).join('')}</ol>` : ''}

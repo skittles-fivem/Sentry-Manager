@@ -99,7 +99,7 @@ async function renderPage(page, ctx) {
         <div class="node-name"><b>${esc(n.name)}</b><span class="muted small mono">${esc(n.address)}</span></div>
         <div>${n.online ? '<span class="chip green"><span class="dot ok"></span>Online</span>' : `<span class="chip red"><span class="dot bad"></span>Offline</span><div class="muted small words">${esc(n.error || '')}</div>`}</div>
         <div class="small node-encoders">${nodeEncoders(n)}</div>
-        <div class="small node-clips">${n.online && n.slots ? (n.encoding === null ? `${n.busy ?? 0} of ${n.slots} busy` : `${n.encoding} of ${n.slots} converting${n.busy > n.encoding ? ` · ${n.busy - n.encoding} waiting` : ''}`) : '—'}</div>
+        <div class="small node-clips">${benches[n.id]?.state === 'running' ? 'a benchmark is running' : n.online && n.slots ? (n.encoding === null ? `${n.busy ?? 0} of ${n.slots} busy` : `${n.encoding} of ${n.slots} converting${n.busy > n.encoding ? ` · ${n.busy - n.encoding} waiting` : ''}`) : '—'}</div>
         <div class="node-actions">${n.online && !benches[n.id] ? `<button class="btn sm" data-bench-start="${esc(n.id)}" data-codec="h265"${benchRunning ? ' disabled' : ''}>Benchmark</button>${n.encoders?.av1 ? `<button class="btn sm" data-bench-start="${esc(n.id)}" data-codec="av1"${benchRunning ? ' disabled' : ''}>Benchmark AV1</button>` : ''}` : ''}<button class="btn sm" data-rename-node="${esc(n.id)}">Rename</button><button class="btn sm" data-address-node="${esc(n.id)}">Change address</button><button class="btn sm" data-remove-node="${esc(n.id)}">Remove</button></div></div>${benchPanel(n)}${carsPanel(n)}${trustPanel(n)}</section>`,
     )
     .join('');
