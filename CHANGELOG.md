@@ -6,7 +6,7 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
-## Next build (waiting): Faster, smaller conversions, and encoding settings per device and node
+## Next build (waiting): Faster, smaller conversions
 
 _On `release/next-update`, not published yet. It gets its build number when it is._
 
@@ -19,6 +19,13 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 
 - Cars with the older cameras (HW3): a server without a graphics card converts more of their front camera clips at once. They were planned as if they needed as much memory as the big HW4 ones.
 - A clip that fails with a tuned setting is converted again with the usual ones. The checks before an original is replaced are the same as before.
+
+## Build 196: Encoding settings per device and node
+
+_December 31, 2026_
+
+### Improved
+
 - Nodes: with every device of this server set to Off, a clip the node's graphics card cannot encode is encoded on the node's CPU instead of failing. The node needs this build as well.
 - Encoding per vehicle: a number for this server's GPU and CPU and for each node, in place of one "Clips at once" that did not say what it used and left the nodes idle. A vehicle set up for the first time uses its nodes too.
 - Encoder in Horizon, Flux and Aurora: a running job always shows its number per GPU, CPU and node. In Horizon, a job that runs only on this server says that the nodes are not used, and one button gives it the numbers of the tune-up sheet.
