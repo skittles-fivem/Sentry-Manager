@@ -6,7 +6,7 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
-## Next build (waiting): Faster conversions
+## Next build (waiting): Faster, smaller conversions, and encoding settings per device and node
 
 _On `release/next-update`, not published yet. It gets its build number when it is._
 
@@ -19,6 +19,17 @@ _On `release/next-update`, not published yet. It gets its build number when it i
 
 - Cars with the older cameras (HW3): a server without a graphics card converts more of their front camera clips at once. They were planned as if they needed as much memory as the big HW4 ones.
 - A clip that fails with a tuned setting is converted again with the usual ones. The checks before an original is replaced are the same as before.
+- Nodes: with every device of this server set to Off, a clip the node's graphics card cannot encode is encoded on the node's CPU instead of failing. The node needs this build as well.
+- Encoding per vehicle: a number for this server's GPU and CPU and for each node, in place of one "Clips at once" that did not say what it used and left the nodes idle. A vehicle set up for the first time uses its nodes too.
+- Encoder in Horizon, Flux and Aurora: a running job always shows its number per GPU, CPU and node. In Horizon, a job that runs only on this server says that the nodes are not used, and one button gives it the numbers of the tune-up sheet.
+
+### Fixed
+
+- Encoder: a clip that a node (helper server) did not convert says why, such as too little free disk space on the node, instead of only "the encode failed". When the node's own encoder fails, for example because its graphics card has too many encodes at once, that shows too, once the node has this build as well.
+- A graphics card that failed its first test, for example because it was busy or still starting, is tested again after a minute and then less and less often, on a node and on this server. Before, it was not used until a restart.
+- Nodes: a node that is converting now tests a graphics card it has not used yet, and one with a slow test still answers in time. Before, this server took it for a node without a graphics card.
+- Automatic conversion: clips that are already converted no longer count as new. Before, a vehicle with new or changed settings could start a job of thousands of clips that were all skipped.
+- Encoder in Horizon: skipped clips no longer count as laps done, a long count stays inside its ring, and while the job looks for clips it shows how many it has checked, so it no longer looks stuck. Flux shows that count as well.
 
 ## Build 195: Quicker, and fewer small annoyances
 

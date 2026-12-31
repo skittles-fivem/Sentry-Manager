@@ -89,7 +89,8 @@ impl NodeLanes for FromNodes {
         self.0.list_checked().map_err(|e| e.message)
     }
     fn encode(&self, request: crate::nodes::main_side::EncodeRequest) -> Result<RemoteEncode, String> {
-        let child = self.0.encode(request).map_err(|e| e.code.to_string())?;
+        // (in words: a clip that fails for it shows them)
+        let child = self.0.encode(request).map_err(|e| e.message)?;
         let killer = child.killer.clone();
         Ok(RemoteEncode { events: child.events, kill: Arc::new(move |signal: &str| {
             killer.kill(signal);
@@ -381,9 +382,17 @@ impl Service {
                 self.note_default_lane(rt, !plan.fallback);
             }
             if running() {
-                rt.lock().lane_plan = Some(plan);
+                let turned_on = {
+                    let mut s = rt.lock();
+                    let off = s.own_lanes_off();
+                    s.lane_plan = Some(plan);
+                    off && !s.own_lanes_off()
+                };
                 self.start_missing_workers(rt);
                 self.withdraw_from_nodes(rt);
+                if turned_on {
+                    self.withdraw_cpu_waits(rt);
+                }
             }
         }
         Ok(Snap::of(&rt.manifest()))

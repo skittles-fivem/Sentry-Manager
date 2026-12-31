@@ -482,7 +482,8 @@ fn exchange(stream: &mut Tls, node: &Target, method: &str, path: &str, headers: 
                             }
                         }
                         Err(e) => {
-                            return Err(NodeError::new(format!("The node connection failed ({}).", errno_name(&e)), 502, "NODE_UNREACHABLE"));
+                            // (the clip itself, not the connection)
+                            return Err(NodeError::new(format!("This server could not read the clip ({}).", errno_name(&e)), 502, "NODE_UNREACHABLE"));
                         }
                     }
                 }

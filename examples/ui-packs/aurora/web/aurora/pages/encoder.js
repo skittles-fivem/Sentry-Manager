@@ -116,7 +116,7 @@ export default {
       const veh = state.vehicles.find((x) => footageRoot(x) === cfg.sourceRoot || x.root === cfg.sourceRoot);
       const saved = snap.summary?.savedBytes ?? snap.counters?.savedBytes ?? 0;
       const src = snap.summary?.sourceVideoBytes ?? snap.counters?.sourceVideoBytes ?? 0;
-      const lanes = Array.isArray(cfg.lanes) && cfg.lanes.length ? cfg.lanes : null;
+      const lanes = window.SentryVehicleEncoding.deviceLanes(cfg, devAnswer);
       const prog = snap.progress || {};
       const since = pausedLine(snap, clockPref.h24);
       const headHtml = `<p class="muted small">${esc(veh?.name || cfg.sourceRoot || '')} · ${esc(CODEC[cfg.codec] || cfg.codec || '')} · ${esc((PROFILES.find((x) => x[0] === cfg.profileId) || [])[1] || (cfg.profileId === 'smallest' ? 'Smallest (CPU only)' : cfg.profileId) || '')}${cfg.qualityLevel ? ` (${esc(cfg.qualityLevel)})` : ''} · ${cfg.outputMode === 'replace' ? 'replacing originals' : 'separate folder'} · verify ${esc(cfg.verifyMode || 'full')}${cfg.autoConvert ? ' · automatic' : ''}</p>
@@ -540,7 +540,7 @@ export default {
         const id = lane.dataset.lane;
         const delta = Number(lane.dataset.step);
         if (lane.dataset.live === '1' && snap) {
-          const running = jobLanes(devices, snap.config.lanes);
+          const running = jobLanes(devices, window.SentryVehicleEncoding.deviceLanes(snap.config, devAnswer));
           const cur = devices.map((d) => ({ device: d.id, concurrency: running.get(d.id) || 0 }));
           const row = cur.find((l) => l.device === id) || (cur.push({ device: id, concurrency: 0 }), cur[cur.length - 1]);
           row.concurrency = Math.max(0, Math.min(64, row.concurrency + delta));

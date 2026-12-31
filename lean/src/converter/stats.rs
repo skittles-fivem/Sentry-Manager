@@ -290,7 +290,8 @@ impl Track {
         let api = api_of(enc);
         let device = lane_of(&top).and_then(|l| l.1).or_else(|| top["device"].as_str().map(str::to_string));
         let hardware = top["hardware"] == true || api.is_some_and(|a| a != "cpu");
-        let is_cpu = device.as_deref() == Some("cpu");
+        // (a node's CPU encodes what its GPU cannot, in that GPU's lane)
+        let is_cpu = device.as_deref() == Some("cpu") || (top["remote"] == true && api == Some("cpu"));
         let last = json!({
             "encoder": if enc.is_empty() { Value::Null } else { json!(enc) }, "api": api, "codec": codec_of(enc),
             "fps": self.average(t, window).map(num), "at": t,

@@ -177,3 +177,13 @@ fn convert_stats_average_the_day_name_the_device_late_and_keep_nodes_apart() {
     assert_eq!(api_of("h264_v4l2m2m"), Some("v4l2m2m"));
     assert_eq!(codec_of("librav1e"), Some("av1"));
 }
+
+#[test]
+fn a_clip_a_nodes_cpu_encodes_in_its_gpus_lane_counts_as_the_cpus() {
+    let of = |encoder: &str| {
+        let live = worker(json!({ "encoder": encoder, "hardware": true, "remote": true, "device": null, "deviceId": "node:abcdefabcdef@pci:0000:03:00.0" }));
+        Track { samples: vec![], last: None }.add(0, &[live], 1000)["ref"].clone()
+    };
+    assert_eq!(of("libx265"), json!({ "hardware": false, "device": null, "api": "cpu" }));
+    assert_eq!(of("hevc_vaapi"), json!({ "hardware": true, "device": "pci:0000:03:00.0", "api": "vaapi" }));
+}

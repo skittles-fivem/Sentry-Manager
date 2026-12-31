@@ -29,7 +29,7 @@
     INVALID_BITRATE: 'Enter a bitrate from 0.25 to 100 Mbps.',
     INVALID_GROUP_SELECTION: 'Pick at least one kind of clip.',
     INVALID_CONCURRENCY: 'Clips at once: a number from 1 to 64.',
-    INVALID_LANES: 'The saved devices are not valid any more: set them again in the Encoder.',
+    INVALID_LANES: 'These device numbers can’t be used: 1 to 64 clips at once in total, on up to 16 devices.',
     INVALID_AUTO_WINDOW: 'The time window needs a start and an end that differ.',
     SOURCE_READ_ONLY: 'This vehicle’s folder is read-only for this server, so its originals can’t be replaced. Give the server write access to it, or choose a separate folder.',
     SOURCE_UNAVAILABLE: 'The vehicle’s footage can’t be reached right now (is the share connected?).',
@@ -81,6 +81,7 @@
     const names = order.filter((g) => included.has(g)).map((g) => label(GROUPS, g));
     return names.length ? names.join(' → ') : '—';
   }
+  const lanesKey = (lanes) => (lanes || []).map((l) => `${l.device} ${l.concurrency}`).sort().join('\n');
   const nodeOf = (id) => (String(id).startsWith('node:') ? String(id).split('@')[0] : null);
   /** A saved lane's device in words. `devices`: the server's list, or nothing when it could not be read. */
   function deviceName(id, devices) {
@@ -102,6 +103,66 @@
     }
     const n = Number(config.concurrency) || 1;
     return `${config.profileId === 'smallest' ? 'This server’s CPU' : 'This server’s default device'}, ${n} clip${n === 1 ? '' : 's'} at once`;
+  }
+  /** The device a number without devices converts on: this server's default one. */
+  const namedDefault = (answer, codec) => answer?.defaultDevices?.[codec] || answer?.defaultDevice || null;
+  /** The same, or where the server names none (a single GPU: it may not encode this codec) the likely one. */
+  function defaultDeviceId(answer, codec) {
+    const list = (Array.isArray(answer?.devices) ? answer.devices : []).filter(Boolean);
+    return namedDefault(answer, codec)
+      || (list.find((d) => d.kind !== 'node' && d.kind !== 'cpu') || list.find((d) => d.kind === 'cpu'))?.id || null;
+  }
+  /**
+   * What a job converts with, per device: its lanes, or its one number on the
+   * default device. null where there is nothing to divide: a single device, or
+   * Smallest (this server's CPU only). `answer`: the server's devices answer.
+   */
+  function deviceLanes(config, answer) {
+    if (!config || config.profileId === 'smallest') return null;
+    if (usesLanes(config)) return config.lanes;
+    const device = answer?.devices?.length > 1 ? defaultDeviceId(answer, config.codec) : null;
+    return device ? [{ device, concurrency: Number(config.concurrency) || 1 }] : null;
+  }
+  /**
+   * The devices to set a number for, by server: this one first, then each
+   * node: [{ name, node, online, rows: [{ id, label, count }] }]. `config`: the
+   * saved settings, or null for a vehicle set up for the first time (each GPU
+   * and node takes part). A saved device that is not listed now keeps its row.
+   */
+  function deviceRows(config, answer) {
+    const list = (Array.isArray(answer?.devices) ? answer.devices : []).filter((d) => d?.id);
+    if (!list.length) return [];
+    const isNode = (d) => d.kind === 'node' || nodeOf(d.id) !== null;
+    const counts = new Map();
+    // (Smallest uses none of them: its number is the default device's once another size is chosen)
+    for (const l of (config && deviceLanes(config.profileId === 'smallest' ? { ...config, profileId: 'balanced' } : config, answer)) || []) {
+      // (a whole node's lane, saved before nodes listed their GPUs, is its default device's)
+      const row = list.some((d) => d.id === l.device) ? l.device : list.find((d) => nodeOf(l.device) === l.device && d.isDefault === true && nodeOf(d.id) === l.device)?.id || l.device;
+      if (!counts.has(row)) counts.set(row, l.concurrency);
+    }
+    const gpu = list.some((d) => !isNode(d) && d.kind !== 'cpu');
+    const first = (d) => (isNode(d) ? (d.isDefault === false ? 0 : d.atOnce?.count || 1) : d.kind === 'cpu' ? (gpu ? 0 : 2) : 1);
+    const groups = new Map();
+    const add = (key, name, online, row) => {
+      if (!groups.has(key)) groups.set(key, { name, node: key !== '', online: false, rows: [] });
+      const g = groups.get(key);
+      g.online = g.online || online;
+      g.rows.push(row);
+    };
+    if (list.some((d) => !isNode(d))) groups.set('', { name: 'This server', node: false, online: true, rows: [] });
+    for (const d of list) {
+      const key = isNode(d) ? nodeOf(d.id) : '';
+      const prefix = d.nodeName ? `${d.nodeName} · ` : '';
+      const name = String(d.name || d.id);
+      const shown = d.deviceName || (prefix && name.startsWith(prefix) ? name.slice(prefix.length) : name);
+      add(key, key ? d.nodeName || name : 'This server', d.online !== false, { id: d.id, label: shown, count: config ? counts.get(d.id) || 0 : first(d) });
+      counts.delete(d.id);
+    }
+    for (const [id, count] of counts) {
+      const key = nodeOf(id) || '';
+      add(key, key ? 'A node' : 'This server', false, { id, label: deviceName(id, list), count });
+    }
+    return [...groups.values()];
   }
   function windowWords(settings, h24 = true) {
     const w = settings?.window;
@@ -262,6 +323,11 @@
 .ve-order{display:grid;gap:6px;margin:0;padding:0;list-style:none}
 .ve-order li{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .ve-order li span{flex:1;min-width:8em}
+.ve-devs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,130px),1fr));gap:8px 12px;align-items:end}
+.ve-node{display:grid;gap:8px;padding:10px 12px;border:1px solid color-mix(in srgb,currentColor 25%,transparent);border-radius:8px;min-width:0}
+.ve-node-h{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.ve-node-h b{overflow-wrap:anywhere}
+.ve-node-h span{opacity:.75;font-size:.88em}
 .ve-error{color:#e5484d;margin:0}
 .ve-line{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;font-size:.92em;min-width:0}
 .ve-line b{overflow-wrap:anywhere}
@@ -339,10 +405,18 @@
           const was = JSON.stringify(devices);
           tookDevices(devs);
           if (JSON.stringify(devices) === was) return;
-          // (an open editor is not drawn again: only its line of devices)
+          // (an open editor is not drawn again: only its devices, which nobody could set yet)
           if (!editing) { draw(); return; }
-          const line = el.querySelector('[data-ve-devices]');
-          if (line && draft) line.textContent = devicesWords(draft, devices);
+          const part = el.querySelector('[data-ve-devs]');
+          const form = el.querySelector('[data-ve-form]');
+          const car = cars.find((x) => x.id === editing);
+          if (!part || !form || !draft || !car || rowsIn(form)) return;
+          readForm(form);
+          // (a number typed before the list came is a change, not what the form opened with)
+          const typed = !usesLanes(draft) && draft.concurrency !== draft._opened?.concurrency;
+          part.innerHTML = devicesPart(draft, savedFor(state, folderOf(car)));
+          if (draft._opened) Object.assign(draft._opened, { lanes: typed ? null : openedLanes(form), codec: draft.codec });
+          sync(form);
         } catch (_) { /* this page was left */ }
       }, DEVICE_RETRIES[devicesTries++]);
     }
@@ -375,7 +449,6 @@
       const sizeValue = c.profileId;
       const order = Array.isArray(c.groupOrder) && c.groupOrder.length === 3 ? c.groupOrder : DEFAULT_ORDER;
       const included = new Set(c.includedGroups || []);
-      const lanes = Array.isArray(c.lanes) && c.lanes.length;
       // (what was typed, when the form is drawn again)
       const sched = draft._schedule;
       const w = sched || s.window;
@@ -411,9 +484,7 @@
             <ol class="ve-order">${order.map((g, i) => `<li data-ve-group="${g}"><label class="${k.check}"><input type="checkbox" name="group" value="${g}"${included.has(g) ? ' checked' : ''}> ${esc(label(GROUPS, g))}</label><span></span>
               <button type="button" class="${k.btn}" data-ve-up="${g}"${i === 0 ? ' disabled' : ''} aria-label="Earlier">↑</button><button type="button" class="${k.btn}" data-ve-down="${g}"${i === 2 ? ' disabled' : ''} aria-label="Later">↓</button></li>`).join('')}</ol>
             <p class="ve-hint">Converted in this order.</p></fieldset>
-          <fieldset><legend>Devices</legend>
-            ${lanes ? `<div data-ve-show="lanes"${sizeValue === 'smallest' ? ' hidden' : ''}><p data-ve-devices>${esc(devicesWords(c, devices))}</p><p class="ve-hint">Which GPUs, CPU and nodes convert, and how many clips each converts at once, are set in the Encoder under Parallel conversions. Saving here keeps them.</p></div>` : ''}
-            <div data-ve-show="count"${lanes && sizeValue !== 'smallest' ? ' hidden' : ''}><label class="${k.field} ve-field"><span>Clips at once</span><input class="${k.input}" type="number" name="concurrency" min="1" max="64" inputmode="numeric" value="${Number(c.concurrency) || 1}"></label><p class="ve-hint" data-ve-show="notsmallest"${sizeValue === 'smallest' ? ' hidden' : ''}>On this server’s default device. To use several GPUs or nodes, set them in the Encoder under Parallel conversions.</p></div>
+          <fieldset><legend>Devices</legend><div class="ve-form" data-ve-devs>${devicesPart(c, entry)}</div>
             <p class="ve-hint" data-ve-cpulimit role="status" hidden></p>
           </fieldset>
           <fieldset><legend>Automatic conversion</legend>
@@ -432,6 +503,33 @@
             ${entry && !entry.automatic ? `<button type="button" class="${k.btn}" data-ve-forget="${esc(v.id)}">Forget these settings</button>` : ''}</div>
         </form></section>`;
     }
+
+    /** One device to choose from needs no rows: its number has the device's name. */
+    const oneDevice = () => (devices?.length === 1 ? devices[0] : null);
+    // the editor's devices: a number for each, by server. `_typed`: what was typed, when it is drawn again
+    function devicesPart(c, entry) {
+      const small = c.profileId === 'smallest';
+      const one = oneDevice();
+      const groups = devices?.length && !(one && !usesLanes(c)) ? deviceRows(entry ? c : null, devicesAnswer) : [];
+      const typed = c._typed || {};
+      const box = (g) => {
+        const rows = g.rows.map((r) => ({ ...r, count: typed[r.id] ?? r.count }));
+        return `<div class="ve-node" role="group" aria-label="${esc(g.name)}"><div class="ve-node-h"><b>${esc(g.name)}</b>${g.node ? `<span>node · ${g.online ? 'online' : 'not reachable now'}</span>` : ''}</div>
+          <div class="ve-devs">${rows.map((r) => `<label class="${k.field} ve-field"><span>${esc(r.label)}</span><input class="${k.input}" type="number" name="lane" data-ve-lane="${esc(r.id)}" min="0" max="64" inputmode="numeric" value="${Number(r.count) || 0}"></label>`).join('')}</div></div>`;
+      };
+      const perDevice = groups.length
+        ? `<div data-ve-show="lanes" class="ve-form"${small ? ' hidden' : ''}><p class="ve-hint">How many clips each one converts at once. 0 is off.</p>${groups.map(box).join('')}</div>`
+        : usesLanes(c) ? `<div data-ve-show="lanes"${small ? ' hidden' : ''}><p data-ve-devices>${esc(devicesWords(c, devices))}</p><p class="ve-hint">The devices can’t be listed right now. Saving here keeps them.</p></div>` : '';
+      const name = one ? one.name || one.id : 'This server';
+      return `${perDevice}
+            <div data-ve-show="count"${perDevice && !small ? ' hidden' : ''}><label class="${k.field} ve-field"><span><span data-ve-show="notsmallest"${small ? ' hidden' : ''}>${esc(name)}</span><span data-ve-show="smallest"${small ? '' : ' hidden'}>This server’s CPU</span>: clips at once</span><input class="${k.input}" type="number" name="concurrency" min="1" max="64" inputmode="numeric" value="${Number(c.concurrency) || 1}"></label></div>`;
+    }
+    /** The numbers per device as the form has them ({ id: number }), null without such rows. */
+    function rowsIn(form) {
+      const rows = [...form.querySelectorAll('[data-ve-lane]')];
+      return rows.length ? Object.fromEntries(rows.map((i) => [i.dataset.veLane, Math.max(0, Math.min(64, Math.round(Number(i.value) || 0)))])) : null;
+    }
+    const lanesFrom = (rows) => Object.entries(rows).filter(([, n]) => n > 0).map(([device, concurrency]) => ({ device, concurrency }));
 
     /** The shared schedule as the form has it. */
     function scheduleIn(fd) {
@@ -453,13 +551,16 @@
       c.verifyMode = fd.get('verifyMode') || 'quick';
       c.includedGroups = fd.getAll('group');
       if (fd.has('concurrency')) c.concurrency = Number(fd.get('concurrency'));
+      c._typed = rowsIn(form);
+      if (c._typed) c.lanes = lanesFrom(c._typed);
       c._automatic = fd.get('automatic') === 'on';
       c._schedule = scheduleIn(fd);
       return c;
     }
     /** The draft with its devices as the Encoder has them now, unless the number at once was changed here. */
     function withDevices(c, now) {
-      if (!now || !(usesLanes(c) || c.concurrency === c._opened?.concurrency)) return c;
+      const same = c._typed && c.profileId !== 'smallest' ? lanesKey(c.lanes) === c._opened?.lanes : usesLanes(c) || c.concurrency === c._opened?.concurrency;
+      if (!now || !same) return c;
       // (Smallest saved meanwhile has no devices to take)
       if (usesLanes(c) && now.profileId === 'smallest') return c;
       return { ...c, lanes: now.lanes, concurrency: now.concurrency ?? c.concurrency };
@@ -499,12 +600,26 @@
         // what the form opened with: only what was changed in it replaces the shared schedule
         if (!draft._opened) {
           const fd = new FormData(form);
-          draft._opened = { ...scheduleIn(fd), concurrency: Number(fd.get('concurrency')) };
+          draft._opened = { ...scheduleIn(fd), concurrency: Number(fd.get('concurrency')), lanes: openedLanes(form), codec: draft.codec, oneNumber: Boolean(savedFor(state, draft.sourceRoot)) && !usesLanes(draft) };
         }
         form.addEventListener('change', () => sync(form));
         form.addEventListener('submit', (e) => { e.preventDefault(); submit(form); });
         clockLine?.(el, { h24 });
       }
+    }
+    const openedLanes = (form) => { const rows = rowsIn(form); return rows ? lanesKey(lanesFrom(rows)) : null; };
+    /** One saved number runs on the default device of the codec: the untouched rows follow a new codec. */
+    function followCodec(form, codec) {
+      const o = draft?._opened;
+      if (!o || o.codec === codec) return;
+      o.codec = codec;
+      const now = lanesFrom(rowsIn(form) || {});
+      if (!o.oneNumber || now.length !== 1 || lanesKey(now) !== o.lanes) return;
+      const rows = [...form.querySelectorAll('[data-ve-lane]')];
+      const to = rows.find((i) => i.dataset.veLane === defaultDeviceId(devicesAnswer, codec));
+      if (!to) return;
+      rows.forEach((i) => { i.value = i === to ? now[0].concurrency : 0; });
+      o.lanes = openedLanes(form);
     }
     function sync(form) {
       const fd = new FormData(form);
@@ -520,10 +635,11 @@
       show('count', !lanes || profile === 'smallest');
       show('target', !NO_TARGET.includes(profile));
       show('notarget', NO_TARGET.includes(profile));
+      followCodec(form, new FormData(form).get('codec') || 'h265');
       // fewer CPU encodes at once here than set, and why
       const note = form.querySelector('[data-ve-cpulimit]');
       if (note) {
-        const line = cpuLine ? cpuLine(devicesAnswer, { codec: fd.get('codec') || 'h265', profileId: profile, concurrency: Number(fd.get('concurrency')) || draft?.concurrency, lanes: profile !== 'smallest' && lanes ? draft?.lanes : null }) : '';
+        const line = cpuLine ? cpuLine(devicesAnswer, { codec: fd.get('codec') || 'h265', profileId: profile, concurrency: Number(fd.get('concurrency')) || draft?.concurrency, lanes: profile !== 'smallest' && lanes ? (rowsIn(form) ? lanesFrom(rowsIn(form)) : draft?.lanes) : null }) : '';
         note.textContent = line;
         note.hidden = !line;
       }
@@ -554,6 +670,8 @@
       if (!c.includedGroups.length) return fail(form, ERRORS.INVALID_GROUP_SELECTION);
       if (c.outputMode === 'separate' && !c.destinationRoot) return fail(form, 'Enter the separate folder, or choose Replace originals.');
       if (c.profileId === 'custom' && !(Number(c._bitrate) >= 0.25 && Number(c._bitrate) <= 100)) return fail(form, ERRORS.INVALID_BITRATE);
+      if (c._typed && c.profileId !== 'smallest' && !c.lanes.length) return fail(form, 'Turn on at least one device: give it 1 or more clips at once.');
+      if (c._typed && usesLanes(c) && (c.lanes.length > 16 || c.lanes.reduce((n, l) => n + l.concurrency, 0) > 64)) return fail(form, ERRORS.INVALID_LANES);
       if (!usesLanes(c) && !(Number.isSafeInteger(c.concurrency) && c.concurrency >= 1 && c.concurrency <= 64)) return fail(form, ERRORS.INVALID_CONCURRENCY);
       if (c.outputMode === 'replace') {
         if (!replaceOk) return fail(form, ERRORS.REPLACEMENT_UNAVAILABLE);
@@ -714,7 +832,7 @@
     return changed ? next : null;
   }
 
-  const api = { formFields, withNodeCounts, sizeWords, devicesWords, describe, summary, sameSettings, scheduleChanged, savedFor, unusedFolders, save, remove, defaults, mount, encoderLine, invoke, folderOf, ERRORS, errorText };
+  const api = { formFields, withNodeCounts, deviceLanes, deviceRows, defaultDeviceId, namedDefault, sizeWords, devicesWords, describe, summary, sameSettings, scheduleChanged, savedFor, unusedFolders, save, remove, defaults, mount, encoderLine, invoke, folderOf, ERRORS, errorText };
   root.SentryVehicleEncoding = api;
   if (typeof module === 'object' && module && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

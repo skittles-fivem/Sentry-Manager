@@ -109,7 +109,11 @@ export function setRing(root, frac, read, sub) {
   const C = 2 * Math.PI * 52;
   const f = ok(frac) ? Math.max(0, Math.min(1, frac)) : 0;
   el.querySelector('[data-arc]').setAttribute('stroke-dashoffset', (C * (1 - f)).toFixed(1));
-  el.querySelector('[data-read]').textContent = read;
+  const out = el.querySelector('[data-read]');
+  out.textContent = read;
+  // (a long count stays inside the ring)
+  out.classList.toggle('long', String(read).length > 7);
+  out.classList.toggle('longer', String(read).length > 10);
   el.querySelector('[data-sub]').textContent = sub || '';
 }
 

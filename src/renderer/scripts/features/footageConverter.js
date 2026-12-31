@@ -246,8 +246,8 @@ function setDisabled(element, disabled) {
     if (element) element.disabled = Boolean(disabled);
 }
 
-// Why a clip was refused (failure.detail of an unsafe-owned-path or a
-// source-changed failure),
+// Why a clip was refused (failure.detail of an unsafe-owned-path, a
+// source-changed or a node-encode-failed failure),
 // in plain words, with the server's own words kept for a report. The checks
 // guard the original footage: a file that is not exactly the one the
 // converter made or recorded is never removed or replaced.
@@ -280,6 +280,28 @@ const SOURCE_CHANGED_REASONS = [
     [/ctime_ns/, 'changedCtime', `The file changed after it was checked: its metadata time (ctime) changed while it was read. ${KEPT} Run it again.`],
 ];
 
+// node-encode-failed: what the node (or the connection to it) said
+// (web/clipFailure.js has the same words for the other interfaces)
+const NODE_REASONS = [
+    REFUSAL_REASONS[0],
+    [/^This server could not (read|save) the clip/i, 'nodeOwnFiles', 'This server could not read the clip, or could not save what the node sent back. Check this server\'s free disk space and its access to the footage folder, then use Retry failed.'],
+    [/^No such node\b/i, 'nodeRemoved', 'The node was removed under Nodes, so this job could not send it the clip. Start a new Encoder job with another device, or pair the node again first.'],
+    [/did not list its devices/i, 'nodeStarting', 'The node was not ready to take clips, most likely because it had just started. Wait a minute, then use Retry failed.'],
+    [/^Not found$/i, 'nodeModeOff', 'The other server no longer works as a node. Turn on "Let another server use this one" under Nodes there, then use Retry failed.'],
+    [/^This node could not save the clip/i, 'nodeNotSaved', 'The node could not save this clip on its own disk. Check that it can write to its /data folder, then use Retry failed.'],
+    [/short of disk space|could not encode the clip:.*No space left on device/i, 'nodeDiskSpace', 'The node did not have enough free disk space for this clip. Besides room for the clips it already has, it needs three times this clip\'s size and 2 GB more, free where its /data folder is. Free some space there, then use Retry failed.'],
+    [/made no progress/i, 'nodeStuck', 'The node took this clip, but its encoder stood still and was stopped. Restart the node, then use Retry failed. If it happens again, check its graphics card and driver.'],
+    [/could not encode the clip:.*killed \(signal 9\)/i, 'nodeKilled', 'Something on the node killed this encode, most likely because the node ran out of memory. Lower the node\'s clips at once or give it more memory, then use Retry failed.'],
+    [/could not encode the clip:.*(OpenEncodeSessionEx failed|No capable devices found)/i, 'nodeGpuRefused', 'The node took this clip, but its graphics card did not start another encode. Mostly that is too many at once on that card: the node\'s own conversions, this server on the same card, or another program. Lower the node\'s clips at once, then use Retry failed. If it happens with one clip at a time too, check the card\'s driver.'],
+    [/^The node could not encode the clip/i, 'nodeEncoder', 'The node took this clip, but its own encoder failed on it. Its log has more. If every clip fails there, check the node\'s graphics card and driver.'],
+    [/set to Off/i, 'nodeDeviceOff', 'The graphics card or CPU this clip was sent to is set to Off for the node. Set its clips at once again under Parallel conversions in the Encoder (if another server uses this node too, it may have turned it off), then use Retry failed.'],
+    [/No such device|no longer has that device/i, 'nodeDeviceGone', 'The node no longer has the graphics card or CPU this clip was sent to. Choose another one for a new Encoder job.'],
+    [/stayed busy|slots are busy|stopped converting the clips waiting/i, 'nodeBusy', 'The node stayed busy with other clips and did not get to this one. Use Retry failed when it has less to do.'],
+    [/certificate|^Not paired|Too many refused requests/i, 'nodePairing', 'The node is no longer paired with this server, or is not the server that was paired. If you reset it, remove it under Nodes and pair it again.'],
+    [/connection|Could not reach|did not answer|took too long|lost the clip|No such job/i, 'nodeLost', 'The node was lost while it had this clip. Check that it is on and that the network between the two servers is steady, then use Retry failed.'],
+    [/./, 'nodeOther', 'This clip did not come back converted from the node. The reason is below.'],
+];
+
 // failures without a detail that still need plain words: an encode stopped
 // from outside (out of memory, or killed), tried again 3 times by the server
 // (web/clipFailure.js has the same words for the other interfaces)
@@ -292,7 +314,8 @@ const NO_DETAIL_REASONS = {
 // every code a clip fails with, and the codes of a check or a button that did not work, in a few
 // words: [key, words, codes] (web/clipFailure.js has the same table for the other interfaces)
 const CODE_WORDS = [
-    ['whyEncode', 'the encode failed', 'encoder-failed node-encode-failed'],
+    ['whyEncode', 'the encode failed', 'encoder-failed'],
+    ['whyNode', 'the node did not convert it', 'node-encode-failed'],
     ['whyNoEncoder', 'no working encoder was found for it', 'encoder-unavailable node-no-encoder unsupported device-unsupported'],
     ['whyCheck', 'the new file did not pass its check', 'verification-failed decode-failed probe-failed container-invalid codec-mismatch dimension-mismatch duration-mismatch frame-count-mismatch empty-output candidate-unreadable candidate-changed snapshot-failed snapshot-cleanup-failed snapshot-transfer-failed node-picture-mismatch invalid-publication-artifact publication-artifact-changed final-validation-failed destination-validation-failed'],
     ['whyTelemetry', 'the driving data could not be carried over', 'telemetry-invalid telemetry-mismatch source-timeline-mismatch'],
@@ -342,7 +365,8 @@ function refusalWhy(failure, message = (_key, fallback) => fallback) {
         return words ? { plain: message(words[0], words[1]), detail: '' } : null;
     }
     const changed = failure?.code === 'source-changed';
-    const hit = (changed ? SOURCE_CHANGED_REASONS : REFUSAL_REASONS).find(([pattern]) => pattern.test(detail));
+    const reasons = changed ? SOURCE_CHANGED_REASONS : failure?.code === 'node-encode-failed' ? NODE_REASONS : REFUSAL_REASONS;
+    const hit = reasons.find(([pattern]) => pattern.test(detail));
     const plain = hit ? message(hit[1], hit[2]) : changed ? message('changedOther', `The file changed after it was checked. ${KEPT}`) : message('refusalOther', 'A safety check on the file did not pass, so it was not touched.');
     return { plain, detail: hit?.[1] === 'refusalNotKnown' ? '' : detail };
 }

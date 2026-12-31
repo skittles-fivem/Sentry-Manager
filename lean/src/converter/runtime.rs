@@ -261,6 +261,8 @@ impl Converter {
         if let Some(n) = o.nodes.clone() {
             ao.node_priorities = Some(Arc::new(move || n.priorities()));
         }
+        let index = converted_index.clone();
+        ao.in_converted_index = Some(Arc::new(move |d: &Value| index.has(d).is_some()));
         ao.is_cheap_now = o.is_cheap_now.clone();
         ao.read_only = o.read_only.clone();
         ao.moved_folders = o.moved_folders.clone();
@@ -932,7 +934,7 @@ impl Converter {
 
 /// The converter as a helper server's worker uses it (nodes::ctx::WorkerRuntime):
 /// the encoder this server uses for a codec, the CPU encoder, its own
-/// devices and the encoder one of them proves, whether it encodes now.
+/// devices and the encoder one of them proves, room for a CPU encode.
 impl crate::nodes::ctx::WorkerRuntime for Converter {
     fn select_encoder(&self, family: &str) -> Result<Option<super::planner::Selected>, String> {
         self.devices.encoders.select(family, true)
@@ -946,8 +948,8 @@ impl crate::nodes::ctx::WorkerRuntime for Converter {
     fn select_encoder_for(&self, family: &str, device: &super::planner::Device, probe: bool) -> Option<Result<Option<super::planner::Selected>, String>> {
         Some(self.devices.encoders.select_for(family, device, probe))
     }
-    fn encoding_now(&self) -> bool {
-        Converter::encoding_now(self)
+    fn cpu_room(&self, encoder: &str, others: bool, wait: std::time::Duration) -> Option<Box<dyn Send>> {
+        self.service.cpu_room(encoder, others, wait)
     }
 }
 

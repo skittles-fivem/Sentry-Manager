@@ -44,10 +44,16 @@ pub enum CpuClass {
 }
 
 impl CpuClass {
-    /// (smallest: a Smallest (CPU only) encode)
-    pub fn of(encoder: &str, smallest: bool) -> Option<CpuClass> {
+    /// The class of an encode here (smallest: Smallest (CPU only), whose SVT-AV1 takes less)
+    pub fn of_encode(encoder: &str, smallest: bool) -> Option<CpuClass> {
+        match CpuClass::of(encoder) {
+            Some(CpuClass::Av1) if smallest && encoder == "libsvtav1" => Some(CpuClass::Av1Smallest),
+            c => c,
+        }
+    }
+
+    pub fn of(encoder: &str) -> Option<CpuClass> {
         match encoder {
-            "libsvtav1" if smallest => Some(CpuClass::Av1Smallest),
             "libsvtav1" | "libaom-av1" | "librav1e" => Some(CpuClass::Av1),
             "libx265" => Some(CpuClass::H265),
             _ => None,
@@ -787,12 +793,12 @@ mod tests {
 
     #[test]
     fn the_classes() {
-        assert_eq!(CpuClass::of("libsvtav1", false), Some(CpuClass::Av1));
-        assert_eq!(CpuClass::of("libsvtav1", true), Some(CpuClass::Av1Smallest));
-        assert_eq!(CpuClass::of("libx265", true), Some(CpuClass::H265));
-        assert_eq!(CpuClass::of("libaom-av1", false), Some(CpuClass::Av1));
-        assert_eq!(CpuClass::of("libx265", false), Some(CpuClass::H265));
-        assert_eq!(CpuClass::of("hevc_vaapi", false), None);
-        assert_eq!(CpuClass::of("av1_nvenc", false), None);
+        assert_eq!(CpuClass::of("libsvtav1"), Some(CpuClass::Av1));
+        assert_eq!(CpuClass::of_encode("libsvtav1", true), Some(CpuClass::Av1Smallest));
+        assert_eq!(CpuClass::of_encode("libx265", true), Some(CpuClass::H265));
+        assert_eq!(CpuClass::of("libaom-av1"), Some(CpuClass::Av1));
+        assert_eq!(CpuClass::of("libx265"), Some(CpuClass::H265));
+        assert_eq!(CpuClass::of("hevc_vaapi"), None);
+        assert_eq!(CpuClass::of("av1_nvenc"), None);
     }
 }

@@ -535,9 +535,19 @@ impl Service {
         let tidy_ref: Option<super::super::scanner::Tidy> = if replace { Some(&tidy) } else { None };
         // the clips the footage list already read as H.264: their headers are not read again
         let originals = if replace { self.0.o.known_originals.as_ref().and_then(|f| f(&config)) } else { None };
+        let mut told = Instant::now();
         let scan = super::super::scanner::scan_tidy(&config, Some(&signal), Some(&retry), tidy_ref, &mut |d| {
             if stopped(rt) {
                 return false;
+            }
+            // (a folder of clips that need nothing adds none to the list for minutes: the pages are
+            // told each second how far it has looked, so the job does not seem stuck)
+            if d.value["kind"] == "video" {
+                rt.lock().clips_checked += 1;
+            }
+            if told.elapsed() >= Duration::from_secs(1) {
+                told = Instant::now();
+                self.note_waiting(rt);
             }
             // a clip passed over: the clips found before it still go to the workers on time
             // (the same batches' rule as after a clip found, by the time since the last one)
@@ -568,7 +578,6 @@ impl Service {
                 full = true;
                 return false;
             }
-            known.insert(key);
             // (a separate folder gets its converted clips too, copied as they are: those are
             // queued, and one that is there already from an earlier run is skipped)
             let done = if !replace {
@@ -578,6 +587,12 @@ impl Service {
                 found["ino"] = json!(d.ino);
                 self.converted_codec_of(rt, &found, originals.as_deref()).map(|_| "already-converted")
             };
+            // (an automatic job is about new clips: one converted already is not listed in it. The
+            // index has it now, so the next check does not count it as new either)
+            if replace && done.is_some() && config.get("autoConvert") == Some(&json!(true)) && self.0.o.converted_index.is_some() {
+                return passed(&mut pending, &mut pending_work, &mut last_flush);
+            }
+            known.insert(key);
             if let Some(code) = done {
                 pending.push(Self::create_queue_item(rt, &d.value, vec![("state", ItemState::Skipped.into()), ("eligibleVideo", json!(false)), ("resultCode", json!(code))]));
             } else {
@@ -1416,6 +1431,10 @@ impl Service {
         let mut node_delay = self.0.o.backoff_initial_ms;
         if let Some(l) = lane_now.as_mut().filter(|l| !cpu_only && drop_frames.is_empty() && l.id.starts_with("node:")) {
             let able = |d: &Value| d["encoders"][codec.as_str()].as_str().is_some_and(|e| !e.is_empty());
+            // (there, and it has not tested that device yet: it does that as soon as it is asked)
+            let untested = |d: &Value| d["online"] != json!(false) && d["encoders"].as_object().is_some_and(|e| !e.contains_key(codec.as_str()));
+            let mut testing: Option<Instant> = None;
+            let mut test_delay = self.0.o.backoff_initial_ms;
             let mut unlisted = 0u32;
             while !able(&l.device) {
                 match self.0.o.resolve_device.as_ref().and_then(|f| f(&l.id)) {
@@ -1425,6 +1444,10 @@ impl Service {
                         rt.lock().gone_nodes.remove(&l.id);
                     }
                     None => unlisted += 1,
+                }
+                if unlisted == 0 && untested(&l.device) && rt.lock().own_lanes_off() && testing.get_or_insert_with(Instant::now).elapsed() < Duration::from_millis(self.0.o.node_test_wait_ms) {
+                    self.wait_for_node(rt, l, &mut test_delay, false)?;
+                    continue;
                 }
                 if able(&l.device) || l.device["online"] != json!(false) || !rt.lock().own_lanes_off() {
                     break;
@@ -1438,7 +1461,15 @@ impl Service {
                         break;
                     }
                 }
-                self.wait_for_node(rt, l, &mut node_delay)?;
+                self.wait_for_node(rt, l, &mut node_delay, true)?;
+            }
+            // only nodes convert this job, and this one's GPU cannot encode it: its CPU does (as
+            // this server's CPU does for its own GPUs)
+            if !able(&l.device) && unlisted == 0 && l.device["online"] != json!(false) && rt.lock().own_lanes_off() {
+                if let Some(e) = l.device["cpuFallback"][codec.as_str()].as_str().filter(|e| !e.is_empty()).map(str::to_string) {
+                    super::super::say::warn_each("node-cpu", format!("[CONVERTER] {} cannot encode {} now: its CPU encodes the clips instead ({e})", l.device["name"].as_str().unwrap_or(&l.id), if codec == "h265" { "H.265" } else { "AV1" }));
+                    l.device["encoders"] = json!({ codec.as_str(): e });
+                }
             }
         }
         let lane = lane_now.as_ref();
@@ -1520,12 +1551,15 @@ impl Service {
             let fallback = if from_node { Some(self.take_fallback_slot(rt)?) } else { None };
             // a CPU encoder whose memory grows with the CPUs: at most as many at once as fit
             // (keyed by the encoder chosen now: a GPU lane's clip can fall back to the CPU)
-            let cpu_class = if selected.hardware || selected.remote { None } else { cpu_gate::CpuClass::of(&selected.codec, smallest.is_some()) };
+            let cpu_class = if selected.hardware || selected.remote { None } else { cpu_gate::CpuClass::of_encode(&selected.codec, smallest.is_some()) };
             let ticket = match cpu_class {
                 Some(c) => Some(self.take_cpu_slot(rt, c, front)?),
                 None => None,
             };
-            let encoded = self.run_child(rt, &id, &EncodeRequest { source, target: &reserved.path, codec: &codec, encoder: &selected, bitrate, quality: quality.as_deref(), duration_us, hold_frames, drop_frames: &drop_frames, smallest, keep_order, tuned: tuned.as_ref().map(|(_, s)| s), decode: used_tier.as_ref().map(|t| t.1.as_slice()), lane_id: lane.map(|l| l.id.as_str()), ticket: ticket.as_ref() });
+            let node_why = std::cell::RefCell::new(None);
+            let node_encoder = std::cell::RefCell::new(None);
+            let node_cpu_too = selected.remote && rt.lock().own_lanes_off();
+            let encoded = self.run_child(rt, &id, &EncodeRequest { source, target: &reserved.path, codec: &codec, encoder: &selected, bitrate, quality: quality.as_deref(), duration_us, hold_frames, drop_frames: &drop_frames, smallest, keep_order, tuned: tuned.as_ref().map(|(_, s)| s), decode: used_tier.as_ref().map(|t| t.1.as_slice()), lane_id: lane.map(|l| l.id.as_str()), ticket: ticket.as_ref(), node_why: &node_why, node_cpu_too, node_encoder: &node_encoder });
             let running_at_end = ticket.as_ref().map_or(0.0, |t| t.running_now());
             drop(ticket);
             drop(fallback);
@@ -1580,12 +1614,14 @@ impl Service {
                 }
                 // only nodes convert this job, and this one cannot be reached: the clip waits
                 // for it, then goes there again (not a new attempt)
-                if let Some(l) = lane.filter(|_| selected.remote && (code == "node-unreachable" || code == "node-lost")) {
-                    if code == "node-lost" {
+                // (or it only waited there, for long: the same, but the node is not away)
+                let waited = code == "node-waited";
+                if let Some(l) = lane.filter(|_| selected.remote && (code == "node-unreachable" || code == "node-lost" || waited)) {
+                    if code != "node-unreachable" {
                         node_losses += 1;
                     }
                     if node_losses <= NODE_LOST_RETRIES && rt.lock().own_lanes_off() {
-                        self.wait_for_node(rt, l, &mut node_delay)?;
+                        self.wait_for_node(rt, l, &mut node_delay, !waited)?;
                         tier_retry = true;
                         continue;
                     }
@@ -1600,7 +1636,14 @@ impl Service {
                 // a node that failed: this server's own encoder takes the clip, then the CPU
                 if selected.remote {
                     if rt.lock().own_lanes_off() {
-                        return Err(service_error("NODE_ENCODE_FAILED"));
+                        // (sent before this server was set to Off: once more, for the node's CPU)
+                        let find = self.0.o.resolve_device.as_ref().filter(|_| !node_cpu_too);
+                        if lane.and_then(|l| find?(&l.id)).is_some_and(|d| d["cpuFallback"][codec.as_str()].as_str().is_some_and(|e| !e.is_empty())) {
+                            tier_retry = true;
+                            continue;
+                        }
+                        let why = node_why.take().filter(|w| !w.is_empty()).unwrap_or_else(|| super::NODE_GAVE_NO_REASON.to_string());
+                        return Err(Fail { detail: Some(why), ..service_error("NODE_ENCODE_FAILED") });
                     }
                     from_node = true;
                     selected = self.local_encoder(&codec, cpu_only)?;
@@ -1616,6 +1659,14 @@ impl Service {
                 return Err(service_error("ENCODER_FAILED"));
             }
             self.mark_broken_tiers(&selected, &mut failed_tiers);
+            // (not the encoder planned: what the clip is kept as converted with)
+            if let Some(e) = node_encoder.take() {
+                let on_cpu = |e: &str| cpu_gate::CpuClass::of(e).is_some();
+                if on_cpu(&e) && !on_cpu(&selected.codec) {
+                    super::super::say::warn_each("node-cpu", format!("[CONVERTER] {}: its GPU could not encode {:?}, its CPU did ({e})", selected.device.as_ref().and_then(|d| d.name.as_deref()).unwrap_or("A node"), item.s("relativePath")));
+                }
+                selected.codec = e;
+            }
             if let Some(t) = &used_tier {
                 self.note_tier_ok(&t.0);
             }
@@ -2019,7 +2070,7 @@ impl Service {
     pub fn fail_item(&self, rt: &Arc<Runtime>, item_id: &str, e: &Fail) -> SResult<()> {
         let retryable = e.retryable || Self::is_retryable_network(e);
         let code = stable_failure(e, "operation-failed");
-        // why an unsafe-owned-path or source-changed refusal fired: logged
+        // why an unsafe-owned-path or source-changed refusal fired, or a node did not encode it: logged
         // with the clip's name, shown as failure.detail in the snapshot (never stored)
         if super::detailed_failure(&code).is_some() {
             let m = rt.manifest();
@@ -2395,8 +2446,9 @@ impl Service {
     /// A pause, its row set to Off, a device here turned on or another node that can take it gives
     /// the clip back to the queue (NODE_WITHDRAWN: not a failure, not an attempt); a Cancel or stop
     /// ends the wait.
-    fn wait_for_node(&self, rt: &Arc<Runtime>, lane: &lanes::Lane, delay: &mut u64) -> SResult<()> {
-        let first = {
+    /// (`away`: it cannot be reached. Else it is there and still tests its GPU: no one is told.)
+    fn wait_for_node(&self, rt: &Arc<Runtime>, lane: &lanes::Lane, delay: &mut u64, away: bool) -> SResult<()> {
+        let first = away && {
             let mut s = rt.lock();
             s.node_waits += 1;
             s.node_waits == 1
@@ -2437,7 +2489,7 @@ impl Service {
                 break Ok(());
             }
         };
-        {
+        if away {
             let mut s = rt.lock();
             s.node_waits = s.node_waits.saturating_sub(1);
         }
@@ -2461,7 +2513,8 @@ impl Service {
         };
         let Some(find) = self.0.o.resolve_device.as_ref().filter(|_| !others.is_empty()) else { return false };
         let there = |id: &str| find(id).filter(|d| d["online"] != json!(false));
-        there(&lane.id).is_none() && others.iter().any(|id| there(id).is_some_and(|d| d["encoders"][codec.as_str()].as_str().is_some_and(|e| !e.is_empty())))
+        let encodes = |d: &Value| ["encoders", "cpuFallback"].iter().any(|k| d[*k][codec.as_str()].as_str().is_some_and(|e| !e.is_empty()));
+        there(&lane.id).is_none() && others.iter().any(|id| there(id).is_some_and(|d| encodes(&d)))
     }
 
     /// localEncoder(codec, cpuOnly): this server's own encoder, never a node

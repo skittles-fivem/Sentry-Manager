@@ -247,6 +247,8 @@ pub struct HarnessOptions {
     pub nodes_away: Option<Arc<AtomicBool>>,
     /// while set, no node is listed (removed)
     pub nodes_removed: Option<Arc<AtomicBool>>,
+    /// while set, a node is listed as one that has not tested its GPU yet
+    pub untested: Option<Arc<AtomicBool>>,
     /// the nodes that cannot be reached now, by id
     pub away: Arc<Mutex<Vec<String>>>,
     /// the free space beside the originals
@@ -259,7 +261,7 @@ pub struct HarnessOptions {
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, away: Default::default(), free_space: None, clip_limit: None, known_originals: None, tuned: None }
+        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, untested: None, away: Default::default(), free_space: None, clip_limit: None, known_originals: None, tuned: None }
     }
 }
 
@@ -312,7 +314,7 @@ impl Harness {
         if let Some(free) = o.free_space {
             ro.replacement_free_space = Some(Box::new(move |_| Ok(free)));
         }
-        let (away, removed, clip_limit, gone) = (o.nodes_away.clone(), o.nodes_removed.clone(), o.clip_limit, o.away.clone());
+        let (away, removed, untested, clip_limit, gone) = (o.nodes_away.clone(), o.nodes_removed.clone(), o.untested.clone(), o.clip_limit, o.away.clone());
         ro.tune = Some(Box::new(move |so| {
             if let Some(n) = nodes {
                 let n2 = n.clone();
@@ -332,6 +334,8 @@ impl Harness {
                 if d["kind"] == "node" && (away.as_ref().is_some_and(|a| a.load(Ordering::SeqCst)) || gone.lock().unwrap().iter().any(|g| g == id)) {
                     d["encoders"] = Value::Null;
                     d["online"] = json!(false);
+                } else if d["kind"] == "node" && untested.as_ref().is_some_and(|u| u.load(Ordering::SeqCst)) {
+                    d["encoders"] = json!({});
                 }
                 Some(d)
             }));
@@ -343,6 +347,7 @@ impl Harness {
             so.backoff_max_ms = 200;
             so.default_device = Some(Arc::new(move |_c: &str| default.clone()));
             so.encode_stall_ms = 60_000;
+            so.node_test_wait_ms = 1_500;
             // (the lanes run as many CPU encodes at once as set, on any machine)
             so.read_host = Arc::new(super::cpu_gate::roomy_host);
         }));
@@ -836,6 +841,24 @@ fn an_in_place_job_does_not_read_the_headers_of_clips_known_as_h264() {
     assert_eq!(items.len(), 4);
     let skipped: Vec<&Value> = items.iter().filter(|i| i["resultCode"] == "already-converted").collect();
     assert!(skipped.len() == 1 && skipped[0]["relativePath"].as_str().unwrap().ends_with(&clip_name(3)), "{job}");
+}
+
+#[test]
+fn an_automatic_job_does_not_list_the_clips_converted_already() {
+    if !ok_ffmpeg() {
+        return;
+    }
+    let h = Harness::new(HarnessOptions { clips: 3, hold: false, ..Default::default() });
+    let clip = |i: usize| h.dir.path().join("footage/RecentClips").join(clip_name(i));
+    for i in 1..3 {
+        fs::write(clip(i), [&b"hvc1"[..], &[0u8; 3996]].concat()).unwrap();
+    }
+    let config = h.config(json!({ "sourceRoot": fs::canonicalize(h.dir.path().join("footage")).unwrap(), "outputMode": "replace", "destinationRoot": null, "replacementConfirmed": true, "autoConvert": true }));
+    let id = h.service().start(&config).unwrap();
+    let job = h.finish_job(&id);
+    let items = job["items"].as_array().unwrap();
+    assert!(items.len() == 1 && items[0]["relativePath"].as_str().unwrap().ends_with(&clip_name(0)), "{job}");
+    assert_eq!(job["discoveryComplete"], true);
 }
 
 #[test]

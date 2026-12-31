@@ -37,6 +37,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tools::Tools;
 
 // (ACTIVE_STATES, TERMINAL_STATES, IDLE_JOB_STATES: JobState::is_active, is_terminal, is_idle)
@@ -62,8 +63,8 @@ pub struct Fail {
     pub rolled_back: bool,
     pub replacement_record_stale: bool,
     pub cleanup_pending: Option<Vec<String>>,
-    /// unsafe-owned-path only: which check refused and what did not match
-    /// (staging::TxError::detail)
+    /// unsafe-owned-path and source-changed: which check refused and what did not match
+    /// (staging::TxError::detail); node-encode-failed: what the node said
     pub detail: Option<String>,
 }
 
@@ -97,70 +98,99 @@ impl From<staging::TxError> for Fail {
 
 // ---- refusal details -------------------------------------------------------------
 
-/// Why a clip's unsafe-owned-path or source-changed refusal fired, by (job
-/// id, item id). Kept in memory only and shown as `failure.detail` in the job
+/// Why a clip's unsafe-owned-path or source-changed refusal fired, or why its
+/// node did not encode it (node-encode-failed), by (job id, item id). Kept in
+/// memory only and shown as `failure.detail` in the job
 /// snapshot of a clip whose failure is one of those: the job file keeps Node's format
 /// (its failure record allows only code and retryable), so the stored job,
 /// and every snapshot compared with Node's, are unchanged.
-static FAILURE_DETAILS: Mutex<Option<HashMap<(String, String), String>>> = Mutex::new(None);
+static FAILURE_DETAILS: Mutex<Option<Details>> = Mutex::new(None);
+#[derive(Default)]
+struct Details {
+    of: HashMap<(String, String), Detail>,
+    /// how many were ever kept
+    count: u64,
+}
+struct Detail {
+    text: String,
+    /// what a node said: a full node can fail every clip of a job, so these make room first
+    node: bool,
+    /// the lower, the longer ago
+    at: u64,
+}
+impl Details {
+    fn keep(&mut self, key: (String, String), text: &str, node: bool) {
+        if self.of.len() >= MAX_FAILURE_DETAILS && !self.of.contains_key(&key) {
+            // (one forgotten, the oldest: it would show DETAIL_NOT_KNOWN, but the pages are sent
+            // a job's latest failed clips)
+            if let Some(k) = self.of.iter().min_by_key(|(_, d)| (!d.node, d.at)).map(|(k, _)| k.clone()) {
+                self.of.remove(&k);
+            }
+        }
+        self.count += 1;
+        self.of.insert(key, Detail { text: text.to_string(), node, at: self.count });
+    }
+}
 const MAX_FAILURE_DETAILS: usize = 4096;
 pub const UNSAFE_OWNED_PATH_RESULT: &str = "unsafe-owned-path";
 pub const SOURCE_CHANGED_RESULT: &str = "source-changed";
+pub const NODE_ENCODE_FAILED_RESULT: &str = "node-encode-failed";
 /// The failure codes whose refusal says why (logged with the clip's name,
 /// failure.detail in the snapshot), and the name each is logged under.
 pub fn detailed_failure(code: &str) -> Option<&'static str> {
     match code {
         UNSAFE_OWNED_PATH_RESULT => Some("UNSAFE_OWNED_PATH"),
         SOURCE_CHANGED_RESULT => Some("SOURCE_CHANGED"),
+        NODE_ENCODE_FAILED_RESULT => Some("NODE_ENCODE_FAILED"),
         _ => None,
     }
 }
-/// The detail of a stored unsafe-owned-path or source-changed failure whose reason this
+/// The detail of a stored failure of one of those codes whose reason this
 /// process never saw (the details are kept in memory only).
 pub const DETAIL_NOT_KNOWN: &str = "not known: this clip failed before the server last restarted; run it again (Retry failed, or a new job if Retry failed is refused) to see why";
 /// The detail of a refusal that named no check (no such refusal is known).
 pub const DETAIL_NOT_RECORDED: &str = "not recorded: the refusal named no check";
+/// The detail of a node-encode-failed whose node was cut off without a word.
+pub const NODE_GAVE_NO_REASON: &str = "The node gave no reason.";
 
 /// Every message the converter said (say.rs), for the tests.
 #[cfg(test)]
 pub(crate) static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// A clip that ends with unsafe-owned-path or source-changed: one log line
+/// A clip that ends with one of the codes of detailed_failure: one log line
 /// naming the clip (its relative path), the check and the values that did
-/// not match, and the detail kept for the job snapshot. Returns the detail
-/// recorded.
+/// not match (or what its node said), and the detail kept for the job
+/// snapshot. Returns the detail recorded.
 pub fn note_clip_refusal(job: &str, item: &str, relative_path: &str, e: &Fail) -> String {
     let detail = e.detail.clone().filter(|d| !d.is_empty()).unwrap_or_else(|| DETAIL_NOT_RECORDED.to_string());
     let label = detailed_failure(&stable_failure(e, "operation-failed")).unwrap_or("UNSAFE_OWNED_PATH");
-    super::say::warn_each("clip-refused", format!("[CONVERTER] {label} clip {relative_path:?} ({job} {item}) failed: {detail}"));
-    set_failure_detail(job, item, Some(&detail));
+    // (the two kinds apart: a node that fails every clip leaves the refusals their lines in the log)
+    let node = label == "NODE_ENCODE_FAILED";
+    super::say::warn_each(if node { "clip-not-by-node" } else { "clip-refused" }, format!("[CONVERTER] {label} clip {relative_path:?} ({job} {item}) failed: {detail}"));
+    keep_failure_detail(job, item, Some(&detail), node);
     detail
 }
 
 /// Record (or, with None, forget) the refusal detail of a clip's failure.
 pub fn set_failure_detail(job: &str, item: &str, detail: Option<&str>) {
+    keep_failure_detail(job, item, detail, false);
+}
+
+fn keep_failure_detail(job: &str, item: &str, detail: Option<&str>, node: bool) {
     let mut g = FAILURE_DETAILS.lock().unwrap_or_else(|p| p.into_inner());
-    let map = g.get_or_insert_with(HashMap::new);
+    let details = g.get_or_insert_with(Details::default);
     let key = (job.to_string(), item.to_string());
     match detail {
-        Some(d) => {
-            if map.len() >= MAX_FAILURE_DETAILS && !map.contains_key(&key) {
-                // (one forgotten, not all: a forgotten one shows DETAIL_NOT_KNOWN)
-                if let Some(k) = map.keys().next().cloned() {
-                    map.remove(&k);
-                }
-            }
-            map.insert(key, d.to_string());
-        }
+        Some(d) => details.keep(key, d, node),
         None => {
-            map.remove(&key);
+            details.of.remove(&key);
         }
     }
 }
 
 pub fn failure_detail(job: &str, item: &str) -> Option<String> {
     let g = FAILURE_DETAILS.lock().unwrap_or_else(|p| p.into_inner());
-    g.as_ref().and_then(|m| m.get(&(job.to_string(), item.to_string())).cloned())
+    g.as_ref().and_then(|m| m.of.get(&(job.to_string(), item.to_string())).map(|d| d.text.clone()))
 }
 
 /// A failed clip's snapshot with its refusal detail; one this process never
@@ -172,7 +202,7 @@ fn with_failure_detail(job: &str, v: &Value) -> Option<Value> {
 /// The refusal details noted for one job's clips, by clip id, as they are now.
 fn failure_details_of(job: &str) -> HashMap<String, String> {
     let g = FAILURE_DETAILS.lock().unwrap_or_else(|p| p.into_inner());
-    g.as_ref().map(|m| m.iter().filter(|((j, _), _)| j == job).map(|((_, i), d)| (i.clone(), d.clone())).collect()).unwrap_or_default()
+    g.as_ref().map(|m| m.of.iter().filter(|((j, _), _)| j == job).map(|((_, i), d)| (i.clone(), d.text.clone())).collect()).unwrap_or_default()
 }
 
 /// with_failure_detail, the clip's detail looked up by `detail`
@@ -468,6 +498,8 @@ pub struct Options {
     pub backoff_initial_ms: u64,
     pub backoff_max_ms: u64,
     pub encode_stall_ms: u64,
+    /// how long a clip only nodes can convert waits for a node to test its GPU
+    pub node_test_wait_ms: u64,
     pub snapshot_interval_ms: u64,
     pub job_clip_limit: usize,
     pub discovery_batch_size: usize,
@@ -519,6 +551,7 @@ impl Options {
             backoff_initial_ms: 1_000,
             backoff_max_ms: 30_000,
             encode_stall_ms: 10 * 60_000,
+            node_test_wait_ms: 2 * 60_000,
             snapshot_interval_ms: 250,
             job_clip_limit: 40_000,
             // (runtime.js: 200 at a time, every 250 ms while workers wait)
@@ -586,10 +619,6 @@ pub struct Snap {
     /// every field but "items", in public_snapshot's order
     head: Map<String, Value>,
     items: Arc<Vec<Arc<super::jobstore::Item>>>,
-    /// the clips whose failure shows a detail (with_failure_detail), as public_snapshot copies them:
-    /// found on the first read of a clip (the window's live update), not for every snapshot (the
-    /// Activity line reads only the job's fields and the clips as kept)
-    detailed: std::sync::OnceLock<HashMap<usize, Value>>,
     /// the job's refusal details as they were when the snapshot was taken (FAILURE_DETAILS)
     details: HashMap<String, String>,
 }
@@ -607,23 +636,7 @@ impl Snap {
         if let Some(c) = backup_cleanup_json(m.id()) {
             head.insert("backupCleanup".into(), c);
         }
-        Snap { head, items: m.items.clone(), detailed: std::sync::OnceLock::new(), details: failure_details_of(m.id()) }
-    }
-
-    fn detailed(&self) -> &HashMap<usize, Value> {
-        self.detailed.get_or_init(|| {
-            let mut detailed = HashMap::new();
-            for (n, it) in self.items.iter().enumerate() {
-                // (only a clip whose refusal shows a detail is read back)
-                if it.failure_code().and_then(detailed_failure).is_none() {
-                    continue;
-                }
-                if let Some(d) = with_detail_from(&it.value(), |item| self.details.get(item).cloned()) {
-                    detailed.insert(n, d);
-                }
-            }
-            detailed
-        })
+        Snap { head, items: m.items.clone(), details: failure_details_of(m.id()) }
     }
 
     /// the snapshot without "items"
@@ -658,12 +671,16 @@ impl Snap {
         (ok, skipped, failed)
     }
 
-    /// clip `n` as public_snapshot shows it
+    /// clip `n` as public_snapshot shows it. (Only this clip is read back: a node can fail every
+    /// clip of a job of 40,000, and a live update sends 256.)
     pub fn item(&self, n: usize) -> Value {
-        let v = match self.detailed().get(&n) {
-            Some(d) => d.clone(),
-            None => self.items[n].value(),
-        };
+        let it = &self.items[n];
+        let mut v = it.value();
+        if it.failure_code().and_then(detailed_failure).is_some() {
+            if let Some(d) = with_detail_from(&v, |item| self.details.get(item).cloned()) {
+                v = d;
+            }
+        }
         if !PRIVATE_SNAPSHOT_KEYS.iter().any(|k| carries_private(&v, k)) {
             return v;
         }
@@ -691,6 +708,19 @@ pub struct ChildEntry {
     pub remote: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     /// taken back from a node's queue (its row set lower)
     pub withdrawn: bool,
+    /// the node has begun with it: it waits there now for the node's CPU
+    pub begun: bool,
+}
+
+impl ChildEntry {
+    /// Takes the clip back from its node: queued here again.
+    fn withdraw(&mut self) {
+        self.withdrawn = true;
+        self.termination_requested = true;
+        if let Some(kill) = &self.remote {
+            kill("SIGTERM");
+        }
+    }
 }
 
 /// The runtime of one job (runtimeFor).
@@ -726,6 +756,8 @@ pub struct RtState {
     pub item_sequence: usize,
     pub network_pause_owner: Option<u64>,
     pub last_progress: Option<Value>,
+    /// clips looked at while the job finds its clips (live progress clipsChecked)
+    pub clips_checked: usize,
     pub suppress_launch: bool,
     pub snapshot_pending: bool,
     pub workers: Vec<std::thread::JoinHandle<SResult<()>>>,
@@ -797,7 +829,7 @@ impl Runtime {
                 stop_while_paused: false,
                 item_sequence: n,
                 network_pause_owner: None,
-                last_progress: None,
+                last_progress: None, clips_checked: 0,
                 suppress_launch: false,
                 snapshot_pending: false,
                 workers: vec![],
@@ -937,6 +969,29 @@ impl Service {
     /// devices' cpuLimits (cpu_gate::CpuGate::limits_json)
     pub fn cpu_limits(&self) -> Value {
         self.0.cpu_gate.limits_json(&(self.0.o.read_host)())
+    }
+
+    /// A place at the CPU gate for an encode this server does for another one (None: no room
+    /// within `wait`). Planned as a front camera's: the clip's camera is not known here. It waits
+    /// at the gate as this server's own clips do, so a place that gets free is no less likely its.
+    /// `others`: CPU encodes run here that are not at the gate, so even its first needs the memory.
+    pub fn cpu_room(&self, encoder: &str, others: bool, wait: Duration) -> Option<Box<dyn Send>> {
+        let Some(class) = cpu_gate::CpuClass::of(encoder) else { return Some(Box::new(())) };
+        let gate = &self.0.cpu_gate;
+        let until = Instant::now() + wait;
+        loop {
+            let host = (self.0.o.read_host)();
+            if !others || host.available >= gate.per_encode(class, true, &host) {
+                if let Ok(t) = gate.try_take(class, true, &host) {
+                    return Some(Box::new(t));
+                }
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            gate.wait(left.min(Duration::from_millis(250)));
+        }
     }
 
     // ---- events
@@ -1877,6 +1932,28 @@ mod failure_detail_tests {
     use crate::converter::jobstore::{random_uuid, ItemIn, JobStore, Patch};
 
     #[test]
+    fn a_node_that_fails_every_clip_does_not_push_out_the_refusals() {
+        let mut d = Details::default();
+        let key = |n: usize| ("job".to_string(), format!("item-{n:06}"));
+        d.keep(key(0), "nlink 2 != 1", false);
+        for n in 1..=2 * MAX_FAILURE_DETAILS {
+            d.keep(key(n), "This node is short of disk space.", true);
+        }
+        assert_eq!(d.of.len(), MAX_FAILURE_DETAILS);
+        assert_eq!(d.of[&key(0)].text, "nlink 2 != 1");
+        // (the oldest went: the pages are sent the latest)
+        assert!((MAX_FAILURE_DETAILS + 2..=2 * MAX_FAILURE_DETAILS).all(|n| d.of.contains_key(&key(n))));
+        // with only refusals the oldest goes too, and one kept again takes no more room
+        let mut d = Details::default();
+        for n in 0..=MAX_FAILURE_DETAILS {
+            d.keep(key(n), "a", false);
+        }
+        d.keep(key(5), "b", false);
+        assert!(!d.of.contains_key(&key(0)) && d.of.contains_key(&key(1)) && d.of[&key(5)].text == "b");
+        assert_eq!(d.of.len(), MAX_FAILURE_DETAILS);
+    }
+
+    #[test]
     fn a_refusal_detail_shows_on_the_failed_clip_and_is_never_stored() {
         let root = std::env::temp_dir().join(format!("lean-failure-detail-{}-{}", std::process::id(), random_uuid().unwrap()));
         std::fs::create_dir_all(&root).unwrap();
@@ -1912,7 +1989,7 @@ mod failure_detail_tests {
         let items = snap["items"].as_array().unwrap();
         assert_eq!(items[0]["failure"], json!({ "code": "unsafe-owned-path", "retryable": false, "detail": "remove-exact-owned: nlink 2 != 1 (state owned)" }));
         assert_eq!(items[0]["resultCode"], "unsafe-owned-path", "the result code is unchanged");
-        assert_eq!(items[1]["failure"], json!({ "code": "decode-failed", "retryable": false }), "only unsafe-owned-path and source-changed show a detail");
+        assert_eq!(items[1]["failure"], json!({ "code": "decode-failed", "retryable": false }), "only the codes of detailed_failure show a detail");
         // the stored job and the manifest itself carry no detail
         assert!(m.items[0].value()["failure"].get("detail").is_none());
         let stored = std::fs::read_to_string(root.join(&job).join("job.json")).unwrap_or_default() + &std::fs::read_to_string(root.join(&job).join("job.journal")).unwrap_or_default();
@@ -2323,11 +2400,11 @@ mod transition_cost {
         let t = std::time::Instant::now();
         for _ in 0..reps { std::hint::black_box(Snap::of(&cur)); }
         let of = t.elapsed().as_secs_f64() * 1000.0 / reps as f64;
-        // (what Snap::of did before: every clip's refusal detail looked up at once)
+        // (a live update with a window open: the clips it sends read back, their refusal details with them)
         let t = std::time::Instant::now();
-        for _ in 0..reps { let s = Snap::of(&cur); std::hint::black_box(s.detailed().len()); }
-        let eager = t.elapsed().as_secs_f64() * 1000.0 / reps as f64;
-        eprintln!("N={n}: Snap::of with every refusal detail looked up (as before) {eager:.2} ms");
+        for _ in 0..reps { let _ = std::hint::black_box(crate::converter::ipc::sanitize_snap(&Snap::of(&cur))); }
+        let live = t.elapsed().as_secs_f64() * 1000.0 / reps as f64;
+        eprintln!("N={n}: Snap::of and the clips a live update sends {live:.2} ms");
         let s = Snap::of(&cur);
         let t = std::time::Instant::now();
         for _ in 0..reps {

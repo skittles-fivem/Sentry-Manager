@@ -354,6 +354,8 @@ pub struct AutoOptions {
     pub moved_folders: Option<MovedFolders>,
     /// whether a clip is H.265 or AV1 already (None: not known now)
     pub already_converted: Arc<dyn Fn(&Value) -> Option<bool> + Send + Sync>,
+    /// whether the list of converted clips has this one, as it is now (no file is read)
+    pub in_converted_index: Option<Arc<dyn Fn(&Value) -> bool + Send + Sync>>,
     /// after each tick: the automatic jobs at rest in a pause ([`PausedJobs`])
     pub on_paused: Option<PausedJobs>,
     /// what the log says of the jobs at rest (the job service's own, runtime.rs)
@@ -401,6 +403,7 @@ impl AutoOptions {
             read_only: None,
             moved_folders: None,
             already_converted: Arc::new(already_converted),
+            in_converted_index: None,
             on_paused: None,
             rests: Default::default(),
         }
@@ -763,7 +766,9 @@ impl Auto {
                 }
                 return true;
             }
-            if Self::destination_exists(config, &d) {
+            // (converted already, by a run of the owner's or with other settings: no job for those)
+            let converted = in_place && d["kind"] == "video" && self.o.in_converted_index.as_ref().is_some_and(|f| f(&d));
+            if converted || Self::destination_exists(config, &d) {
                 if let Some(ix) = self.lock().indexes.get_mut(&key) {
                     Self::remember(ix, d["relativePath"].as_str().unwrap_or(""), d["sourceBytes"].clone(), d["mtimeMs"].clone());
                 }

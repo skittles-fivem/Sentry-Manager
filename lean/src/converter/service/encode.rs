@@ -169,6 +169,12 @@ pub struct EncodeRequest<'a> {
     pub lane_id: Option<&'a str>,
     /// a CPU encode's place at the CPU gate: its memory is sampled into it while it runs
     pub ticket: Option<&'a super::cpu_gate::Ticket>,
+    /// why a node did not encode the clip, in the node's words (set by run_remote)
+    pub node_why: &'a std::cell::RefCell<Option<String>>,
+    /// the node may use its CPU for a clip its GPU cannot encode
+    pub node_cpu_too: bool,
+    /// the encoder the node used, when it is not `encoder` (set by run_remote)
+    pub node_encoder: &'a std::cell::RefCell<Option<String>>,
 }
 
 
@@ -209,6 +215,7 @@ impl Service {
         lp.insert("waitingOnNode".into(), json!(w));
         lp.insert("encodingNow".into(), json!(e));
         Self::memory_waits_into(s, &mut lp);
+        Self::checked_into(s, &mut lp);
         Some(Value::Object(lp))
     }
 
@@ -218,6 +225,13 @@ impl Service {
             p.insert("waitingForMemory".into(), json!(s.memory_waits));
         } else {
             p.remove("waitingForMemory");
+        }
+    }
+
+    /// clipsChecked: the clips looked at so far (only while they are being found)
+    fn checked_into(s: &RtState, p: &mut Map<String, Value>) {
+        if s.clips_checked > 0 && !s.producer_done {
+            p.insert("clipsChecked".into(), json!(s.clips_checked));
         }
     }
 
@@ -240,6 +254,7 @@ impl Service {
             p.insert("waitingOnNode".into(), json!(w));
             p.insert("encodingNow".into(), json!(e));
             Self::memory_waits_into(&s, &mut p);
+            Self::checked_into(&s, &mut p);
             Value::Object(p)
         };
         self.emit(rt, "progress", vec![("progress", progress)]);
@@ -305,7 +320,7 @@ impl Service {
         let mut sampled = Instant::now() - Duration::from_secs(1);
         let live = {
             let mut s = rt.lock();
-            s.children.insert(item_id.to_string(), ChildEntry { pid, termination_requested: false, remote: None, withdrawn: false });
+            s.children.insert(item_id.to_string(), ChildEntry { pid, termination_requested: false, remote: None, withdrawn: false, begun: false });
             let rel = s.manifest.item(item_id).and_then(|i| i.str("relativePath"));
             let live = json!({
                 "jobId": s.manifest.id(), "itemId": item_id, "relativePath": rel, "encoder": r.encoder.codec,
@@ -518,13 +533,17 @@ impl Service {
                 hold_frames: r.hold_frames,
                 duration_us: r.duration_us.map(|d| d as f64),
                 benchmark: false,
+                cpu_too: r.node_cpu_too,
             })
-            .map_err(|_| "encoder-start-failed")?;
+            .map_err(|why| {
+                *r.node_why.borrow_mut() = Some(why);
+                "encoder-start-failed"
+            })?;
         let kill = child.kill.clone();
         let name = r.encoder.device.as_ref().and_then(|d| d.name.clone()).unwrap_or(device);
         {
             let mut s = rt.lock();
-            s.children.insert(item_id.to_string(), ChildEntry { pid: 0, termination_requested: false, remote: Some(kill.clone()), withdrawn: false });
+            s.children.insert(item_id.to_string(), ChildEntry { pid: 0, termination_requested: false, remote: Some(kill.clone()), withdrawn: false, begun: false });
             let rel = s.manifest.item(item_id).and_then(|i| i.str("relativePath"));
             let live = json!({
                 "jobId": s.manifest.id(), "itemId": item_id, "relativePath": rel, "encoder": r.encoder.codec,
@@ -555,9 +574,27 @@ impl Service {
                     let mut lines: Vec<String> = buffered.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect();
                     buffered = lines.pop().unwrap_or_default();
                     for line in lines {
+                        if let Some(why) = line.strip_prefix(crate::nodes::main_side::WHY_LINE) {
+                            *r.node_why.borrow_mut() = Some(why.to_string());
+                            continue;
+                        }
+                        if let Some(e) = line.strip_prefix(crate::nodes::main_side::ENCODER_LINE) {
+                            {
+                                let mut s = rt.lock();
+                                if let Some((_, live)) = s.encodes.iter_mut().find(|(i, _)| i == item_id) {
+                                    live["encoder"] = json!(e);
+                                }
+                                if let Some(c) = s.children.get_mut(item_id) {
+                                    c.begun = true;
+                                }
+                            }
+                            *r.node_encoder.borrow_mut() = Some(e.to_string()).filter(|e| *e != r.encoder.codec);
+                            continue;
+                        }
                         match line.as_str() {
                             crate::nodes::main_side::UNREACHABLE_LINE => gone = Some("node-unreachable"),
                             crate::nodes::main_side::LOST_LINE => gone = Some("node-lost"),
+                            crate::nodes::main_side::WAITED_LINE => gone = Some("node-waited"),
                             _ => {}
                         }
                         self.remote_line(rt, item_id, &line, &mut progress);
@@ -588,6 +625,7 @@ impl Service {
                             c.termination_requested = true;
                         }
                         kill("SIGKILL");
+                        *r.node_why.borrow_mut() = Some(format!("The node's encoder made no progress on the clip for {} seconds.", stall.as_secs()));
                         break Err("encoder-stalled");
                     }
                 }
@@ -622,6 +660,11 @@ impl Service {
                 Progress::Queued => {
                     if l["waitingOnNode"] != true {
                         l["waitingOnNode"] = json!(true);
+                        // (it had begun: its GPU's try does not count any more)
+                        s.encode_fps.remove(id);
+                        for k in ["fps", "speed", "outTimeUs"] {
+                            l[k] = Value::Null;
+                        }
                         note = true;
                     }
                 }
@@ -678,12 +721,22 @@ impl Service {
                 }
                 over -= 1;
                 if let Some(c) = s.children.get_mut(item) {
-                    c.withdrawn = true;
-                    c.termination_requested = true;
-                    if let Some(k) = &c.remote {
-                        k("SIGTERM");
-                    }
+                    c.withdraw();
                 }
+            }
+        }
+    }
+
+    /// A device here was turned on: the clips that wait for a node's CPU, as its GPU cannot encode
+    /// them, come back and go to that device.
+    pub fn withdraw_cpu_waits(&self, rt: &Runtime) {
+        let mut s = rt.lock();
+        let s = &mut *s;
+        for (item, live) in s.encodes.iter().filter(|(_, l)| l["waitingOnNode"] == true) {
+            let on_gpu_row = live["deviceId"].as_str().is_some_and(|d| d.starts_with("node:") && !d.ends_with("@cpu"));
+            let for_cpu = live["encoder"].as_str().is_some_and(|e| cpu_gate::CpuClass::of(e).is_some());
+            if let Some(c) = s.children.get_mut(item).filter(|c| on_gpu_row && !c.withdrawn && (c.begun || for_cpu)) {
+                c.withdraw();
             }
         }
     }

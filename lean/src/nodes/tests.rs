@@ -233,6 +233,10 @@ fn start_worker_on(dir: &Path, m: &Material, port: u16, ctx: Arc<MemCtx>, runtim
     let seen = Arc::new(Mutex::new(Vec::new()));
     let no_frames_on_gpu = Arc::new(AtomicBool::new(false));
     let spawn = devices.then(|| gpu_stand_in(seen.clone(), no_frames_on_gpu.clone()));
+    start_worker_with(dir, m, port, ctx, spawn, seen, no_frames_on_gpu)
+}
+
+fn start_worker_with(dir: &Path, m: &Material, port: u16, ctx: Arc<MemCtx>, spawn: Option<Spawn>, seen: Arc<Mutex<Vec<Vec<String>>>>, no_frames_on_gpu: Arc<AtomicBool>) -> W8 {
     let worker = NodeWorker::new(ctx.clone(), WorkerOptions { work_dir: dir.join("work"), name: Some("garage-pc".into()), spawn });
     let w = worker.clone();
     let handler: Handler = Arc::new(move |r| w.handle(r).unwrap_or_else(|| super::worker::WorkerReply::json(404, &json!({}))));
@@ -296,7 +300,7 @@ fn wait_empty(dir: &Path) {
 }
 
 fn enc(device: &str, source: &Path, target: &Path) -> EncodeRequest {
-    EncodeRequest { device: device.into(), source: source.into(), target: target.into(), codec: "h265".into(), bitrate: Some(400_000.0), quality: None, hold_frames: 0, duration_us: Some(2e6), benchmark: false }
+    EncodeRequest { device: device.into(), source: source.into(), target: target.into(), codec: "h265".into(), bitrate: Some(400_000.0), quality: None, hold_frames: 0, duration_us: Some(2e6), benchmark: false, cpu_too: false }
 }
 
 fn encode_code(nodes: &Nodes, r: EncodeRequest) -> Option<i32> {
@@ -725,6 +729,8 @@ fn encode_with_gpu_only_by_default_the_cpu_too_when_chosen_or_the_cpu_alone() {
     assert!(encoders().iter().all(|e| e == "hevc_vaapi"));
     worker.set_enabled(true, Some(&json!(2)), Some(&json!("gpu-cpu"))).unwrap();
     assert_eq!(encoders().last().unwrap(), "libx265");
+    let named = worker.attempts("h265", 0, Some(&node_gpu().id)).unwrap();
+    assert!(named.iter().all(|a| a.encoder == "hevc_vaapi"), "a main server that names the GPU gets the clip back");
     worker.set_enabled(true, Some(&json!(2)), Some(&json!("cpu"))).unwrap();
     assert_eq!(encoders(), vec!["libx265"]);
     worker.set_enabled(true, Some(&json!(2)), Some(&json!("gpu"))).unwrap();
@@ -1816,6 +1822,107 @@ fn a_status_poll_that_fails_for_a_moment_is_tried_again_and_an_output_the_node_d
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// What a failed encode says, as the converter reads it: (exit code, its reason).
+fn encode_why(nodes: &Nodes, r: EncodeRequest) -> (Option<i32>, String) {
+    let mut text = String::new();
+    let (code, _) = nodes.encode(r).unwrap().wait_with(|t| text.push_str(t));
+    let whys: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix(super::main_side::WHY_LINE)).collect();
+    assert!(whys.len() <= 1, "{text}");
+    (code, whys.first().unwrap_or(&"").to_string())
+}
+
+#[test]
+fn a_node_that_does_not_encode_a_clip_says_why() {
+    if !has_tools() {
+        eprintln!("skipped: needs openssl and ffmpeg");
+        return;
+    }
+    let dir = tmp("why");
+    // a node that refuses the clip, one that failed on it, and an older one that gives no reason
+    let m = certs(&dir, "fake-node");
+    let now = Arc::new(Mutex::new((507, json!({ "error": "This node is short of disk space." }), Value::Null)));
+    let info = Arc::new(Mutex::new(json!({ "slots": 1, "busy": 0 })));
+    let (nodes, ctx) = main_nodes(&dir);
+    let handler: Handler = {
+        let (now, info, ctx) = (now.clone(), info.clone(), ctx.clone());
+        Arc::new(move |r| {
+            let _ = r.body.read_to_end(&mut Vec::new());
+            let (status, sent, state) = now.lock().unwrap().clone();
+            let reply = super::worker::WorkerReply::json;
+            let info = info.lock().unwrap().clone();
+            if (info["busy"] == 1 && r.path == "/node/v1/info") || (status == 503 && r.method == "POST") {
+                // (not now: the main asks again until its wait is over, which is at once here)
+                *ctx.clock.lock().unwrap() = Some(super::now_ms() + 3_600_000);
+            }
+            match (r.method, r.path) {
+                ("GET", "/node/v1/info") => reply(200, &info),
+                ("POST", "/node/v1/jobs") => reply(status, &sent),
+                ("GET", _) => reply(200, &state),
+                _ => reply(200, &json!({})),
+            }
+        })
+    };
+    let server = serve(&m.cert, &m.key, 0, handler).unwrap();
+    let fp = cert_fingerprint(&super::pin::der_of(&m.cert).unwrap()).unwrap();
+    ctx.set("nodes", json!([{ "id": "fakefake1234", "name": "fake", "host": "127.0.0.1", "port": server.port, "token": "t".repeat(43), "pin": { "fingerprint": fp, "authority": null }, "pairedAt": 1 }]));
+    let source = dir.join("source.mp4");
+    std::fs::write(&source, vec![0u8; 4096]).unwrap();
+    let target = dir.join("target.mp4");
+    let ask = || encode_why(&nodes, enc("node:fakefake1234", &source, &target));
+    assert_eq!(ask(), (Some(1), "This node is short of disk space.".into()));
+    let job = json!({ "id": "0123456789abcdef0123456789abcdef" });
+    *now.lock().unwrap() = (200, job.clone(), json!({ "state": "failed", "error": "encode-failed", "why": "hevc_nvenc: No capable\ndevices found\nlost=1" }));
+    assert_eq!(ask(), (Some(1), "The node could not encode the clip: hevc_nvenc: No capable devices found lost=1".into()), "one line, whatever the node sends");
+    *now.lock().unwrap() = (200, job, json!({ "state": "failed", "error": "encode-failed" }));
+    assert_eq!(ask(), (Some(1), "The node could not encode the clip.".into()), "a node from before it told its reason");
+    // set to Off there, which it answers as it does "busy"; then busy
+    *now.lock().unwrap() = (503, json!({ "error": "That device is set to Off on this node." }), Value::Null);
+    assert_eq!(ask(), (Some(1), "That device is set to Off on this node.".into()));
+    *ctx.clock.lock().unwrap() = None;
+    *info.lock().unwrap() = json!({ "slots": 1, "busy": 1 });
+    assert_eq!(ask(), (Some(1), "All of the node's slots stayed busy.".into()));
+    *ctx.clock.lock().unwrap() = None;
+    // it has just started and has no list of its devices yet; it has one, without this device
+    *info.lock().unwrap() = json!({ "slots": 1, "busy": 0 });
+    let on_cpu = || encode_why(&nodes, enc("node:fakefake1234@cpu", &source, &target)).1;
+    assert_eq!(on_cpu(), "The node did not list its devices: it may still be starting.");
+    *info.lock().unwrap() = json!({ "slots": 1, "busy": 0, "devices": [] });
+    assert_eq!(on_cpu(), "The node no longer has that device.");
+    // this server's own files, and a node that was removed
+    assert_eq!(encode_why(&nodes, enc("node:fakefake1234", &dir.join("none.mp4"), &target)).1, "This server could not read the clip (ENOENT).");
+    *now.lock().unwrap() = (200, json!({ "id": "0123456789abcdef0123456789abcdef" }), json!({ "state": "done" }));
+    assert_eq!(encode_why(&nodes, enc("node:fakefake1234", &source, &dir.join("none").join("target.mp4"))).1, "This server could not save the clip the node sent back (ENOENT).");
+    {
+        use crate::converter::service::lanes::{FromNodes, NodeLanes as _};
+        assert_eq!(FromNodes(Arc::new(nodes.clone())).encode(enc("node:gone", &source, &target)).err().as_deref(), Some("No such node."));
+    }
+    server.close();
+
+    // a real node: ffmpeg's own words for a clip it cannot read
+    let m = certs(&dir, "node");
+    let w = start_worker(&dir, &m);
+    let code = w.worker.start_pairing().unwrap()["pairing"]["code"].as_str().unwrap().to_string();
+    let (nodes, _ctx) = main_nodes(&dir);
+    let nid = nodes.add(&json!(format!("127.0.0.1:{}", w.port)), &json!(code)).unwrap()["id"].as_str().unwrap().to_string();
+    let mut broken = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec();
+    broken.extend([0x55u8; 4096]);
+    std::fs::write(&source, broken).unwrap();
+    let (code, why) = encode_why(&nodes, enc(&format!("node:{nid}"), &source, &target));
+    assert_eq!(code, Some(1));
+    assert!(why.starts_with("The node could not encode the clip: libx265: ") && why.len() > 50, "{why}");
+    // its own disk, not the way there
+    let work = dir.join("work");
+    assert!(work.is_dir());
+    std::fs::rename(&work, dir.join("away")).unwrap();
+    assert_eq!(encode_why(&nodes, enc(&format!("node:{nid}"), &source, &target)).1, "This node could not save the clip (ENOENT).");
+    std::fs::rename(dir.join("away"), &work).unwrap();
+    // one that works says nothing
+    let good = clip(&dir, "good.mp4", 1);
+    assert_eq!(encode_why(&nodes, enc(&format!("node:{nid}"), &good, &target)), (Some(0), String::new()));
+    w.close();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn picture_check_windows_come_from_fresh_secure_randomness_not_the_clock() {
     // the old seed (clock and pid) gave nearly the same first draw for hours; these must spread
@@ -1883,5 +1990,277 @@ fn a_clip_trickled_to_a_node_is_given_up_on_and_frees_its_slot() {
     assert!(body.reads <= 3, "stopped reading once past the limit: {} reads", body.reads);
     assert_eq!(worker.status().unwrap()["busy"], json!(0), "the slot is free again");
     worker.close();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A node whose GPU changes under it. Its test: "works", "cannot", "slow" (not before `go`) or
+/// "times out"; and whether there is room for a CPU encode.
+struct MoodyGpu {
+    mood: Mutex<&'static str>,
+    go: AtomicBool,
+    room: AtomicBool,
+    no_cpu: AtomicBool,
+    tests: std::sync::atomic::AtomicUsize,
+}
+impl MoodyGpu {
+    fn new(mood: &'static str) -> Arc<MoodyGpu> {
+        Arc::new(MoodyGpu { mood: Mutex::new(mood), go: AtomicBool::new(false), room: AtomicBool::new(true), no_cpu: AtomicBool::new(false), tests: Default::default() })
+    }
+}
+impl WorkerRuntime for MoodyGpu {
+    fn select_encoder(&self, f: &str) -> Result<Option<Selected>, String> {
+        Ok(Some(sel(f, soft(f), false, None)))
+    }
+    fn cpu_encoder(&self, f: &str) -> Result<Selected, String> {
+        if self.no_cpu.load(Ordering::SeqCst) {
+            return Err(format!("No proven {f} encoder is available"));
+        }
+        Ok(sel(f, soft(f), false, None))
+    }
+    fn local_devices(&self) -> Option<Result<Vec<Device>, String>> {
+        Some(Ok(vec![node_gpu(), node_cpu()]))
+    }
+    fn select_encoder_for(&self, f: &str, d: &Device, _probe: bool) -> Option<Result<Option<Selected>, String>> {
+        self.tests.fetch_add(1, Ordering::SeqCst);
+        let mood = *self.mood.lock().unwrap();
+        while mood == "slow" && !self.go.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let gpu = f == "h265" && matches!(mood, "works" | "slow");
+        let mut s = sel(f, if gpu { "hevc_vaapi" } else { soft(f) }, gpu, Some(d.clone()));
+        s.timed_out = mood == "times out";
+        Some(Ok(Some(s)))
+    }
+    fn cpu_room(&self, _encoder: &str, _others: bool, wait: Duration) -> Option<Box<dyn Send>> {
+        if !self.room.load(Ordering::SeqCst) {
+            std::thread::sleep(wait);
+            return None;
+        }
+        Some(Box::new(()))
+    }
+}
+
+/// A node that has just started, or whose GPU answers slowly: it says "not known yet" in time (the
+/// main server took it for one without a GPU, or for one that is off), and the GPU once it knows.
+#[test]
+fn a_node_that_still_tests_its_gpu_says_so_and_answers_in_time() {
+    if !has_tools() {
+        eprintln!("skipped: needs openssl and ffmpeg");
+        return;
+    }
+    let dir = tmp("slow-test");
+    let m = certs(&dir, "node");
+    let gpu = MoodyGpu::new("slow");
+    let w = start_worker_on(&dir, &m, 0, MemCtx::new(&dir), gpu.clone(), true);
+    let (nodes, main_ctx) = main_nodes(&dir);
+    let code = w.worker.start_pairing().unwrap()["pairing"]["code"].as_str().unwrap().to_string();
+    let nid = nodes.add(&json!(format!("127.0.0.1:{}", w.port)), &json!(code)).unwrap()["id"].as_str().unwrap().to_string();
+    let rows = || nodes.list().iter().map(|l| json!([l["online"], l["encoders"], l["cpuFallback"]])).collect::<Vec<_>>();
+    let on_cpu = json!({ "h265": "libx265", "av1": "libsvtav1" });
+    let started = Instant::now();
+    assert!(nodes.refresh(&nid).unwrap().online);
+    assert!(started.elapsed() < Duration::from_secs(7), "a main server waits 8 s: {:?}", started.elapsed());
+    assert_eq!(rows(), vec![json!([true, {}, on_cpu]), json!([true, on_cpu, null])]);
+    // an older main server would take "not said" for "cannot", and fail its clips: it is to wait
+    let started = Instant::now();
+    let e = w.worker.info(false).unwrap_err();
+    assert_eq!((e.status, e.message.as_str()), (Some(503), "This node is still testing its devices."));
+    assert!(started.elapsed() < Duration::from_millis(7_500), "it waits 8 s: {:?}", started.elapsed());
+    // asked again soon, not only after the usual 30 s, on either server
+    gpu.go.store(true, Ordering::SeqCst);
+    let later = |ms: i64| {
+        for ctx in [&w.ctx, &main_ctx] {
+            let mut c = ctx.clock.lock().unwrap();
+            *c = Some(c.unwrap_or_else(super::now_ms) + ms);
+        }
+    };
+    let mut known = false;
+    for _ in 0..50 {
+        later(3_500);
+        nodes.list();
+        std::thread::sleep(Duration::from_millis(100));
+        if rows()[0] == json!([true, { "h265": "hevc_vaapi", "av1": null }, on_cpu]) {
+            known = true;
+            break;
+        }
+    }
+    assert!(known, "{:?}", rows());
+    assert_eq!(w.worker.info(false).unwrap()["devices"][0]["encoders"], json!({ "h265": "hevc_vaapi", "av1": null }));
+    // known: not asked for again within 30 s
+    let tests = gpu.tests.load(Ordering::SeqCst);
+    later(3_500);
+    nodes.refresh(&nid);
+    assert_eq!(gpu.tests.load(Ordering::SeqCst), tests);
+    w.close();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_node_leaves_a_gpu_whose_test_ran_out_of_time_alone_for_a_while() {
+    let dir = tmp("times-out");
+    let ctx = MemCtx::new(&dir);
+    let gpu = MoodyGpu::new("times out");
+    *ctx.runtime.lock().unwrap() = Some(gpu.clone());
+    let worker = NodeWorker::new(ctx.clone(), WorkerOptions { work_dir: dir.join("work"), name: None, spawn: None });
+    let encoders = || worker.info(true).unwrap()["devices"][0]["encoders"].clone();
+    for minute in 0..3 {
+        *ctx.clock.lock().unwrap() = Some(super::now_ms() + minute * 60_000);
+        assert_eq!(encoders(), json!({ "h265": null, "av1": null }), "minute {minute}");
+        assert_eq!(gpu.tests.load(Ordering::SeqCst), 2, "one test each of H.265 and AV1");
+        // (nor for each clip that is sent to it)
+        assert!(worker.attempts("h265", 0, Some(&node_gpu().id)).unwrap_err().message.contains("takes too long"));
+        assert_eq!(gpu.tests.load(Ordering::SeqCst), 2);
+    }
+    worker.close();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The main server is set to Off, so nothing else can take a clip this node's GPU fails on: its CPU
+/// does. A main server that does not ask for that gets the clip back, as before.
+#[test]
+fn a_clip_the_nodes_gpu_cannot_encode_is_encoded_on_its_cpu_when_it_is_asked_to() {
+    if !has_tools() {
+        eprintln!("skipped: needs openssl and ffmpeg");
+        return;
+    }
+    let dir = tmp("cpu-too");
+    let m = certs(&dir, "node");
+    let gpu = MoodyGpu::new("works");
+    let (seen, cpu_fails) = (Arc::new(Mutex::new(Vec::<Vec<String>>::new())), Arc::new(AtomicBool::new(false)));
+    let spawn: Spawn = {
+        let (seen, cpu_fails) = (seen.clone(), cpu_fails.clone());
+        Arc::new(move |cmd: &str, args: &[String]| {
+            seen.lock().unwrap().push(args.to_vec());
+            let on_gpu = args.iter().any(|a| a == "hevc_vaapi");
+            let mut c = if on_gpu || cpu_fails.load(Ordering::SeqCst) {
+                let mut c = Command::new("sh");
+                c.args(["-c", if on_gpu { "echo 'No VA display found' >&2; exit 1" } else { "echo 'x265 [error]: out of memory' >&2; exit 1" }]);
+                c
+            } else {
+                let mut c = Command::new(cmd);
+                c.args(args);
+                c
+            };
+            c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()
+        })
+    };
+    let ctx = MemCtx::new(&dir);
+    *ctx.runtime.lock().unwrap() = Some(gpu.clone());
+    *ctx.authority.lock().unwrap() = Some(m.ca.clone());
+    let w = start_worker_with(&dir, &m, 0, ctx, Some(spawn), seen.clone(), Arc::new(AtomicBool::new(false)));
+    let (nodes, _main_ctx) = main_nodes(&dir);
+    let code = w.worker.start_pairing().unwrap()["pairing"]["code"].as_str().unwrap().to_string();
+    let nid = nodes.add(&json!(format!("127.0.0.1:{}", w.port)), &json!(code)).unwrap()["id"].as_str().unwrap().to_string();
+    let lane = format!("node:{nid}@{}", node_gpu().id);
+    let source = clip(&dir, "clip.mp4", 2);
+    let ask = |name: &str, cpu_too: bool, benchmark: bool| EncodeRequest { cpu_too, benchmark, ..enc(&lane, &source, &dir.join(name)) };
+    let used = || seen.lock().unwrap().drain(..).map(|a| a.iter().any(|x| x == "libx265")).collect::<Vec<_>>();
+    // not asked, or a benchmark of its GPU: no CPU
+    for (name, cpu_too, benchmark) in [("no.mp4", false, false), ("bench.mp4", true, true)] {
+        let (code, why) = encode_why(&nodes, ask(name, cpu_too, benchmark));
+        assert_eq!((code, why.contains("hevc_vaapi: No VA display found")), (Some(1), true), "{name}: {why}");
+        assert!(used().iter().all(|cpu| !cpu), "{name}");
+    }
+    // asked: its CPU, after its GPU, and it says which one
+    let mut text = String::new();
+    let (code, _) = nodes.encode(ask("yes.mp4", true, false)).unwrap().wait_with(|t| text.push_str(t));
+    assert_eq!((code, codec_of(&dir.join("yes.mp4")).as_str()), (Some(0), "hevc"));
+    assert_eq!(text.lines().filter_map(|l| l.strip_prefix(super::main_side::ENCODER_LINE)).next_back(), Some("libx265"), "{text}");
+    let tried = used();
+    assert!(tried.len() > 1 && tried.iter().filter(|cpu| **cpu).count() == 1 && tried[tried.len() - 1], "{tried:?}");
+    assert!(w.ctx.logs.lock().unwrap().iter().any(|l| l.contains("the CPU encoded a clip from main-nas")));
+    // neither can: both reasons
+    cpu_fails.store(true, Ordering::SeqCst);
+    let (code, why) = encode_why(&nodes, ask("neither.mp4", true, false));
+    assert_eq!(code, Some(1));
+    assert!(why.contains("hevc_vaapi: No VA display found; then libx265: ") && why.contains("out of memory"), "{why}");
+    cpu_fails.store(false, Ordering::SeqCst);
+    gpu.no_cpu.store(true, Ordering::SeqCst);
+    let (code, why) = encode_why(&nodes, ask("no-cpu.mp4", true, false));
+    assert_eq!((code, why.contains("hevc_vaapi: No VA display found; then No proven h265 encoder")), (Some(1), true), "{why}");
+    gpu.no_cpu.store(false, Ordering::SeqCst);
+    used();
+    // no room for a CPU encode now: the clip waits
+    gpu.room.store(false, Ordering::SeqCst);
+    let waits = nodes.encode(ask("later.mp4", true, false)).unwrap();
+    let state = |key: &str| w.worker.info(true).unwrap()[key].clone();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !(used().len() > 1 && state("encoding") == 0) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!((state("encoding"), state("busy")), (json!(0), json!(1)));
+    gpu.room.store(true, Ordering::SeqCst);
+    assert_eq!(waits.wait().0, Some(0));
+    // its GPU was found unable already: its CPU at once, or the clip comes back
+    *gpu.mood.lock().unwrap() = "cannot";
+    used();
+    assert_eq!(encode_code(&nodes, ask("at-once.mp4", true, false)), Some(0));
+    assert_eq!(used(), vec![true]);
+    let (code, why) = encode_why(&nodes, ask("back.mp4", false, false));
+    assert_eq!((code, why.contains("cannot encode")), (Some(1), true), "{why}");
+    // one that waits for room can be stopped
+    gpu.room.store(false, Ordering::SeqCst);
+    let stopped = nodes.encode(ask("stopped.mp4", true, false)).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    stopped.kill("SIGTERM");
+    assert_ne!(stopped.wait().0, Some(0));
+    wait_empty(&dir);
+    assert!(work_files(&dir).is_empty(), "{:?}", work_files(&dir));
+    w.close();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A GPU that fails on every clip for a while: its clips go to the CPU two at a time, and those
+/// two do not keep the GPU's places, so the next clips are tried on it.
+#[test]
+fn a_nodes_cpu_takes_two_such_clips_at_once_and_its_gpu_goes_on() {
+    if !has_tools() {
+        eprintln!("skipped: needs openssl and ffmpeg");
+        return;
+    }
+    let dir = tmp("cpu-two");
+    let m = certs(&dir, "node");
+    let (on_gpu, on_cpu) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let go = dir.join("go");
+    let spawn: Spawn = {
+        let (on_gpu, on_cpu, go) = (on_gpu.clone(), on_cpu.clone(), go.clone());
+        Arc::new(move |cmd: &str, args: &[String]| {
+            let mut c = Command::new("sh");
+            if args.iter().any(|a| a == "hevc_vaapi") {
+                on_gpu.fetch_add(1, Ordering::SeqCst);
+                c.args(["-c", "echo 'No VA display found' >&2; exit 1"]);
+            } else {
+                on_cpu.fetch_add(1, Ordering::SeqCst);
+                c.args(["-c", "go=$1; shift; while [ ! -e \"$go\" ]; do sleep 0.05; done; exec \"$@\"", "sh"]).arg(&go).arg(cmd).args(args);
+            }
+            c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()
+        })
+    };
+    let ctx = MemCtx::new(&dir);
+    *ctx.runtime.lock().unwrap() = Some(MoodyGpu::new("works"));
+    *ctx.authority.lock().unwrap() = Some(m.ca.clone());
+    let w = start_worker_with(&dir, &m, 0, ctx, Some(spawn), Default::default(), Arc::new(AtomicBool::new(false)));
+    let (nodes, _main_ctx) = main_nodes(&dir);
+    let code = w.worker.start_pairing().unwrap()["pairing"]["code"].as_str().unwrap().to_string();
+    let nid = nodes.add(&json!(format!("127.0.0.1:{}", w.port)), &json!(code)).unwrap()["id"].as_str().unwrap().to_string();
+    let lane = format!("node:{nid}@{}", node_gpu().id);
+    let source = clip(&dir, "clip.mp4", 1);
+    let sent: Vec<_> = (0..4).map(|i| nodes.encode(EncodeRequest { cpu_too: true, ..enc(&lane, &source, &dir.join(format!("{i}.mp4"))) }).unwrap()).collect();
+    let now = || {
+        let i = w.worker.info(true).unwrap();
+        (i["busy"].clone(), i["encoding"].clone(), i["devices"][0]["encoding"].clone(), i["devices"][1]["encoding"].clone())
+    };
+    let want = (json!(4), json!(2), json!(0), json!(2));
+    let until = Instant::now() + Duration::from_secs(15);
+    while (now() != want || on_gpu.load(Ordering::SeqCst) < 12) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!((now(), on_cpu.load(Ordering::SeqCst)), (want, 2), "two on the CPU, two waiting for it");
+    assert_eq!(on_gpu.load(Ordering::SeqCst), 12, "all four were tried on the GPU, three ways each");
+    std::fs::write(&go, "").unwrap();
+    assert_eq!(sent.into_iter().map(|c| c.wait().0).collect::<Vec<_>>(), vec![Some(0); 4]);
+    assert_eq!(on_cpu.load(Ordering::SeqCst), 4);
+    wait_empty(&dir);
+    w.close();
     let _ = std::fs::remove_dir_all(dir);
 }

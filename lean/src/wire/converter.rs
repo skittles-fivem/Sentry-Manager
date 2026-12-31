@@ -674,6 +674,12 @@ fn ended_clip(rel: Option<String>, tally: crate::converter::jobstore::Tally) -> 
     }
 }
 
+/// Of the clips a run started by hand ended with, those that did not fail: its failures are its
+/// own warning's.
+fn converted_only(ended: Vec<(String, bool)>) -> Vec<(String, bool)> {
+    ended.into_iter().filter(|(_, failed)| !failed).collect()
+}
+
 /// The clips still not converted after a job: those of the jobs before (`had`) it did not convert
 /// or skip, and its own failed ones.
 fn still_failed(had: Vec<String>, ended: Vec<(String, bool)>) -> Vec<String> {
@@ -873,6 +879,15 @@ fn mirror(srv: &Server, conv: &Conv, s: &Value, id: &str, st: &str, src: &str, v
                     }
                 }
                 Err(e) => state.logger.scope("converter").warn(format!("The failed clips of conversion {id} were not kept: {e}")),
+            }
+        }
+        // (a clip an automatic job failed, converted by a run started by hand: no automatic job
+        // names it again, so the warning is over here)
+        if let (None, Some(v), Some(snap), "replace") = (vehicle, v, clips, s["config"]["outputMode"].as_str().unwrap_or("")) {
+            let ended = (0..snap.len()).filter_map(|n| ended_clip(snap.clip(n).str("relativePath"), snap.clip(n).tally())).collect();
+            let over = keep_failures(&state.db, &v.id, converted_only(ended)).map(|(_, over)| over);
+            if let Err(e) = over.and_then(|over| if over { state.notes.resolve(&auto_failed_key(&v.id)).map(|_| ()).map_err(|e| e.to_string()) } else { Ok(()) }) {
+                state.logger.scope("converter").warn(format!("The warning of {}'s failed clips was not brought up to date: {e}", v.name));
             }
         }
         if failed > 0 {
@@ -1553,6 +1568,9 @@ mod cheap_now_tests {
         assert_eq!(keep_failures(&db, "car", vec![clip("c", false)]).unwrap(), (1, false));
         assert_eq!(keep_failures(&db, "two", vec![clip("a", false)]).unwrap(), (0, false), "another vehicle's clip");
         assert_eq!(keep_failures(&db, "car", vec![clip("a", false)]).unwrap(), (0, true));
+        // converted by a run started by hand: over too, and that run's own failure is not added
+        assert_eq!(keep_failures(&db, "car", vec![clip("a", true)]).unwrap(), (1, false));
+        assert_eq!(keep_failures(&db, "car", converted_only(vec![clip("a", false), clip("z", true)])).unwrap(), (0, true));
         // dismissed by the owner: the next one starts over
         assert_eq!(keep_failures(&db, "car", vec![clip("d", true)]).unwrap(), (1, false));
         db.resolve(&auto_failed_key("car")).unwrap();
