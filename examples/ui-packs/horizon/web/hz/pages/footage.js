@@ -162,9 +162,12 @@ export default {
     // (a late answer is dropped: the page shows another category by then)
     // The server gives at most 100 days at a time; Older days asks for 100 more.
     let dayWant = 100;
+    let dayFilters = {}; // the filters of the days on the page
     let daySeq = 0;
     async function loadDays(live = false) {
       const { cat, prot } = f;
+      // (with the same filters the list never gets shorter by a refresh; another one starts with one page)
+      dayWant = cat === dayFilters.cat && prot === dayFilters.prot ? Math.max(dayWant, days.days.length) : 100;
       const mine = ++daySeq;
       const late = () => !alive || cat !== f.cat || prot !== f.prot || mine !== daySeq;
       let out = { days: [], total: 0 };
@@ -172,16 +175,22 @@ export default {
         for (;;) {
           const got = await api(`/api/vehicles/${encodeURIComponent(v.id)}/days?${new URLSearchParams({ category: cat, offset: String(out.days.length), limit: '100', sum: '1', ...(prot ? { protected: prot } : {}) })}`);
           if (late()) return;
-          dayWant = Math.max(dayWant, (got.dates || []).indexOf(f.day) + 1); // (the open day is listed, however old)
           const have = new Set(out.days.map((d) => d.day));
           const more = got.days.filter((d) => !have.has(d.day));
           out = { ...got, days: out.days.concat(more) };
-          if (!more.length || out.days.length >= Math.min(dayWant, got.total)) break;
+          if (!more.length || out.days.length >= got.total) break;
+          if (out.days.length < dayWant) continue;
+          // The open day is listed, however old: read on until the days are as old as it. The filters may
+          // leave it out, so its place in dates (every day of the vehicle) says nothing about its place
+          // here. One that went to the bin is in neither: the day beside it is to open (dayGone).
+          const there = (got.dates || []).includes(f.day) || leaving?.day === f.day;
+          if (!f.day || !there || more[more.length - 1].day <= f.day) break;
         }
       } catch (err) {
         out = { ...out, error: err.message }; // (the days read so far stay)
       }
       if (late()) return;
+      dayFilters = { cat, prot };
       days = out;
       if (live) liveDraw(el, drawDays); else drawDays();
     }
