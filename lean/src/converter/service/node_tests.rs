@@ -501,6 +501,36 @@ fn a_node_that_cannot_encode_the_codec_leaves_the_clips_to_one_that_can() {
     }
 }
 
+/// Two nodes and this server set to Off, and one never gets its GPU tested. The clips it holds go to
+/// the other one once they waited long enough, also when that one's workers had nothing left to do and
+/// have ended.
+#[test]
+fn the_clips_of_a_node_that_never_tests_its_gpu_go_to_one_whose_workers_had_ended() {
+    if !ffmpeg_on() {
+        return;
+    }
+    let node = Arc::new(FakeNode::default());
+    node.trusted.store(true, Ordering::SeqCst);
+    node.hold.store(true, Ordering::SeqCst);
+    let nodes: Arc<dyn NodeLanes> = Arc::new(node.clone());
+    let mut never = node_device(8);
+    never["encoders"] = json!({});
+    let h = Harness::new(HarnessOptions { clips: 20, devices: vec![never, other_node(), uhd(), cpu()], hold: false, verify_ok: true, nodes: Some(nodes), ..Default::default() });
+    let id = h.service().start(&h.config(json!({ "lanes": [{ "device": NODE, "concurrency": 1 }, { "device": OTHER, "concurrency": 1 }] }))).unwrap();
+    // (each lane has 16 workers: held, the able one takes no more than that of the 20)
+    assert!(until(|| states(&h.service().get(&id).unwrap()).iter().filter(|s| !s.starts_with("queued")).count() == 20), "{:?}", states(&h.service().get(&id).unwrap()));
+    let first = node.sent.lock().unwrap().len();
+    assert!(first < 20, "{first}");
+    node.release.store(true, Ordering::SeqCst);
+    let done = |job: &Value| states(job).iter().filter(|s| *s == "completed:converted").count();
+    assert!(until(|| done(&h.service().get(&id).unwrap()) == 20), "{:?}", states(&h.service().get(&id).unwrap()));
+    let job = h.finish_job(&id);
+    assert_eq!(job["state"], "completed");
+    assert!(node.sent.lock().unwrap().iter().all(|s| s.device == OTHER));
+    assert!(job["items"].as_array().unwrap().iter().all(|i| i["attempts"].as_i64().unwrap_or(0) <= 1), "left to the other is not an attempt");
+    assert!(h.spawned().is_empty(), "nothing encoded here");
+}
+
 /// No node of the job can encode the codec, which shows once the last one is back: the clips fail, and
 /// say why, and the job ends.
 #[test]

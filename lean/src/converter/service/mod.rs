@@ -861,6 +861,8 @@ pub struct RtState {
     pub node_waits: usize,
     /// nodes that count as removed: their other clips do not wait for them again
     pub gone_nodes: std::collections::HashSet<String>,
+    /// lanes whose node had not tested its GPU when a clip had waited for that long enough
+    pub test_overdue: std::collections::HashSet<String>,
     /// nodes that just gave a clip back because they are gone, and when (the device list may
     /// still show them for a moment)
     pub nodes_left: HashMap<String, Instant>,
@@ -937,6 +939,7 @@ impl Runtime {
                 memory_waits: 0,
                 node_waits: 0,
                 gone_nodes: Default::default(),
+                test_overdue: Default::default(),
                 nodes_left: HashMap::new(),
                 node_losses: HashMap::new(),
                 writes_refused: false,

@@ -1884,6 +1884,10 @@ impl Service {
             // no node is given)
             if let Some(l) = lane.filter(|l| !seen && drop_frames.is_empty() && self.another_lane_may(rt, l)) {
                 super::super::say::warn_each("node-unable", format!("[CONVERTER] {} cannot encode {} now: its clips are left to the other nodes", l.device["name"].as_str().unwrap_or(&l.id), if codec == "h265" { "H.265" } else { "AV1" }));
+                if not_tested(&l.device, &codec) {
+                    // (else it would take the same clip again, and wait as long once more)
+                    rt.lock().test_overdue.insert(l.id.clone());
+                }
                 return Err(service_error("NODE_WITHDRAWN"));
             }
             return Err(service_error("NODE_NO_ENCODER"));
@@ -3049,8 +3053,9 @@ impl Service {
         }
     }
 
-    /// Only nodes convert this job, and this lane's node is there and cannot encode its codec, but
-    /// another lane can, or may: that one takes the clips, until this one can as well.
+    /// Only nodes convert this job, and this lane's node is there and cannot encode its codec (or a
+    /// clip waited in vain for its GPU test), but another lane can, or may: that one takes the clips,
+    /// until this one can as well.
     fn left_to_another_lane(&self, rt: &Runtime, lane: &lanes::Lane) -> bool {
         let codec = {
             let s = rt.lock();
@@ -3059,7 +3064,14 @@ impl Service {
             }
             s.manifest.config()["codec"].as_str().unwrap_or("h265").to_string()
         };
-        self.node_can(rt, &lane.id, &codec) == NodeCan::Not && self.another_lane_may(rt, lane)
+        let cannot = match self.node_can(rt, &lane.id, &codec) {
+            NodeCan::Untested => rt.lock().test_overdue.contains(&lane.id),
+            can => {
+                rt.lock().test_overdue.remove(&lane.id);
+                can == NodeCan::Not
+            }
+        };
+        cannot && self.another_lane_may(rt, lane)
     }
 
     /// Whether another lane of the job can encode a clip this one could not, or may once its node is

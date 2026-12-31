@@ -388,7 +388,8 @@ that is off is never a reason to refuse one: what it can encode is not known.
 If only nodes convert and it turns out to have no encoder for the codec once it
 is back, it leaves the clips to the other nodes of the conversion, also to one
 that is off itself or still tests its GPU, and takes clips again as soon as it
-can encode them. The clips fail only when none of the nodes can.
+can encode them. So does a node whose GPU is still not tested after a clip
+waited two minutes for that. The clips fail only when none of the nodes can.
 
 A node tests each GPU with a short encode before it uses it, also while it
 converts. A GPU that fails that test is tested again after a minute, then after
