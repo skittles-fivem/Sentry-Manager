@@ -967,6 +967,37 @@ fn protected_clips_start_no_job_and_convert_once_they_are_not_protected() {
     assert_eq!(st["status"]["sources"][&root]["lastNewFiles"], 1);
 }
 
+/// A light check reads no clip of an unchanged folder again, but one that was protected is still looked
+/// at: released in Footage, which changes no file, it is a new clip at the next check.
+#[test]
+fn a_light_check_finds_a_clip_that_is_not_protected_any_more() {
+    let d = tempdir().unwrap();
+    let c = give_up_config(d.path());
+    let root = d.path().join("src/RecentClips");
+    std::fs::create_dir_all(&root).unwrap();
+    for n in 0..2 {
+        std::fs::write(root.join(format!("2026-10-20_07-44-1{n}-front.mp4")), b"x").unwrap();
+    }
+    let kept = Arc::new(AtomicBool::new(true));
+    let k = kept.clone();
+    let mut o = opts(Arc::new(FakeService::default()), real_scanner(), d.path());
+    o.light_checks = true;
+    o.now = Arc::new(|| 4_000_000_000_000);
+    o.protection = Some(Arc::new(move |_: &Value, _: Option<&Value>| {
+        let kept = k.load(Ordering::SeqCst);
+        Ok(Arc::new(move |d: &Value| kept && d["relativePath"].as_str().unwrap().contains("07-44-10")) as crate::converter::service::ProtectedClips)
+    }));
+    let auto = Auto::new(o);
+    let check = || auto.sweep(&c, false).map(|(new, _)| new);
+    assert_eq!(check(), Ok(1), "the other one");
+    let other = std::fs::metadata(root.join("2026-10-20_07-44-11-front.mp4")).unwrap();
+    Auto::remember(auto.lock().indexes.get_mut(&setup_key(&c)).unwrap(), "RecentClips/2026-10-20_07-44-11-front.mp4", json!(1), crate::converter::jobstore::normalize::num(crate::converter::jobstore::mtime_ms(&other)));
+    assert_eq!(check(), Ok(0));
+    kept.store(false, Ordering::SeqCst);
+    assert_eq!(check(), Ok(1), "released");
+    assert_eq!(auto.checked.lock().unwrap().get(&setup_key(&c)).unwrap().light, 2, "by a light check");
+}
+
 #[test]
 fn a_clip_left_for_its_protection_is_not_remembered_and_one_with_sound_is() {
     let d = tempdir().unwrap();

@@ -201,8 +201,11 @@ If the server cannot read what is protected, it replaces nothing: the clips
 fail with that reason (*Retry failed* runs them again), and automatic
 conversion starts nothing until it can. An automatic conversion never starts
 for protected clips alone, and does not list the ones it finds; once a
-recording is no longer protected, the next one converts it. A separate
-destination converts protected clips too, as it never touches an original.
+recording is no longer protected, the next one converts it. A save cut short
+by a stop puts the original back if the clip was protected meanwhile. After a
+restart, until the first scan has finished, the server goes by the footage it
+knew before. A separate destination converts protected clips too, as it never
+touches an original.
 
 **Clips with sound keep their original.** The converted file holds the video
 and its driving data, nothing else. Tesla's own clips have no other track. A

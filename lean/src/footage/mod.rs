@@ -70,6 +70,8 @@ pub struct State {
     pub policy_retry: Mutex<HashMap<String, f64>>,
     /// the days of each Recycle Bin item's clips, by vehicle and item id (bin::removed_days)
     pub bin_days: Mutex<HashMap<String, HashMap<String, std::collections::BTreeSet<String>>>>,
+    /// the vehicles asked about before their first scan since the start (protection::last_list)
+    pub last_lists: Mutex<HashMap<String, protection::LastList>>,
     /// what manager.db could not read lately (a policy, a check to go on with): logged once until it can
     pub unread: crate::core::db::LogOnce,
 }

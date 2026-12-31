@@ -458,6 +458,7 @@ impl App {
             kept,
         };
         self.state.write().unwrap().insert(vid.to_string(), entry.clone());
+        self.footage.last_lists.lock().unwrap_or_else(|p| p.into_inner()).remove(vid);
         if let Some((found, seen)) = found_on {
             self.note_mounts(vid, &key, found, seen);
         }
