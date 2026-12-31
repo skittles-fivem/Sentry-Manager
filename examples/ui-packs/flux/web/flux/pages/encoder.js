@@ -301,13 +301,16 @@ export default {
       return line ? `<span class="faint small cpu-limit">${esc(line)}</span>` : '';
     };
     let ccPending = null;
+    let ccNext = 0; // the number asked for while more presses may come
     function changeConcurrency(d) {
-      if (!snap || !ACTIVE.has(snap.state) || window.SentryVehicleEncoding.deviceLanes(snap.config, devAnswer)) return;
+      if (!snap || !ACTIVE.has(snap.state) || snap.config?.lanes?.length) return;
       const out = $('#cc-out');
-      const next = Math.max(1, Math.min(64, Number(out?.textContent || snap.config?.concurrency || 1) + d));
+      const next = Math.max(1, Math.min(64, Number((ccPending && ccNext) || snap.config?.concurrency || enc?.concurrency || 1) + d));
+      ccNext = next;
       if (out) out.textContent = String(next);
       clearTimeout(ccPending);
       ccPending = setTimeout(async () => {
+        ccPending = null;
         const r = await invoke('setConcurrency', { jobId: snap.id, concurrency: next });
         if (r.ok) { applySnap(r.value, true); toast(`${next} at once.`); } else toast(errText(r.error), 'bad');
       }, 350);

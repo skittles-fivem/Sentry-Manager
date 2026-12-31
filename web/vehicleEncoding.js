@@ -29,7 +29,7 @@
     INVALID_BITRATE: 'Enter a bitrate from 0.25 to 100 Mbps.',
     INVALID_GROUP_SELECTION: 'Pick at least one kind of clip.',
     INVALID_CONCURRENCY: 'Clips at once: a number from 1 to 64.',
-    INVALID_LANES: 'The saved devices are not valid any more: set them again in the Encoder.',
+    INVALID_LANES: 'These device numbers can’t be used: 1 to 64 clips at once in total, on up to 16 devices.',
     INVALID_AUTO_WINDOW: 'The time window needs a start and an end that differ.',
     SOURCE_READ_ONLY: 'This vehicle’s folder is read-only for this server, so its originals can’t be replaced. Give the server write access to it, or choose a separate folder.',
     SOURCE_UNAVAILABLE: 'The vehicle’s footage can’t be reached right now (is the share connected?).',
@@ -105,9 +105,11 @@
     return `${config.profileId === 'smallest' ? 'This server’s CPU' : 'This server’s default device'}, ${n} clip${n === 1 ? '' : 's'} at once`;
   }
   /** The device a number without devices converts on: this server's default one. */
+  const namedDefault = (answer, codec) => answer?.defaultDevices?.[codec] || answer?.defaultDevice || null;
+  /** The same, or where the server names none (a single GPU: it may not encode this codec) the likely one. */
   function defaultDeviceId(answer, codec) {
     const list = (Array.isArray(answer?.devices) ? answer.devices : []).filter(Boolean);
-    return answer?.defaultDevices?.[codec] || answer?.defaultDevice
+    return namedDefault(answer, codec)
       || (list.find((d) => d.kind !== 'node' && d.kind !== 'cpu') || list.find((d) => d.kind === 'cpu'))?.id || null;
   }
   /**
@@ -132,7 +134,8 @@
     if (!list.length) return [];
     const isNode = (d) => d.kind === 'node' || nodeOf(d.id) !== null;
     const counts = new Map();
-    for (const l of (config && deviceLanes(config, answer)) || []) {
+    // (Smallest uses none of them: its number is the default device's once another size is chosen)
+    for (const l of (config && deviceLanes(config.profileId === 'smallest' ? { ...config, profileId: 'balanced' } : config, answer)) || []) {
       // (a whole node's lane, saved before nodes listed their GPUs, is its default device's)
       const row = list.some((d) => d.id === l.device) ? l.device : list.find((d) => nodeOf(l.device) === l.device && d.isDefault === true && nodeOf(d.id) === l.device)?.id || l.device;
       if (!counts.has(row)) counts.set(row, l.concurrency);
@@ -409,8 +412,10 @@
           const car = cars.find((x) => x.id === editing);
           if (!part || !form || !draft || !car || rowsIn(form)) return;
           readForm(form);
+          // (a number typed before the list came is a change, not what the form opened with)
+          const typed = !usesLanes(draft) && draft.concurrency !== draft._opened?.concurrency;
           part.innerHTML = devicesPart(draft, savedFor(state, folderOf(car)));
-          if (draft._opened) draft._opened.lanes = openedLanes(form);
+          if (draft._opened) Object.assign(draft._opened, { lanes: typed ? null : openedLanes(form), codec: draft.codec });
           sync(form);
         } catch (_) { /* this page was left */ }
       }, DEVICE_RETRIES[devicesTries++]);
@@ -595,7 +600,7 @@
         // what the form opened with: only what was changed in it replaces the shared schedule
         if (!draft._opened) {
           const fd = new FormData(form);
-          draft._opened = { ...scheduleIn(fd), concurrency: Number(fd.get('concurrency')), lanes: openedLanes(form) };
+          draft._opened = { ...scheduleIn(fd), concurrency: Number(fd.get('concurrency')), lanes: openedLanes(form), codec: draft.codec, oneNumber: Boolean(savedFor(state, draft.sourceRoot)) && !usesLanes(draft) };
         }
         form.addEventListener('change', () => sync(form));
         form.addEventListener('submit', (e) => { e.preventDefault(); submit(form); });
@@ -603,6 +608,19 @@
       }
     }
     const openedLanes = (form) => { const rows = rowsIn(form); return rows ? lanesKey(lanesFrom(rows)) : null; };
+    /** One saved number runs on the default device of the codec: the untouched rows follow a new codec. */
+    function followCodec(form, codec) {
+      const o = draft?._opened;
+      if (!o || o.codec === codec) return;
+      o.codec = codec;
+      const now = lanesFrom(rowsIn(form) || {});
+      if (!o.oneNumber || now.length !== 1 || lanesKey(now) !== o.lanes) return;
+      const rows = [...form.querySelectorAll('[data-ve-lane]')];
+      const to = rows.find((i) => i.dataset.veLane === defaultDeviceId(devicesAnswer, codec));
+      if (!to) return;
+      rows.forEach((i) => { i.value = i === to ? now[0].concurrency : 0; });
+      o.lanes = openedLanes(form);
+    }
     function sync(form) {
       const fd = new FormData(form);
       const show = (key, on) => form.querySelectorAll(`[data-ve-show="${key}"]`).forEach((x) => { x.hidden = !on; });
@@ -620,6 +638,7 @@
       // Smallest (CPU only) is an x265 setting: H.265 only
       form.querySelectorAll('input[name="codec"][value="av1"]').forEach((x) => { x.disabled = profile === 'smallest'; });
       if (profile === 'smallest') form.querySelectorAll('input[name="codec"][value="h265"]').forEach((x) => { x.checked = true; });
+      followCodec(form, new FormData(form).get('codec') || 'h265');
       // fewer CPU encodes at once here than set, and why
       const note = form.querySelector('[data-ve-cpulimit]');
       if (note) {
@@ -655,6 +674,7 @@
       if (c.outputMode === 'separate' && !c.destinationRoot) return fail(form, 'Enter the separate folder, or choose Replace originals.');
       if (c.profileId === 'custom' && !(Number(c._bitrate) >= 0.25 && Number(c._bitrate) <= 100)) return fail(form, ERRORS.INVALID_BITRATE);
       if (c._typed && c.profileId !== 'smallest' && !c.lanes.length) return fail(form, 'Turn on at least one device: give it 1 or more clips at once.');
+      if (c._typed && usesLanes(c) && (c.lanes.length > 16 || c.lanes.reduce((n, l) => n + l.concurrency, 0) > 64)) return fail(form, ERRORS.INVALID_LANES);
       if (!usesLanes(c) && !(Number.isSafeInteger(c.concurrency) && c.concurrency >= 1 && c.concurrency <= 64)) return fail(form, ERRORS.INVALID_CONCURRENCY);
       if (c.outputMode === 'replace') {
         if (!replaceOk) return fail(form, ERRORS.REPLACEMENT_UNAVAILABLE);
@@ -815,7 +835,7 @@
     return changed ? next : null;
   }
 
-  const api = { formFields, withNodeCounts, deviceLanes, deviceRows, defaultDeviceId, sizeWords, devicesWords, describe, summary, sameSettings, scheduleChanged, savedFor, unusedFolders, save, remove, defaults, mount, encoderLine, invoke, folderOf, ERRORS, errorText };
+  const api = { formFields, withNodeCounts, deviceLanes, deviceRows, defaultDeviceId, namedDefault, sizeWords, devicesWords, describe, summary, sameSettings, scheduleChanged, savedFor, unusedFolders, save, remove, defaults, mount, encoderLine, invoke, folderOf, ERRORS, errorText };
   root.SentryVehicleEncoding = api;
   if (typeof module === 'object' && module && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

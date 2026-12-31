@@ -220,36 +220,51 @@ test('settings show a number for each device of this server and of each node', (
   assert.deepEqual(deviceLanes({ ...c, concurrency: 5 }, FLEET), [{ device: 'pci:1', concurrency: 5 }]);
   assert.equal(deviceLanes({ ...c, concurrency: 5 }, { devices: [FLEET.devices[1]] }), null, 'one device: nothing to divide');
   assert.equal(deviceLanes({ codec: 'h265', profileId: 'smallest', concurrency: 2 }, FLEET), null);
+  assert.deepEqual(numbers(deviceRows({ codec: 'h265', profileId: 'smallest', concurrency: 2 }, FLEET)), [['This server', 2, 0], ['Mini', 0, 0]], 'kept for when another size is chosen');
 });
 
 test('the vehicle’s settings are saved with the numbers typed per device', async (t) => {
   const was = { fetch: globalThis.fetch, FormData: globalThis.FormData };
   t.after(() => Object.assign(globalThis, was));
-  const config = { sourceRoot: '/footage/tesla/TeslaCam', destinationRoot: '/output/a', codec: 'h265', profileId: 'balanced', outputMode: 'separate', includedGroups: ['SavedClips'], verifyMode: 'quick', concurrency: 6 };
+  let config = { sourceRoot: '/footage/tesla/TeslaCam', destinationRoot: '/output/a', codec: 'h265', profileId: 'balanced', outputMode: 'separate', includedGroups: ['SavedClips'], verifyMode: 'quick', concurrency: 6 };
   const state = { settings: { enabled: true, intervalMinutes: 60, window: null, configs: [config] }, saved: [] };
-  const fields = { codec: 'h265', profileId: 'balanced', outputMode: 'separate', destinationRoot: '/output/a', verifyMode: 'quick', group: ['SavedClips'], concurrency: '6', automatic: 'on', intervalMinutes: '60', window: 'any', startHour: '1', endHour: '6' };
-  async function save(typed) {
+  const FIELDS = { codec: 'h265', profileId: 'balanced', outputMode: 'separate', destinationRoot: '/output/a', verifyMode: 'quick', group: ['SavedClips'], concurrency: '6', automatic: 'on', intervalMinutes: '60', window: 'any', startHour: '1', endHour: '6' };
+  // `change`: other fields changed in the form; `late`: the number typed before the device list came
+  async function save(typed, { change = {}, late = null } = {}) {
+    const fields = { ...FIELDS, codec: config.codec, profileId: config.profileId, concurrency: String(config.concurrency) };
+    state.settings.configs = [config];
+    const later = [];
+    if (late) Object.assign(globalThis, { setTimeout: (fn) => later.push(fn), clearTimeout() {} });
     const heard = {};
     let rows = [];
     const error = {};
     const form = { dataset: { veForm: 'a' }, addEventListener: (type, fn) => { form[type] = fn; }, querySelector: (s) => (s === '[data-ve-error]' ? error : {}), querySelectorAll: (s) => (s === '[data-ve-lane]' ? rows : []), scrollIntoView() {} };
+    const read = (x) => { rows = [...x.matchAll(/data-ve-lane="([^"]+)"[^>]*value="(\d+)"/g)].map((m) => ({ dataset: { veLane: m[1] }, value: m[2] })); };
+    const part = { set innerHTML(x) { read(x); } };
     const el = {
       ownerDocument: { getElementById: () => ({}) }, contains: () => true, addEventListener: (type, fn) => { heard[type] = fn; }, html: '',
       get innerHTML() { return this.html; },
-      set innerHTML(x) { this.html = x; rows = [...x.matchAll(/data-ve-lane="([^"]+)"[^>]*value="(\d+)"/g)].map((m) => ({ dataset: { veLane: m[1] }, value: m[2] })); },
-      querySelector(sel) { return sel === '[data-ve-form]' && this.html.includes('data-ve-form=') ? form : null; }
+      set innerHTML(x) { this.html = x; read(x); },
+      querySelector(sel) { return !this.html.includes('data-ve-form=') ? null : sel === '[data-ve-form]' ? form : sel === '[data-ve-devs]' ? part : null; }
     };
     globalThis.fetch = async () => ({ ok: true, json: async () => ({ vehicles: [{ ...CARS[0], name: 'Car' }] }) });
     globalThis.FormData = class { get(k) { return fields[k] ?? null; } getAll(k) { return fields[k] || []; } has(k) { return k in fields; } };
     let sent = null;
-    const view = require('../web/vehicleEncoding.js').mount(el, { scope: { invoke: async (name, payload) => { if (payload) sent = payload; return name === 'devices' ? FLEET : name === 'getCapabilities' ? {} : state; }, check() {} } });
+    const view = require('../web/vehicleEncoding.js').mount(el, { scope: { invoke: async (name, payload) => { if (payload) sent = payload; if (name === 'devices' && late && !later.length) throw new Error('OPERATION_FAILED'); return name === 'devices' ? FLEET : name === 'getCapabilities' ? {} : state; }, check() {} } });
     await view.ready;
     await heard.click({ target: { closest: () => ({ dataset: { veEdit: 'a' }, closest: () => null }) } });
-    assert.deepEqual(rows.map((r) => r.value), ['6', '0', '0', '0']);
+    if (late) {
+      assert.equal(rows.length, 0);
+      fields.concurrency = late;
+      await later[0]();
+    } else assert.deepEqual(rows.map((r) => r.value), [String(config.concurrency), '0', '0', '0']);
     rows.forEach((r) => { if (r.dataset.veLane in typed) r.value = typed[r.dataset.veLane]; });
+    Object.assign(fields, change);
+    form.change?.();
+    const shown = rows.map((r) => Number(r.value));
     form.submit({ preventDefault() {} });
     for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
-    return { sent, error: error.textContent };
+    return { sent, error: error.textContent, rows: shown };
   }
   const { sent } = await save({ 'pci:1': '1', 'node:m1@pci:2': '4' });
   assert.deepEqual(sent.config.lanes, [{ device: 'pci:1', concurrency: 1 }, { device: 'node:m1@pci:2', concurrency: 4 }]);
@@ -257,4 +272,22 @@ test('the vehicle’s settings are saved with the numbers typed per device', asy
   const none = await save({ 'pci:1': '0' });
   assert.equal(none.sent, null);
   assert.match(none.error, /Turn on at least one device/);
+  const many = await save({ 'pci:1': '40', 'node:m1@pci:2': '30' });
+  assert.equal(many.sent, null);
+  assert.match(many.error, /1 to 64 clips at once in total/);
+  // one saved number follows the codec to its default device, as the job will
+  const av1 = await save({}, { change: { codec: 'av1' } });
+  assert.deepEqual(av1.rows, [0, 6, 0, 0]);
+  assert.deepEqual([av1.sent.config.codec, av1.sent.config.concurrency, av1.sent.config.lanes], ['av1', 6, undefined]);
+  // numbers typed stay where they are
+  const own = await save({ 'pci:1': '2' }, { change: { codec: 'av1' } });
+  assert.deepEqual(own.sent.config.lanes, [{ device: 'pci:1', concurrency: 2 }]);
+  // typed before the device list came: kept
+  const { setTimeout: timer, clearTimeout: clear } = globalThis;
+  const late = await save({}, { late: '8' }).finally(() => Object.assign(globalThis, { setTimeout: timer, clearTimeout: clear }));
+  assert.deepEqual(late.sent.config.lanes, [{ device: 'pci:1', concurrency: 8 }]);
+  // Smallest changed to another size keeps its number
+  config = { ...config, profileId: 'smallest', concurrency: 2 };
+  const other = await save({}, { change: { profileId: 'balanced' } });
+  assert.deepEqual(other.sent.config.lanes, [{ device: 'pci:1', concurrency: 2 }]);
 });

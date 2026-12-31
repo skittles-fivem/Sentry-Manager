@@ -213,6 +213,7 @@ impl Service {
         lp.insert("waitingOnNode".into(), json!(w));
         lp.insert("encodingNow".into(), json!(e));
         Self::memory_waits_into(s, &mut lp);
+        Self::checked_into(s, &mut lp);
         Some(Value::Object(lp))
     }
 
@@ -222,6 +223,13 @@ impl Service {
             p.insert("waitingForMemory".into(), json!(s.memory_waits));
         } else {
             p.remove("waitingForMemory");
+        }
+    }
+
+    /// clipsChecked: the clips looked at so far (only while they are being found)
+    fn checked_into(s: &RtState, p: &mut Map<String, Value>) {
+        if s.clips_checked > 0 && !s.producer_done {
+            p.insert("clipsChecked".into(), json!(s.clips_checked));
         }
     }
 
@@ -244,9 +252,7 @@ impl Service {
             p.insert("waitingOnNode".into(), json!(w));
             p.insert("encodingNow".into(), json!(e));
             Self::memory_waits_into(&s, &mut p);
-            if s.clips_checked > 0 && !s.producer_done {
-                p.insert("clipsChecked".into(), json!(s.clips_checked));
-            }
+            Self::checked_into(&s, &mut p);
             Value::Object(p)
         };
         self.emit(rt, "progress", vec![("progress", progress)]);

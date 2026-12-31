@@ -236,8 +236,10 @@ export default {
       const done = c ? c.completed + c.failed : 0;
       const laps = c ? c.total - c.skipped : 0;
       const finding = RUNNING.has(s?.state) && s.discoveryComplete === false;
+      // (stopped before every clip was looked at)
+      const partial = !finding && ACTIVE.has(s?.state) && s.discoveryComplete === false ? 'not all clips found yet' : '';
       setRing(el, laps ? done / laps : 0, `${done}/${laps}`, [
-        finding ? `finding clips${live?.clipsChecked ? `: ${live.clipsChecked.toLocaleString()} checked` : ''}` : laps ? pc((done / laps) * 100) : c ? 'nothing to convert' : problem ? 'not shown' : 'no job',
+        finding ? `finding clips${live?.clipsChecked ? `: ${live.clipsChecked.toLocaleString()} checked` : ''}` : laps ? [pc((done / laps) * 100), partial].filter(Boolean).join(' · ') : c ? partial || 'nothing to convert' : problem ? 'not shown' : 'no job',
         c?.skipped ? `${c.skipped.toLocaleString()} skipped` : ''].filter(Boolean).join(' · '));
       // (working time only: a night-only job is paused most of the day)
       const elapsed = s ? Math.max(0, (RUNNING.has(s.state) ? Date.now() : s.updatedAt) - s.createdAt - (s.pausedMs || 0)) : null;
@@ -287,7 +289,7 @@ export default {
           const nodes = devices.some((d) => d.kind === 'node');
           const sheet = devices.reduce((t, d) => t + laneNext(d), 0);
           ctl = `<div class="live-ctl"><span class="small dim">Conversions at once per device, for the running job</span>
-            <p class="small lanes-off" role="note">This job runs only on ${h(def?.name || 'this server')}, ${n} at once.${nodes ? ' Your nodes are not used.' : ''}</p>${laneFields(devices, 'live', (d) => (d.id === device ? n : 0))}
+            <p class="small lanes-off" role="note">This job runs only on ${h((window.SentryVehicleEncoding.namedDefault(devAnswer, s.config?.codec) && def?.name) || 'this server’s default device')}, ${n} at once.${nodes ? ' Your nodes are not used.' : ''}</p>${laneFields(devices, 'live', (d) => (d.id === device ? n : 0))}
             <div class="row">${sheet ? '<button class="btn go sm" type="button" id="e-lanesheet">Use the tune-up sheet’s numbers</button>' : ''}<button class="btn sm" type="button" id="e-lanes">Apply</button></div>${liveCpu(s)}</div>`;
         } else {
           const cc = s.config?.concurrency || enc?.concurrency || 1;
@@ -328,10 +330,12 @@ export default {
       $('#e-lanesheet')?.addEventListener('click', (e) => setLanes(e.currentTarget, () => devices.map((d) => [d.id, laneNext(d)])));
     }
     let ccTimer = 0;
+    let ccNext = 0; // the number asked for while more presses may come
     function bump(d) {
-      if (!snap || !ACTIVE.has(snap.state) || window.SentryVehicleEncoding.deviceLanes(snap.config, devAnswer)) return;
+      if (!snap || !ACTIVE.has(snap.state) || snap.config?.lanes?.length) return;
       const out = $('#e-cc');
-      const next = Math.max(1, Math.min(64, Number(out?.textContent || snap.config?.concurrency || 1) + d));
+      const next = Math.max(1, Math.min(64, Number((ccTimer && ccNext) || snap.config?.concurrency || enc?.concurrency || 1) + d));
+      ccNext = next;
       if (out) out.textContent = String(next);
       clearTimeout(ccTimer);
       ccTimer = setTimeout(async () => {
