@@ -2287,13 +2287,22 @@ impl Service {
         };
         timing.mark("save");
         let t = mark();
-        self.acquire_commit(rt, &id)?;
+        // (the original is read in full once more before it is touched: while the clip before this one
+        // is saved, if there is one, and then only seen to be untouched since)
+        let mut proven = None;
+        self.acquire_commit_with(rt, &id, || {
+            if replace {
+                let t = mark();
+                proven = self.0.o.staging.prove_source(&prepared, Some(&signal));
+                t.add(if proven.is_some() { "clip 3a original read before it" } else { "clip 3a read, and again in it" });
+            }
+        })?;
         t.add("clip 3 wait for the save turn");
         let turn = mark();
         timing.mark("saveWait");
         let slot_started = Instant::now();
         let saved = (|| -> SResult<staging::Saved> {
-            let op = Op { prepared: Some(&prepared), persist: Some(&common), ..Default::default() };
+            let op = Op { prepared: Some(&prepared), persist: Some(&common), proven_source: proven.as_ref(), ..Default::default() };
             if replace {
                 // (looked at once more, with nothing left to do but the swap)
                 if self.protected_now(rt, &item.v)? {

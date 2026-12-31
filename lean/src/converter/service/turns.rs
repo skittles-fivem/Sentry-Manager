@@ -92,7 +92,13 @@ impl SaveLine {
         Some(wake)
     }
 
-    /// The clip's turn is over (or its place in the line): the next one's begins.
+    /// It has the next turn.
+    fn is_next(&self, id: &str) -> bool {
+        self.line.front().is_some_and(|(i, _)| i == id)
+    }
+
+    /// The clip's turn is over (or its place in the line): the next one's begins, and the one after
+    /// it gets ready.
     pub fn leave(&mut self, id: &str) {
         if self.is(id) {
             self.holder = self.line.pop_front().map(|(next, wake)| {
@@ -101,6 +107,9 @@ impl SaveLine {
             });
         } else {
             self.line.retain(|(i, _)| i != id);
+        }
+        if let Some((_, wake)) = self.line.front() {
+            wake.notify_one();
         }
     }
 
@@ -115,11 +124,26 @@ impl SaveLine {
 impl Service {
     /// Waits for the turn to save clip `id`. One that waited gives up once the job is stopped.
     pub(super) fn acquire_commit(&self, rt: &Runtime, id: &str) -> SResult<()> {
+        self.acquire_commit_with(rt, id, || {})
+    }
+
+    /// `gets_ready` runs once the clip is next, while the one before it is being saved (not at all when
+    /// the turn is free as it comes).
+    pub(super) fn acquire_commit_with(&self, rt: &Runtime, id: &str, gets_ready: impl FnOnce()) -> SResult<()> {
+        let mut gets_ready = Some(gets_ready);
         let mut s = rt.lock();
         let wake = s.saves.join(id);
         if let Some(wake) = &wake {
             let over = |s: &RtState| s.stopped() || (s.recovery_required && s.recovery_item_id.as_deref() != Some(id));
             while !s.saves.is(id) && !over(&s) {
+                if s.saves.is_next(id) {
+                    if let Some(f) = gets_ready.take() {
+                        drop(s);
+                        f();
+                        s = rt.lock();
+                        continue;
+                    }
+                }
                 s = wake.wait(s).unwrap_or_else(|p| p.into_inner());
             }
         }
@@ -192,5 +216,31 @@ mod tests {
         assert_eq!(l.holder.as_deref(), Some("d"));
         l.leave("d");
         assert!(l.holder.is_none() && l.line.is_empty());
+    }
+
+    /// The clip that is next gets ready while the one before it is saved: one at a time, each once,
+    /// and none that has its turn at once.
+    #[test]
+    fn the_next_clip_gets_ready_during_the_turn_before_its_own() {
+        let l = Arc::new(Mutex::new(SaveLine::default()));
+        assert!(l.lock().unwrap().join("a").is_none());
+        let wakes: Vec<_> = ["b", "c", "d"].map(|id| l.lock().unwrap().join(id).unwrap()).into();
+        let next = |id: &str| l.lock().unwrap().is_next(id);
+        assert!(next("b") && !next("c") && !next("a"));
+        // the one next is told so when it becomes that
+        let l2 = l.clone();
+        let wake = wakes[1].clone();
+        let c = std::thread::spawn(move || {
+            let mut g = l2.lock().unwrap();
+            while !g.is_next("c") {
+                g = wake.wait_timeout(g, Duration::from_secs(20)).unwrap().0;
+            }
+        });
+        let t = Instant::now();
+        l.lock().unwrap().leave("a");
+        c.join().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(5));
+        l.lock().unwrap().leave("c");
+        assert!(l.lock().unwrap().is("b") && next("d"));
     }
 }

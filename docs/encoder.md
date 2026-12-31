@@ -80,8 +80,10 @@ the vehicles, with *Remove*.
   moved in with a no-replace rename, which also holds on SMB. Clips copy
   their conversions to the share at the same time; only the renames that
   swap a clip in go one clip at a time. Each copy is read back in full right
-  after it is written; in the swap the original gets a full check right
-  before it is moved aside, and the copy and the moved original are then
+  after it is written; the original gets a full check right before it is
+  moved aside (with other clips waiting, while the clip before it is swapped,
+  at most 10 seconds earlier: it then has to be the same file with the same
+  size and change times, or it is checked in full again), and the copy and the moved original are then
   checked by device, inode, size and modification time (fully again if any
   of those changed). On the Encoder page, "Save / replace" includes the copy
   and "Wait to save" is the wait for those renames.

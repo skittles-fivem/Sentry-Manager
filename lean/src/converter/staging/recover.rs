@@ -163,7 +163,7 @@ impl Tx {
                 self.before_replace(&source, &source_root, &expected, &job, &item)?;
                 if arts.contains_key("replacementCandidate") {
                     self.complete_recovered_copy(op, &artifact, &candidate, "replacementCandidate", "recovery-candidate", &paths, &mut arts, "PUBLICATION_ARTIFACT_CHANGED")?;
-                    if self.link_backup_aside(&source, &backup, &expected)? {
+                    if self.link_backup_aside(&source, &backup, &expected, None)? {
                         let linked = exact_lstat(&backup)?;
                         let n = arts["replacementBackup"].nonce.clone();
                         arts.insert("replacementBackup".into(), artifact_metadata(&backup, &n, ArtifactState::Owned, Some(&linked), Some(&expected.sha256), expected.size, None));

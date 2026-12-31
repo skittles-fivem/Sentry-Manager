@@ -203,6 +203,10 @@ fn dev_ino_diff(now: Option<&fs::Metadata>, want: &fs::Metadata) -> Option<Strin
 /// SHA-256 of an open file from its start, and how many bytes were read.
 pub fn hash_handle(f: &mut File, size: u64) -> io::Result<(String, u64)> {
     use std::io::{Seek, SeekFrom};
+    #[cfg(test)]
+    if let Some(h) = HASHED.read().unwrap().clone() {
+        h(f.metadata()?.ino());
+    }
     f.seek(SeekFrom::Start(0))?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; HASH_CHUNK.min(size.max(1) as usize)];
@@ -398,6 +402,10 @@ pub static TEST_HOOK: std::sync::RwLock<Option<TestHook>> = std::sync::RwLock::n
 /// tests run in parallel).
 #[cfg(test)]
 pub static TEST_HOOK_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Told of each file read in full to be hashed (its inode).
+#[cfg(test)]
+pub static HASHED: std::sync::RwLock<Option<std::sync::Arc<dyn Fn(u64) + Send + Sync>>> = std::sync::RwLock::new(None);
 
 #[cfg(test)]
 fn test_hook(event: &str, from: &Path, to: &Path) -> io::Result<()> {

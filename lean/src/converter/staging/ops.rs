@@ -769,7 +769,8 @@ impl Tx {
             self.before_replace(source, source_root, &expected, &p.job_id, &p.item_id)?;
             let backup_mtime;
             let source_removed;
-            if self.link_backup_aside(source, backup, &expected)? {
+            let proven = op.proven_source.filter(|p| p.holds(source));
+            if self.link_backup_aside(source, backup, &expected, proven)? {
                 let (rec, mt) = self.backup_record(backup, &p.backup_nonce, true, &expected, proven_backup.as_deref())?;
                 arts.insert("replacementBackup".into(), rec);
                 backup_mtime = mt;

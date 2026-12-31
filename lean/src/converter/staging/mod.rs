@@ -402,6 +402,38 @@ pub struct Op<'a> {
     pub persist: Option<PersistFn<'a>>,
     pub persist_phase: Option<PersistFn<'a>>,
     pub prepared: Option<&'a Prepared>,
+    /// the original read in full just before the save slot (`Tx::prove_source`)
+    pub proven_source: Option<&'a SourceProof>,
+}
+
+/// An original read in full a moment ago, and found to be the version that was converted: what its
+/// file said right after that read. As long as it says the same, times included, nothing was written
+/// to it since (each write, and a time set by hand, gives a file a new ctime, which nobody can set).
+#[derive(Debug, Clone)]
+pub struct SourceProof {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i128,
+    ctime: i128,
+    at: std::time::Instant,
+}
+
+/// Such a read counts for this long: about as long as another clip has the save slot. After that the
+/// original is read again.
+const PROOF_LASTS: std::time::Duration = std::time::Duration::from_secs(10);
+/// and only of a file left alone for this long before it: a write in the same instant as the one
+/// before it (2 seconds on some file systems) could leave the times as they were.
+const PROOF_SETTLED: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl SourceProof {
+    /// Whether the file at `source` is still the one that was read, untouched: asked of the file as it is
+    /// opened now (a share's client then asks the server, not its own memory).
+    fn holds(&self, source: &str) -> bool {
+        use std::os::unix::fs::OpenOptionsExt;
+        let st = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(source).and_then(|f| f.metadata());
+        self.at.elapsed() < PROOF_LASTS && st.is_ok_and(|st| is_regular(&st) && single_link(&st) && (st.dev(), st.ino(), st.size(), mtime_ns(&st), ctime_ns(&st)) == (self.dev, self.ino, self.size, self.mtime, self.ctime))
+    }
 }
 
 pub struct BeforeReplace<'a> {
@@ -420,7 +452,7 @@ pub type FreeSpaceFn = Box<dyn Fn(&Path) -> io::Result<u64> + Send + Sync>;
 /// job has in hand is the lanes' to say, and it is more than the number at once (contracts::CONCURRENCY_MAX):
 /// each node is sent some ahead, and those being checked or saved come on top. A clip over this
 /// fails, so it is far above any of that.
-pub const MAX_LEASES: usize = 4096;
+pub const MAX_LEASES: usize = 65_536;
 
 /// What is read and written at a time where nothing is recorded in between: as fast as with more (and
 /// faster than with 16 MB, each new buffer's memory taken page by page), and a job with many nodes has
@@ -1431,6 +1463,28 @@ impl Tx {
         Ok(SourceAuthority { size: o.size, sha256: o.sha256, device: o.stat.dev().to_string(), inode: o.stat.ino().to_string() })
     }
 
+    /// The original of a prepared replace read in full, just before its save slot: what stays to be done
+    /// in the slot is to see that it is untouched since. None: it is read there (it is not what it
+    /// was, which the slot's own check then says; or its times do not prove enough).
+    pub fn prove_source(&self, p: &Prepared, cancel: Option<&AtomicBool>) -> Option<SourceProof> {
+        self.prove_settled(p, cancel, PROOF_SETTLED)
+    }
+
+    fn prove_settled(&self, p: &Prepared, cancel: Option<&AtomicBool>, settled: std::time::Duration) -> Option<SourceProof> {
+        let e = p.expected_source.as_ref()?;
+        let began = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+        let at = std::time::Instant::now();
+        let Ok(Inspected::Stable(o)) = self.inspect_once(&p.source, cancel, "SOURCE_CHANGED", "prove-source") else { return None };
+        if o.size != e.size || o.sha256 != e.sha256 || o.stat.dev().to_string() != e.device || o.stat.ino().to_string() != e.inode || !single_link(&o.stat) {
+            return None;
+        }
+        let (mtime, ctime) = (mtime_ns(&o.stat), ctime_ns(&o.stat));
+        if mtime <= 0 || mtime.max(ctime) + settled.as_nanos() as i128 > began.as_nanos() as i128 {
+            return None;
+        }
+        Some(SourceProof { dev: o.stat.dev(), ino: o.stat.ino(), size: o.size, mtime, ctime, at })
+    }
+
     /// assertSourceIdentity: a single-link plain file at its real path with the converted version's identity and size.
     fn assert_source_identity(&self, source: &str, e: &SourceAuthority) -> R<fs::Metadata> {
         const CHECK: &str = "source-identity";
@@ -1534,8 +1588,11 @@ impl Tx {
     }
 
     /// linkBackupAside: the verified original's backup name as a second link (false: no hard links here).
-    fn link_backup_aside(&self, source: &str, backup: &str, e: &SourceAuthority) -> R<bool> {
-        let r = owned::link_backup(Path::new(source), Path::new(backup), &e.expected(), false).map_err(|err| {
+    /// The original is read in full for it, unless it was a moment ago (`proven`, which holds).
+    fn link_backup_aside(&self, source: &str, backup: &str, e: &SourceAuthority, proven: Option<&SourceProof>) -> R<bool> {
+        let mut expected = e.expected();
+        expected.mtime_ns = proven.map(|p| p.mtime.to_string());
+        let r = owned::link_backup(Path::new(source), Path::new(backup), &expected, proven.is_some()).map_err(|err| {
             let c = owned::code_of(&err);
             if c == "EEXIST" || c == "EACCES" {
                 txe("REPLACEMENT_COLLISION")

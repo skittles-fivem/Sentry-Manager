@@ -200,3 +200,92 @@ fn other_codes_from_inspect_stay_strict_and_without_detail() {
     .unwrap();
     assert_eq!((e.code.as_str(), e.detail.as_deref()), ("REPLACEMENT_FAILED", None));
 }
+
+fn settled(env: &super::tests::Env) {
+    // (as a clip on a share is: last written long ago)
+    let t = std::ffi::CString::new(env.source.as_str()).unwrap();
+    let old = libc::timespec { tv_sec: 1_700_000_000, tv_nsec: 123_456_700 };
+    assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, t.as_ptr(), [old, old].as_ptr(), 0) }, 0);
+}
+
+/// How often the original was read in full while `f` ran.
+fn reads_of<T>(env: &super::tests::Env, f: impl FnOnce() -> T) -> (usize, T) {
+    let _serial = super::super::owned::TEST_HOOK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (n2, src) = (n.clone(), env.source.clone());
+    *super::super::owned::HASHED.write().unwrap() = Some(std::sync::Arc::new(move |ino| {
+        if fs::metadata(&src).is_ok_and(|m| m.ino() == ino) {
+            n2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }));
+    let r = f();
+    *super::super::owned::HASHED.write().unwrap() = None;
+    (n.load(std::sync::atomic::Ordering::SeqCst), r)
+}
+
+#[test]
+fn an_original_read_just_before_the_slot_is_not_read_in_it_while_it_is_untouched() {
+    let now = std::time::Duration::ZERO;
+    for proof in ["none", "holds", "old", "touched"] {
+        let env = setup(&format!("sc-proven-{proof}"));
+        settled(&env);
+        let rec = env.recorder();
+        let prepared = env.tx.prepare_replacement(&env.op(&rec)).unwrap();
+        assert!(env.tx.prove_source(&prepared, None).is_none(), "its times changed a moment ago: they prove nothing yet");
+        let mut p = env.tx.prove_settled(&prepared, None, now).unwrap();
+        match proof {
+            "old" => p.at = std::time::Instant::now().checked_sub(PROOF_LASTS).unwrap(),
+            // (its permissions alone: read again in the slot, and found the same)
+            "touched" => fs::set_permissions(&env.source, fs::Permissions::from_mode(0o640)).unwrap(),
+            _ => {}
+        }
+        let given = (proof != "none").then_some(&p);
+        let (reads, r) = reads_of(&env, || env.tx.swap_replacement(&Op { prepared: Some(&prepared), persist: Some(&rec), proven_source: given, ..Default::default() }));
+        let saved = r.unwrap();
+        assert!(saved.cleanup_pending.is_empty() && !saved.owned_paths.contains_key("replacementBackup"));
+        assert_eq!(reads, usize::from(proof != "holds"), "{proof}");
+        assert_ne!(fs::read(&env.source).unwrap(), env.original, "{proof}: replaced");
+        assert!(!Path::new(&prepared.backup).exists());
+    }
+}
+
+#[test]
+fn whatever_is_done_to_an_original_after_it_was_read_is_seen_in_the_slot() {
+    let now = std::time::Duration::ZERO;
+    let mut rewritten = vec![];
+    for how in ["written", "written and its time set back", "another file with its bytes", "a second name"] {
+        let env = setup(&format!("sc-after-{}", how.len()));
+        settled(&env);
+        let rec = env.recorder();
+        let prepared = env.tx.prepare_replacement(&env.op(&rec)).unwrap();
+        let p = env.tx.prove_settled(&prepared, None, now).unwrap();
+        assert!(p.holds(&env.source));
+        let mut kept = env.original.clone();
+        // (as another program would: a moment later)
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        match how {
+            "another file with its bytes" => {
+                let other = env.root.join("same.mp4");
+                fs::write(&other, &env.original).unwrap();
+                fs::rename(&other, &env.source).unwrap();
+            }
+            "a second name" => fs::hard_link(&env.source, env.root.join("other-name.mp4")).unwrap(),
+            _ => {
+                kept[50] ^= 1;
+                fs::OpenOptions::new().write(true).open(&env.source).unwrap().write_all_at(&kept, 0).unwrap();
+                if how != "written" {
+                    settled(&env);
+                }
+            }
+        }
+        assert!(!p.holds(&env.source), "{how}");
+        let e = env.tx.swap_replacement(&Op { prepared: Some(&prepared), persist: Some(&rec), proven_source: Some(&p), ..Default::default() }).unwrap_err();
+        assert_eq!(e.code, "SOURCE_CHANGED", "{how}: {e:?}");
+        assert_eq!(fs::read(&env.source).unwrap(), kept, "{how}: what is there stays");
+        assert!(!Path::new(&prepared.backup).exists());
+        rewritten.push(how);
+        // and it is not taken for proven again
+        assert!(env.tx.prove_settled(&prepared, None, now).is_none(), "{how}");
+    }
+    assert_eq!(rewritten.len(), 4);
+}
