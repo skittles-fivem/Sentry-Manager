@@ -6,6 +6,33 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): Many more nodes at once
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### New
+
+- A conversion can use many more nodes: up to 1,024 can be paired, and all of them can convert at once. The limit was 8 nodes and 64 clips at once for all devices together. 128 simulated nodes with 8 clips each ran at full speed in tests; disks and network set the limit now.
+- With more than 8 nodes, the Encoder and Policies have one control that gives every node the same number of clips at once. Each node can still have its own. The nodes are folded and can be searched, there and on the Nodes page. With 8 nodes or fewer the pages stay as they were.
+
+### Improved
+
+- The server does far less work for each clip: conversions with 32 nodes and more no longer slow down, and with a few nodes the server needs much less memory.
+- Full-size clips are saved faster when many are waiting to be saved. Originals are still replaced one at a time and checked as before.
+- A node that goes away no longer holds up the others: its clips go to the other nodes, not only to this server. A node that restarts or is updated during a conversion no longer makes clips fail.
+- Clips wait for free disk space and memory on this server instead of filling the disk or failing one after another.
+- What the nodes send back is checked a few clips at a time, as many as this server's processor and memory allow, so the server stays usable.
+- Cancelling a conversion with many nodes takes seconds instead of half a minute.
+- A node's number at once stops at 8, the most a node really runs. Higher numbers did nothing.
+
+### Fixed
+
+- A conversion can be started while some nodes are off. They join in when they are back. A node that cannot make the chosen codec leaves its clips to the others instead of failing them.
+- When a saved clip had to be recorded twice and the server stopped in that moment, the next clip could stay stuck under its backup name.
+- Failed clips always show in the clip list of large conversions, and Retry failed can always be pressed.
+- When two conversions run and one ends, the other gets its full number of clips at once. A full disk under one no longer slows down the other.
+- Home Assistant shows Automatic conversion as unknown, not off, when it cannot be read, and takes higher numbers for Clips at once.
+
 ## Build 199: Protected clips stay as recorded, windows that stay open, and a quick dyno run
 
 _December 31, 2026_
