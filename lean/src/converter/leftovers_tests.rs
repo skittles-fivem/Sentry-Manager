@@ -93,10 +93,14 @@ fn found(dir: &Path) -> Vec<Found> {
 }
 
 fn run_with(e: &Env, bin: Option<&dyn OriginalsBin>, owners: &dyn Fn() -> Result<Owners, String>) -> Vec<(String, Outcome)> {
+    run_asking(e, bin, owners, &|_| None, &|_| None)
+}
+
+fn run_asking(e: &Env, bin: Option<&dyn OriginalsBin>, owners: &dyn Fn() -> Result<Owners, String>, protected: &dyn Fn(&str) -> Option<String>, more_than_copy: &dyn Fn(&Path) -> Option<String>) -> Vec<(String, Outcome)> {
     let f = found(&e.dir);
     let real_root = fs::canonicalize(&e.root).unwrap();
     let real_dir = real_root.join(e.dir.strip_prefix(&e.root).unwrap());
-    tidy_folder(&Tidy { tx: &e.tx, bin, verify: e.verify.as_deref(), owners }, &Folder { real_root: &real_root, dir: &e.dir, real_dir: &real_dir, found: &f })
+    tidy_folder(&Tidy { tx: &e.tx, bin, verify: e.verify.as_deref(), protected, more_than_copy, owners }, &Folder { real_root: &real_root, dir: &e.dir, real_dir: &real_dir, found: &f })
 }
 
 fn run(e: &Env, bin: Option<&dyn OriginalsBin>) -> Vec<(String, Outcome)> {
@@ -203,6 +207,42 @@ fn a_clip_in_the_bin_is_not_brought_back_its_original_joins_it() {
     assert_eq!(outcome(&r, &format!("BACKUP-{A}")), &Outcome::Binned { item: "bin-item-1".into(), codec: None });
     assert!(!e.dir.join(A).exists(), "the clip the owner binned is not resurrected");
     assert_eq!(bin.adopted.lock().unwrap()[0], (real.join(format!("BACKUP-{A}")), real.join(A)));
+}
+
+/// The original of a protected clip, one with more than its copy can hold, and one of which either is
+/// not known never goes to the bin: beside a good copy, nor after a clip somebody moved there.
+#[test]
+fn an_original_that_must_stay_is_never_moved_to_the_recycle_bin() {
+    let e = env();
+    let backup = format!("BACKUP-{A}");
+    fs::write(e.dir.join(&backup), h264()).unwrap();
+    let real = fs::canonicalize(&e.dir).unwrap();
+    let owners = || Ok(Owners::default());
+    let sound = |p: &Path| {
+        assert_eq!(fs::read(p).unwrap(), h264(), "asked about the original itself");
+        Some("it has sound".to_string())
+    };
+    let protected = |clip: &str| (clip == A).then(|| "the clip is protected".to_string());
+    for copy_there in [false, true] {
+        if copy_there {
+            fs::write(e.dir.join(A), h265()).unwrap();
+        }
+        let bin = FakeBin { holds: if copy_there { vec![] } else { vec![real.join(A)] }, ..Default::default() };
+        let r = run_asking(&e, Some(&bin), &owners, &protected, &|_| None);
+        assert!(kept_why(&r, &backup).ends_with(": the clip is protected"), "{r:?}");
+        let r = run_asking(&e, Some(&bin), &owners, &|_| None, &sound);
+        assert!(kept_why(&r, &backup).ends_with(": it has sound"), "{r:?}");
+        assert!(bin.adopted.lock().unwrap().is_empty() && e.asked.lock().unwrap().is_empty());
+        assert_eq!((fs::read(e.dir.join(&backup)).unwrap(), e.dir.join(A).exists()), (h264(), copy_there));
+    }
+    // protected while the copy was being checked
+    let asked = e.asked.clone();
+    let bin = FakeBin::default();
+    let r = run_asking(&e, Some(&bin), &owners, &|_| (!asked.lock().unwrap().is_empty()).then(|| "the clip is protected".to_string()), &|_| None);
+    assert!(kept_why(&r, &backup).ends_with(": the clip is protected") && !e.asked.lock().unwrap().is_empty(), "{r:?}");
+    assert!(bin.adopted.lock().unwrap().is_empty());
+    // and once nothing speaks against it, it goes
+    assert!(matches!(outcome(&run(&e, Some(&bin)), &backup), Outcome::Binned { .. }));
 }
 
 #[test]
@@ -809,7 +849,7 @@ fn a_job_of_the_real_folder_owns_it_through_a_bind_mount_point_below() {
     let via = view.join("SentryClips/2026-08-30_20-53-04");
     let f = found(&via);
     let owners = || owners_of(&store, None);
-    let r = tidy_folder(&Tidy { tx: &e.tx, bin: None, verify: e.verify.as_deref(), owners: &owners }, &Folder { real_root: &view, dir: &via, real_dir: &via, found: &f });
+    let r = tidy_folder(&Tidy { tx: &e.tx, bin: None, verify: e.verify.as_deref(), protected: &|_| None, more_than_copy: &|_| None, owners: &owners }, &Folder { real_root: &view, dir: &via, real_dir: &via, found: &f });
     assert_eq!(kept_why(&r, &format!("BACKUP-{A}")), format!("job {paused} still has files to settle in this folder"));
     assert_eq!(fs::metadata(&x).unwrap().nlink(), 2, "both names kept");
     // a job of an unrelated folder does not keep it
@@ -820,7 +860,7 @@ fn a_job_of_the_real_folder_owns_it_through_a_bind_mount_point_below() {
     let store3 = JobStore::new(&jobs3).unwrap();
     job(&store3, &other, "paused", vec![], vec![]);
     let owners = || owners_of(&store3, None);
-    let r = tidy_folder(&Tidy { tx: &e.tx, bin: None, verify: e.verify.as_deref(), owners: &owners }, &Folder { real_root: &view, dir: &via, real_dir: &via, found: &f });
+    let r = tidy_folder(&Tidy { tx: &e.tx, bin: None, verify: e.verify.as_deref(), protected: &|_| None, more_than_copy: &|_| None, owners: &owners }, &Folder { real_root: &view, dir: &via, real_dir: &via, found: &f });
     assert!(matches!(outcome(&r, &format!("BACKUP-{A}")), Outcome::Removed), "{:?}", outcome(&r, &format!("BACKUP-{A}")));
     assert_eq!(fs::metadata(&x).unwrap().nlink(), 1, "the second name went");
 }
@@ -843,7 +883,7 @@ impl Drop for Rc3Um {
 fn rc3_tidy_via(e: &Env, store: &JobStore, root: &Path, via: &Path) -> Vec<(String, Outcome)> {
     let f = found(via);
     let owners = || owners_of(store, None);
-    tidy_folder(&Tidy { tx: &e.tx, bin: None, verify: e.verify.as_deref(), owners: &owners }, &Folder { real_root: root, dir: via, real_dir: via, found: &f })
+    tidy_folder(&Tidy { tx: &e.tx, bin: None, verify: e.verify.as_deref(), protected: &|_| None, more_than_copy: &|_| None, owners: &owners }, &Folder { real_root: root, dir: via, real_dir: via, found: &f })
 }
 
 #[test]

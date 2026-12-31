@@ -784,7 +784,7 @@ fn paused_words(why: &str, code: Option<&str>) -> String {
         "vehicle" => "Another vehicle comes first on its devices. Choose other devices for this one in the Encoder tab, or wait.".into(),
         "benchmark" => "A speed test is running. It goes on once that has ended.".into(),
         "resume-failed" => format!("It could not be resumed ({}). It is tried again by itself; check the server's free space and the vehicle's share.", code.unwrap_or("OPERATION_FAILED")),
-        "interrupted" if code == Some(crate::converter::staging::BACKUP_UNPROVEN) => "The original of a clip cannot be read back, or has changed. It is kept as BACKUP-… beside the converted clip. Press Resume in the Encoder tab to try again, or set the job aside to leave both files as they are.".into(),
+        "interrupted" if code == Some(crate::converter::staging::BACKUP_UNPROVEN) => "The original of a clip cannot be read back, or has changed. It is kept as BACKUP-… beside the converted clip. Press Resume in the Encoder tab to try again, or set the job aside: both files then stay, until a later conversion can read the original, finds the converted clip good and moves the original to the Recycle Bin (never that of a protected clip).".into(),
         "interrupted" => "It was stopped while a clip was being saved. Press Resume in the Encoder tab.".into(),
         "recovering" => "It was interrupted and has not been put right yet. Press Resume in the Encoder tab.".into(),
         "share" => "The vehicle's share does not answer. Check that it is on and connected; the conversion then goes on by itself.".into(),

@@ -214,7 +214,11 @@ kept original in full, then gives it the clip's name in one step in place of
 the converted copy. When it cannot be read, or is not the file that was
 recorded, nothing is removed: the converted copy stays at the clip's name, the
 original stays beside it as `BACKUP-<name>`, and the job is paused and says so.
-*Resume* tries again; setting the job aside leaves both files as they are.
+*Resume* tries again. Setting the job aside leaves both files as they are for
+now: the next job that replaces originals in that folder looks at the pair
+again, and moves an original it can read to the Recycle Bin once the converted
+copy has passed the full check. The original of a protected clip, or of one with
+sound, stays beside its copy, and so does one of which that cannot be read.
 
 **Clips with sound keep their original.** The converted file holds the video
 and its driving data, nothing else. Tesla's own clips have no other track. A

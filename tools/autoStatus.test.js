@@ -69,7 +69,7 @@ test('every reason the server gives has words, and the ones that need somebody s
   for (const why of ['owner', 'interrupted', 'recovering', 'resume-failed', 'auto-off', 'unknown']) assert.match(say(why), /^Paused: .*Press Resume/, why);
   assert.match(say('resume-failed', 'ENOSPC'), /could not go on \(not enough free space\)\. Press Resume/);
   assert.match(say('resume-failed', 'SOME_NEW_CODE'), /\(some new code\)/);
-  assert.match(say('interrupted', 'BACKUP_UNPROVEN'), /^Paused: the original of a clip .*BACKUP-… beside the converted clip\. Press Resume to try again/);
+  assert.match(say('interrupted', 'BACKUP_UNPROVEN'), /^Paused: the original of a clip .*BACKUP-… beside the converted clip\. Press Resume to try again, or set the job aside: both files then stay, until a later conversion .* Recycle Bin/);
   assert.equal(say('interrupted', 'SOME_NEW_CODE'), say('interrupted'));
 });
 

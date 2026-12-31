@@ -761,7 +761,21 @@ impl Service {
         let owners = || self.backup_owners(rt);
         let tools = self.0.o.tools.clone();
         let verify = move |original: &std::path::Path, converted: &std::path::Path, codec: &'static str| tools.verify_converted(original, converted, codec);
-        let t = Tidy { tx: &self.0.o.staging, bin: self.0.o.originals_bin.as_deref(), verify: Some(&verify), owners: &owners };
+        // (asked anew for each clip, as before a replace)
+        let protected = |clip: &str| {
+            let rel = if d.rel.is_empty() { clip.to_string() } else { format!("{}/{clip}", d.rel) };
+            match self.protected_now(rt, &json!({ "kind": "video", "relativePath": rel })) {
+                Ok(false) => None,
+                Ok(true) => Some("the clip is protected".to_string()),
+                Err(_) => Some("whether the clip is protected could not be read".to_string()),
+            }
+        };
+        let more_than_copy = |original: &std::path::Path| match self.0.o.tools.read_timeline(&original.to_string_lossy(), &rt.signal()) {
+            Ok(t) if t.other_tracks => Some("it has another track beside its video (sound, for example), which the copy does not have".to_string()),
+            Ok(_) => None,
+            Err(e) => Some(format!("whether it has another track beside its video could not be read ({})", e.code)),
+        };
+        let t = Tidy { tx: &self.0.o.staging, bin: self.0.o.originals_bin.as_deref(), verify: Some(&verify), protected: &protected, more_than_copy: &more_than_copy, owners: &owners };
         let results = leftovers::tidy_folder(&t, &Folder { real_root: d.real_root, dir: d.dir, real_dir: &d.real_dir, found: &d.found });
         let mut changed = false;
         for (name, outcome) in &results {

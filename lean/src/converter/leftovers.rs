@@ -20,6 +20,8 @@
 //!   complete decode, frames and durations within its tolerance, every
 //!   telemetry record: what final validation rests on). A copy that failed its
 //!   final validation, or was never validated, keeps the original where it is.
+//!   So does an original of a protected clip, one that has another track beside its
+//!   video (sound), which its copy does not have, and one of which either is not known.
 //!
 //! - an unfinished copy TEMP-H265-X / TEMP-AV1-X beside X (the copy a replace
 //!   writes before it touches the original; a later replace of X is refused
@@ -646,6 +648,12 @@ pub struct Tidy<'a> {
     /// (original, converted copy, its codec): Err says what it found. None: not checked, so
     /// an original beside its converted copy is kept.
     pub verify: Option<&'a VerifyConverted<'a>>,
+    /// Why the original of this clip (its name in the folder) may not go to the Recycle Bin now: it
+    /// is protected, or that cannot be read. None: it may.
+    pub protected: &'a dyn Fn(&str) -> Option<String>,
+    /// Why this original does not go to the Recycle Bin for its copy: it has more than the copy can
+    /// hold, or cannot be read. None: it may.
+    pub more_than_copy: &'a dyn Fn(&Path) -> Option<String>,
     /// the job records, read after the names are held (Err: kept, and why)
     pub owners: &'a dyn Fn() -> Result<Owners, String>,
 }
@@ -883,6 +891,9 @@ fn put_back(t: &Tidy, dir: &OwnedFd, real_dir: &Path, clip: &str, backup: &str, 
     }
     // (the converted clip was moved to the Recycle Bin by someone: the original is not brought back over that choice)
     if let Some(bin) = t.bin.filter(|bin| bin.holds(&real_dir.join(clip))) {
+        if let Some(why) = (t.more_than_copy)(&pinned(dir, backup)).or_else(|| (t.protected)(clip)) {
+            return kept(format!("\"{clip}\" is in the Recycle Bin, and this original does not join it: {why}"));
+        }
         return Ok(match bin.adopt_original(&real_dir.join(backup), &real_dir.join(clip), b.dev, b.ino) {
             Ok(item) => Outcome::Binned { item, codec: None },
             Err(why) => Outcome::Kept(format!("\"{clip}\" is in the Recycle Bin, and this original could not join it: {why}")),
@@ -899,6 +910,11 @@ fn put_back(t: &Tidy, dir: &OwnedFd, real_dir: &Path, clip: &str, backup: &str, 
     }
 }
 
+/// `name` in the pinned folder, as a path to read it by.
+fn pinned(dir: &OwnedFd, name: &str) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name)
+}
+
 /// case c: X is another file: only the converted copy beside its H.264 original.
 fn beside_copy(t: &Tidy, dir: &OwnedFd, real_dir: &Path, clip: &str, backup: &str, b: &St, x: &St) -> io::Result<Outcome> {
     if x.nlink != 1 || b.nlink != 1 {
@@ -911,6 +927,10 @@ fn beside_copy(t: &Tidy, dir: &OwnedFd, real_dir: &Path, clip: &str, backup: &st
         return kept(format!("\"{clip}\" ({}) is not a converted copy of this H.264 original ({})", xc.map_or("unreadable", codec_word), bc.map_or("unreadable", codec_word)));
     }
     let word = codec_word(xc.unwrap());
+    let stays = |why: String| kept(format!("the original of \"{clip}\" (which is the converted {word} copy) stays beside it: {why}"));
+    if let Some(why) = (t.protected)(clip).or_else(|| (t.more_than_copy)(&pinned(dir, backup))) {
+        return stays(why);
+    }
     let Some(bin) = t.bin else {
         return kept(format!("the original of \"{clip}\" (which is the converted {word} copy); this folder has no Recycle Bin, delete it by hand once \"{clip}\" plays"));
     };
@@ -919,9 +939,12 @@ fn beside_copy(t: &Tidy, dir: &OwnedFd, real_dir: &Path, clip: &str, backup: &st
     let Some(verify) = t.verify else {
         return kept(format!("{UNVERIFIED} (it cannot be checked here)"));
     };
-    let pinned = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-    if let Err(found) = verify(&pinned.join(backup), &pinned.join(clip), xc.unwrap()) {
+    if let Err(found) = verify(&pinned(dir, backup), &pinned(dir, clip), xc.unwrap()) {
         return kept(format!("{UNVERIFIED} (the {word} copy \"{clip}\" failed the check: {found})"));
+    }
+    // (the check takes its time: protected meanwhile?)
+    if let Some(why) = (t.protected)(clip) {
+        return stays(why);
     }
     // (and both are still the files checked, unchanged)
     let still = |name: &str, want: &St| stat_at(dir, name).ok().is_some_and(|n| n.unchanged(want));

@@ -878,6 +878,12 @@ let pause = c.auto.pause_reason(&job).unwrap();
     }
 }
 
+/// The clip at `clip` made anew, with sound.
+fn add_sound(clip: &Path) {
+    let made = Command::new("ffmpeg").args(["-v", "error", "-y", "-i"]).arg(&fixtures().clip).args(["-f", "lavfi", "-i", "sine=duration=1", "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-use_editlist", "0"]).arg(clip).status().unwrap();
+    assert!(made.success());
+}
+
 /// A save an older version began, of a clip with sound: its original stays, or is back at its name.
 #[test]
 fn an_interrupted_save_keeps_the_original_of_a_clip_with_sound() {
@@ -890,8 +896,7 @@ fn an_interrupted_save_keeps_the_original_of_a_clip_with_sound() {
         let case = format!("{point}, no links: {no_links}");
         let base = make_base("crash-sound", 1);
         let clip = base.join("footage").join(EVENT).join(clip_name(0));
-        let made = Command::new("ffmpeg").args(["-v", "error", "-y", "-i"]).arg(&fixtures().clip).args(["-f", "lavfi", "-i", "sine=duration=1", "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-use_editlist", "0"]).arg(&clip).status().unwrap();
-        assert!(made.success());
+        add_sound(&clip);
         let had = names_and_hashes(&base);
         let died = crash_older(&base, point, no_links);
         assert_eq!(died.status.signal(), Some(libc::SIGKILL), "{case}: {}", String::from_utf8_lossy(&died.stderr));
@@ -1355,9 +1360,17 @@ impl super::super::leftovers::OriginalsBin for SinkBin {
 /// Killed at `point` in a replace, the job then discarded (its record set aside, as the
 /// owner's Discard does), and a new replace job of the same folder run to the end.
 fn discard_then_replace_again(point: &str, no_links: bool, bin: bool) -> (PathBuf, Vec<String>, Vec<String>, Value, String) {
+    discard_then_replace(point, no_links, bin, None, false)
+}
+
+/// `protection`: as the new job reads it. `sound`: the clip has sound, and an older version began.
+fn discard_then_replace(point: &str, no_links: bool, bin: bool, protection: Option<super::Protection>, sound: bool) -> (PathBuf, Vec<String>, Vec<String>, Value, String) {
     let base = make_base(&format!("tidy-{point}"), 1);
+    if sound {
+        add_sound(&base.join("footage").join(EVENT).join(clip_name(0)));
+    }
     let (names, before) = names_and_hashes(&base);
-    let died = crash(&base, point, "replace", "direct", 1, no_links);
+    let died = if sound { crash_older(&base, point, no_links) } else { crash(&base, point, "replace", "direct", 1, no_links) };
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(died.status.signal(), Some(libc::SIGKILL), "died at {point}: {}", String::from_utf8_lossy(&died.stderr).chars().take(600).collect::<String>());
     let backup = format!("BACKUP-{}", names[0]);
@@ -1368,6 +1381,7 @@ fn discard_then_replace_again(point: &str, no_links: bool, bin: bool) -> (PathBu
     let old = store.list().unwrap()[0].id().to_string();
     assert!(store.discard(&old).unwrap());
     let c = Converter::open(RuntimeOptions {
+        protection,
         tune: Some(Box::new(|o| {
             o.backoff_initial_ms = 50;
             o.backoff_max_ms = 200;
@@ -1440,6 +1454,33 @@ fn a_discarded_jobs_leftover_backup_is_tidied_by_the_next_replace() {
     assert_eq!(sha(&base.join("footage").join(EVENT).join(&backup)), before[0], "the original is kept");
     let _ = names;
     fs::remove_dir_all(&base).unwrap();
+}
+
+/// The same job set aside with the original beside its good copy, but the clip is protected, that is
+/// not known, or the original has sound: the next job leaves both files where they are.
+#[test]
+fn a_discarded_jobs_original_that_must_stay_is_not_moved_to_the_recycle_bin() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    // (answers for the event's own folder only: the clip is asked about by its path in the job)
+    let by_path: super::Protection = Arc::new(|_: &Value, _: Option<&Value>| Ok(Arc::new(|c: &Value| c["relativePath"].as_str().is_some_and(|r| r.starts_with("SentryClips/2026-10-20_07-44-14/2026-"))) as super::ProtectedClips));
+    for (protection, sound, says) in [
+        (Some(by_path), false, "the clip is protected"),
+        (Some(all_protected(Err("database is locked"))), false, "whether the clip is protected could not be read"),
+        (Some(all_protected(Ok(false))), true, "it has another track beside its video"),
+    ] {
+        let (base, names, before, job, backup) = discard_then_replace("after-final", false, true, protection, sound);
+        let tidied = &job["backupCleanup"];
+        assert_eq!((&tidied["kept"], &tidied["binned"], &tidied["unverified"]), (&json!(1), &json!(0), &json!(0)), "{says}: {tidied}");
+        assert!(tidied["keptWhy"][0]["why"].as_str().unwrap().contains(says), "{says}: {tidied}");
+        let folder = base.join("footage").join(EVENT);
+        assert_eq!(sha(&folder.join(&backup)), before[0], "{says}: the original, whole, beside its copy");
+        assert_eq!(codec_of(&folder.join(&names[0])), "hevc", "{says}");
+        assert!(!base.join("bin").exists(), "{says}");
+        fs::remove_dir_all(&base).unwrap();
+    }
 }
 
 #[test]
