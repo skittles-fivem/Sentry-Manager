@@ -2,7 +2,9 @@
   "about": "What changed in each published build of Sentry Manager, newest first. CHANGELOG.md is made from this file (node tools/changelog/changelog.js write), the app's What's new reads it, and each GitHub Release takes its notes from it. The waiting entry is \"build\": \"next\": the Image workflow gives it its run number when it publishes from main. Types: new, improved, fixed, security. docs/updates.md says how to add an entry.",
   "builds": [
     {
-      "build": "next",
+      "build": 196,
+      "date": "2026-12-31",
+      "commit": "76107e59bb1d648b68f3fa932b5ea873cb16fc48",
       "title": "Encoding settings per device and node",
       "changes": [
         { "type": "fixed", "text": "Encoder: a clip that a node (helper server) did not convert says why, such as too little free disk space on the node, instead of only \"the encode failed\". When the node's own encoder fails, for example because its graphics card has too many encodes at once, that shows too, once the node has this build as well." },
