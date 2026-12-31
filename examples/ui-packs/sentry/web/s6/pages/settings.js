@@ -6,6 +6,10 @@ import { shareTrouble } from '../status.js';
 import { forms } from './settings/forms.js';
 // the built-in interfaces with a picture in web/s6/previews (an uploaded pack gets the drawn one)
 const PREVIEWS = ['sentry', 'aurora', 'daylight', 'flux', 'horizon'];
+// Updates opened with an answer over an hour old asks again (the server by itself only every 12
+// hours), at most once a minute however often the page is opened
+const STALE_UPDATE_MS = 3600 * 1000;
+let lastFreshCheck = 0;
 const groups = [
   [
     'Your car',
@@ -174,6 +178,14 @@ async function renderPage(el, ctx) {
       box.innerHTML = f.updatesCard(upd, bl);
       bl.wireUpdateHow(box);
       f.wireSettings(null);
+      if (admin && upd.enabled && Date.now() - (upd.checkedAt || 0) > STALE_UPDATE_MS && Date.now() - lastFreshCheck > 60000) {
+        lastFreshCheck = Date.now();
+        // (the page stays on screen meanwhile, and as it is when there is no answer)
+        api('/api/updates/check', { body: {} }).then(
+          () => ctx.alive() && ctx.render(false, { quiet: true }),
+          () => {},
+        );
+      }
     } else if (key === 'security') {
       box.innerHTML = f.securityCard(sec);
       f.wireSecurity(sec);

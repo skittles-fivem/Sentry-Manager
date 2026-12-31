@@ -32,6 +32,118 @@ test('overview: the first scan is said, a failed one and an empty share keep the
   assert.match(overviewStatus({ vehicle: car({ scanning: true, scanError: 'Not mounted.' }) }).first, /can't be read/);
 });
 
+test('overview: what is known without Health is told apart from an all-clear', async () => {
+  const { overviewStatus } = await load(path.join(S6, 'status.js'));
+  const now = new Date('2026-12-06T12:00:00');
+  const days = [{ day: '2026-12-06', byCategory: { Recent: 3 } }];
+  const vehicle = car({ inventory: { lastDay: '2026-12-06', recordings: 3, days: 1 } });
+  const clear = (more = {}) => overviewStatus({ vehicle, days, now, ...more }).clear;
+  assert.equal(clear(), true);
+  assert.equal(clear({ notes: [{ kind: 'update', level: 'info', title: 'An update is available' }] }), true);
+  assert.equal(clear({ notes: [{ kind: 'x', level: 'warning', title: 'Look here' }] }), false);
+  assert.equal(clear({ checks: [{ id: 'x', status: 'warn', label: 'Something is off' }] }), false);
+  assert.equal(clear({ checks: [{ id: 'x', status: 'bad', label: 'Something is off' }] }), false);
+  assert.equal(clear({ days: [days[0], { day: '2026-11-30', byCategory: { Recent: 1 } }] }), false, 'days without footage');
+  assert.equal(clear({ vehicle: { ...vehicle, scanError: 'Not mounted.' } }), false, 'its own advice stays');
+  assert.equal(overviewStatus({ now }).clear, false);
+});
+
+test('overview: drawn without waiting for a slow Health, which is added once it is there', async () => {
+  const { render } = await load(path.join(S6, 'pages/overview.js'));
+  const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'UTC' }).format(new Date());
+  const v = car({ timezone: 'UTC', inventory: { lastDay: day, recordings: 3, days: 1 }, storage: { free: 5, total: 100 } });
+  const realFetch = globalThis.fetch;
+  globalThis.location = { hash: '#/overview', pathname: '/' };
+  globalThis.window = new EventTarget();
+  let health;
+  let stop;
+  globalThis.fetch = async (url) => {
+    const body = url.startsWith('/api/health') ? await health : url.startsWith('/api/jobs') ? { jobs: [] } : { days: [{ day, byCategory: { Recent: 3 } }] };
+    return new Response(JSON.stringify(body), { status: body.error ? 500 : 200, headers: { 'content-type': 'application/json' } });
+  };
+  // the page's element: its text, and the two parts Health changes
+  const open = async () => {
+    const hero = {};
+    const space = {};
+    const el = { innerHTML: '', querySelectorAll: () => [], querySelector: (sel) => (sel === '.hero' ? hero : space) };
+    const { scope } = await load(path.join(S6, 'core.js'));
+    const alive = () => true;
+    const shell = scope(() => ['car'], { alive });
+    const left = await render(el, { scope: shell, state: { notes: [], vehicles: [v] }, current: () => v, alive });
+    stop = () => { left(); shell.abort(); };
+    return { el, hero, space };
+  };
+  try {
+    health = Promise.resolve({ checks: [] });
+    let p = await open();
+    assert.match(p.el.innerHTML, /Nothing needs you right now\./);
+    stop();
+    // slow: the page is there first, and does not say that all is well
+    let answer;
+    health = new Promise((r) => { answer = r; });
+    const since = Date.now();
+    p = await open();
+    assert.ok(Date.now() - since < 5000);
+    assert.match(p.el.innerHTML, /safe and up to date\. <span class="">Checking everything else…/);
+    assert.match(p.el.innerHTML, /What happened lately/);
+    answer({ checks: [{ id: 'space-car', status: 'bad', label: 'Space' }] });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.match(p.hero.outerHTML, /class="hero bad".*Space is running low\./);
+    assert.match(p.space.className, /^card space-card space-(bad|warn)$/);
+    stop();
+    // left before it came: nothing is written into the page
+    health = new Promise((r) => { answer = r; });
+    p = await open();
+    stop();
+    answer({ checks: [] });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(p.hero.outerHTML, undefined);
+    // no answer at all: the page stays, and says so
+    health = Promise.resolve({ error: 'It did not work.' });
+    p = await open();
+    assert.match(p.el.innerHTML, /Some checks did not finish\. See Health\./);
+  } finally {
+    stop?.(); // (its clock would keep the test run going)
+    globalThis.fetch = realFetch;
+    delete globalThis.location;
+    delete globalThis.window;
+  }
+});
+
+test('updates: opened with an old answer it asks again, once', async () => {
+  const src = read('pages/settings.js');
+  const head = between(src, 'const STALE_UPDATE_MS', 'const groups = [');
+  const code = between(src, '      if (admin && upd.enabled', "    } else if (key === 'security') {");
+  const run = new Function('api', 'ctx', 'Date', `${head}\nreturn (admin, upd) => { ${code} };`);
+  const HOUR = 3600 * 1000;
+  const clock = { now: () => at };
+  let at = 100 * HOUR;
+  const asked = [];
+  const draws = [];
+  let on = true;
+  let fails = false;
+  const look = run(async (...a) => { asked.push(a); if (fails) throw new Error('away'); return {}; }, { alive: () => on, render: (...a) => draws.push(a) }, clock);
+  look(true, { enabled: true, checkedAt: at - HOUR + 1000 });
+  look(false, { enabled: true, checkedAt: 0 });
+  look(true, { enabled: false, checkedAt: 0 });
+  assert.equal(asked.length, 0, 'fresh, no admin, or a source build');
+  look(true, { enabled: true, checkedAt: at - HOUR - 1000 });
+  await tick();
+  assert.deepEqual([asked, draws], [[['/api/updates/check', { body: {} }]], [[false, { quiet: true }]]]);
+  look(true, { enabled: true, checkedAt: null }); // drawn again at once: not a second time
+  assert.equal(asked.length, 1);
+  at += 61000;
+  fails = true;
+  look(true, { enabled: true, checkedAt: null });
+  await tick();
+  at += 61000;
+  fails = false;
+  on = false; // left meanwhile
+  look(true, { enabled: true, checkedAt: null });
+  await tick();
+  assert.deepEqual([asked.length, draws.length], [3, 1]);
+});
+
 test('footage: why no day is shown', async () => {
   const status = await load(path.join(S6, 'status.js'));
   const why = (v, f = {}, d = {}) => new Function('v', 'f', 'driveGone', 'firstScan', 'FIRST_SCAN', 'FIRST_SCAN_MORE', `${between(read('pages/footage.js'), '  function noDays(d) {', '  // The days as last read')}; return noDays;`)(

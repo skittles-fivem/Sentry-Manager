@@ -187,6 +187,6 @@ test('a converter request refused in the Sentry interface or in Horizon\'s top b
 
 test('a cancel that failed for the connection or a sign-out never offers to set the job aside', async () => {
   const { cancelFailureOffersDiscard } = await load();
-  for (const code of ['NETWORK_ERROR', 'SIGNED_OUT', 'JOB_ACTIVE', 'SERVICE_SHUTDOWN', 'CANCELLED', 'CONVERTER_STARTING']) assert.equal(cancelFailureOffersDiscard(code), false, code);
+  for (const code of ['NETWORK_ERROR', 'HTTP_ERROR', 'SIGNED_OUT', 'JOB_ACTIVE', 'SERVICE_SHUTDOWN', 'CANCELLED', 'CONVERTER_STARTING']) assert.equal(cancelFailureOffersDiscard(code), false, code);
   for (const code of ['RECOVERY_REQUIRED', 'INVALID_MANIFEST', 'OWNED_CLEANUP_FAILED']) assert.equal(cancelFailureOffersDiscard(code), true, code);
 });

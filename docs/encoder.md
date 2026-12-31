@@ -15,7 +15,9 @@ copies somewhere else is a choice you make in the Output section.
 Encoder, choose its settings, and tick *Convert this source's new clips
 automatically*: that vehicle's new clips are converted on the schedule with
 those settings (codec, profile, output, parallel conversions), saved for it
-alone. Vehicles you leave unticked are never converted by themselves. The
+alone. Changes to these options wait for *Save schedule* (*Discard* brings
+the saved ones back), and leaving out the time window, so that clips convert
+at any hour, is asked first. Vehicles you leave unticked are never converted by themselves. The
 list under the checkbox shows which vehicles convert automatically and with
 what. The schedule, the time window and off-peak are shared: each check goes
 through the automatic vehicles one after another, one conversion at a time,
