@@ -268,7 +268,7 @@ pub struct Registry {
     pub remote_nodes: Option<Arc<dyn Fn() -> Result<Vec<Value>, String> + Send + Sync>>,
     /// something converts here right now (a GPU is then not test-encoded)
     pub encoding_now: std::sync::Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
-    cache: std::sync::Mutex<(Option<std::time::Instant>, Option<Vec<Value>>, u64)>,
+    cache: std::sync::Mutex<(Option<std::time::Instant>, Option<Arc<Vec<Value>>>, u64)>,
     lookup: std::sync::Mutex<()>,
     /// lookups made (tests)
     pub lookups: std::sync::atomic::AtomicUsize,
@@ -299,7 +299,7 @@ impl Registry {
 
     /// lookUpDevices(): a fresh list; callers while one runs share it. An error (nothing kept)
     /// when the paired nodes cannot be read.
-    pub fn look_up(&self) -> Result<Vec<Value>, String> {
+    pub fn look_up(&self) -> Result<Arc<Vec<Value>>, String> {
         let gen = self.cache.lock().unwrap().2;
         let _one = self.lookup.lock().unwrap();
         {
@@ -309,14 +309,15 @@ impl Registry {
             }
         }
         self.lookups.fetch_add(1, Ordering::SeqCst);
-        let l = self.list_devices()?;
+        let l = Arc::new(self.list_devices()?);
         let mut c = self.cache.lock().unwrap();
         *c = (Some(std::time::Instant::now()), Some(l.clone()), gen + 1);
         Ok(l)
     }
 
-    /// recentDevices(): the last list while it is at most 2 s old
-    pub fn recent(&self) -> Result<Vec<Value>, String> {
+    /// recentDevices(): the last list while it is at most 2 s old (shared: every lane and every
+    /// clip looks its device up in it)
+    pub fn recent(&self) -> Result<Arc<Vec<Value>>, String> {
         {
             let c = self.cache.lock().unwrap();
             if let (Some(at), Some(l)) = (c.0, &c.1) {
@@ -330,8 +331,8 @@ impl Registry {
 
     /// recent() for a job finding its devices: this server's own when the nodes cannot be read
     /// (that failure is logged by the nodes).
-    pub fn recent_or_local(&self) -> Vec<Value> {
-        self.recent().unwrap_or_else(|_| self.local_devices())
+    pub fn recent_or_local(&self) -> Arc<Vec<Value>> {
+        self.recent().unwrap_or_else(|_| Arc::new(self.local_devices()))
     }
 
     /// resolveDevice(id): a lane's device id looked up only in this list
@@ -346,7 +347,7 @@ impl Registry {
         if super::contracts::node_key_of(id) != Some(id) {
             return None;
         }
-        list.into_iter().find(|d| d["kind"] == "node" && d["isDefault"] == true && d["id"].as_str().and_then(super::contracts::node_key_of) == Some(id))
+        list.iter().find(|d| d["kind"] == "node" && d["isDefault"] == true && d["id"].as_str().and_then(super::contracts::node_key_of) == Some(id)).cloned()
     }
 
     /// defaultDeviceOf(list, family, { able, probe })
@@ -374,7 +375,8 @@ impl Registry {
         let list = self.look_up()?;
         if list.iter().filter(|d| d["kind"] != "cpu").count() < 2 && !list.iter().any(|d| d["kind"] == "node") {
             let devices: Vec<Value> = list
-                .into_iter()
+                .iter()
+                .cloned()
                 .map(|mut d| {
                     d["encoders"] = Value::Null;
                     d
@@ -395,26 +397,21 @@ impl Registry {
                 Err(_) => Some(Value::Null),
             }
         };
+        let with_encoders = |d: &Value| {
+            let mut out = d.clone();
+            let mut enc = Map::new();
+            for family in ["h265", "av1"] {
+                if let Some(v) = encoder_for(family, d) {
+                    enc.insert(family.into(), v);
+                }
+            }
+            out["encoders"] = Value::Object(enc);
+            out
+        };
         let devices: Vec<Value> = std::thread::scope(|s| {
-            let hs: Vec<_> = list
-                .iter()
-                .map(|d| {
-                    let encoder_for = &encoder_for;
-                    s.spawn(move || {
-                        let mut out = d.clone();
-                        let mut enc = Map::new();
-                        if let Some(v) = encoder_for("h265", d) {
-                            enc.insert("h265".into(), v);
-                        }
-                        if let Some(v) = encoder_for("av1", d) {
-                            enc.insert("av1".into(), v);
-                        }
-                        out["encoders"] = Value::Object(enc);
-                        out
-                    })
-                })
-                .collect();
-            hs.into_iter().map(|h| h.join().unwrap()).collect()
+            // (a node has said what it encodes with: only this server's own are tested, side by side)
+            let hs: Vec<_> = list.iter().map(|d| if d["kind"] == "node" { Err(d) } else { Ok(s.spawn(|| with_encoders(d))) }).collect();
+            hs.into_iter().map(|h| h.map_or_else(&with_encoders, |h| h.join().unwrap())).collect()
         });
         let default_for = |family: &str| {
             let able = |d: &Value| devices.iter().find(|e| e["id"] == d["id"]).map_or(true, |e| !e["encoders"].get(family).is_some_and(Value::is_null));

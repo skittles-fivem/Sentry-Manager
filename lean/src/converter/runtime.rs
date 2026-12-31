@@ -844,7 +844,7 @@ impl Converter {
         // Smallest (CPU only) encodes on this server's CPU, so that is what it measures
         let cpu_only = req.profile_id == super::contracts::SMALLEST_PROFILE_ID;
         // this server's own GPUs only: a helper server is not benchmarked from here
-        let gpus: Vec<Value> = if cpu_only { vec![] } else { self.devices.look_up().unwrap_or_else(|_| self.devices.local_devices()).into_iter().filter(|d| d["kind"] != "cpu" && d["kind"] != "node").collect() };
+        let gpus: Vec<Value> = if cpu_only { vec![] } else { self.devices.look_up().map_or_else(|_| self.devices.local_devices(), |l| l.to_vec()).into_iter().filter(|d| d["kind"] != "cpu" && d["kind"] != "node").collect() };
         if cancel.load(Ordering::SeqCst) {
             return Err("CANCELLED".into());
         }
@@ -893,7 +893,7 @@ impl crate::nodes::ctx::WorkerRuntime for Converter {
 /// read (logged by the nodes), as a job finds its devices, so a database error pauses no local job
 /// (allocate takes a list it could not get as none, as Node does).
 pub(crate) fn auto_devices(d: Arc<super::devices::Registry>) -> Arc<dyn Fn() -> Result<Vec<Value>, String> + Send + Sync> {
-    Arc::new(move || Ok(d.recent_or_local()))
+    Arc::new(move || Ok(d.recent_or_local().to_vec()))
 }
 
 /// The interrupted jobs start() could not recover, tried again with a growing wait until each is

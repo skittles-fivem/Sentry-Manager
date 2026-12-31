@@ -533,6 +533,34 @@ fn many_nodes_are_told_their_number_at_the_same_time() {
     assert_eq!(failed, ["0", "7", "14", "21", "28", "35", "42", "49", "56"], "each result is its own node's");
 }
 
+/// The lanes of 128 nodes are looked up in one list, not in a copy of it each.
+#[test]
+fn the_device_list_is_shared_by_every_lookup() {
+    use crate::converter::devices::{Discovery, Registry};
+    use crate::converter::planner::Planner;
+    let made = Arc::new(AtomicUsize::new(0));
+    let planner = Arc::new(Planner::new(Arc::new(super::lanes_tests::FakeProbe { works: super::lanes_tests::desktop_works(), calls: AtomicUsize::new(0), advertised: None }), "linux", "ffmpeg"));
+    let mut disc = Discovery::new(None);
+    disc.fixed = Some(Arc::new(|| vec![cpu()]));
+    let mut r = Registry::new(disc, planner);
+    let m2 = made.clone();
+    r.remote_nodes = Some(Arc::new(move || {
+        m2.fetch_add(1, Ordering::SeqCst);
+        Ok((0..256).map(|i| {
+            let mut d = node_device(8);
+            d["id"] = json!(format!("node:aaaaaaaaa{i:03}"));
+            d
+        }).collect())
+    }));
+    let (a, b) = (r.recent().unwrap(), r.recent().unwrap());
+    assert!(Arc::ptr_eq(&a, &b) && a.len() == 257);
+    for i in 0..256 {
+        let id = format!("node:aaaaaaaaa{i:03}");
+        assert_eq!(r.resolve_device(&id).unwrap()["id"], json!(id));
+    }
+    assert_eq!(made.load(Ordering::SeqCst), 1);
+}
+
 /// A node whose GPU cannot encode the codec now, and what its CPU would use ("" for an older node).
 fn node_without_gpu(cpu: &str) -> Value {
     let mut d = node_device(8);
