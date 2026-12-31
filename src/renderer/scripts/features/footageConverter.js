@@ -978,7 +978,14 @@ function createFootageConverterController(options = {}) {
     // running job converts on it already: it is never dropped from the job
     // because a test encode said otherwise
     function laneSupported(device) {
-        if (deviceEncoder(device, laneCodec()) !== null) return true;
+        const codec = laneCodec();
+        if (deviceEncoder(device, codec) !== null) return true;
+        if (device.kind === 'node') {
+            // off: what it can encode is not known, and it gets its number when it is back
+            if (device.online === false) return true;
+            // its CPU does it for its GPU while only nodes convert
+            if (device.cpuFallback?.[codec] && !laneDevices.some((own) => own.kind !== 'node' && laneCount(own) > 0)) return true;
+        }
         return jobActive() && Boolean(lanesOfConfig(snapshot.config)?.some((lane) => lane.device === device.id));
     }
 
@@ -1248,7 +1255,7 @@ function createFootageConverterController(options = {}) {
             key: 'studio:lanes', t: message, classes: { input: 'converter-select', btn: 'converter-benchmark-action', field: '' },
             rows: [...laneGroups.values()].map((parts) => ({ el: parts.group, name: parts.devices[0].nodeName || parts.devices[0].label, off: !parts.devices.some((device) => device.online !== false) })),
             total: (group) => [...laneGroups.values()].find((parts) => parts.group === group).devices.reduce((sum, device) => sum + laneCount(device), 0),
-            devices: () => laneDevices, codec: laneCodec, most: mostAtOnce({ kind: 'node' }), done: (text) => notify(text),
+            devices: () => laneDevices, codec: laneCodec, counts: () => new Map(laneDevices.map((device) => [device.id, laneCount(device)])), most: mostAtOnce({ kind: 'node' }), done: (text) => notify(text),
             set: (ids, count) => {
                 if (count === 0 && !activeLanes().some((lane) => !ids.includes(lane.device))) {
                     notify(message('lanesNone', 'Nothing is set to convert: turn on a GPU or the CPU.'));

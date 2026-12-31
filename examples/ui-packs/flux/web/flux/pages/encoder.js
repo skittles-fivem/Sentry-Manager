@@ -506,7 +506,7 @@ export default {
     // this server's devices as rows; each node that lists its GPUs as a group that opens
     function laneFields(list, scope, valueOf) {
       const { own, nodes } = splitDevices(list);
-      const field = (d, label) => `<label class="stepper"><span title="${esc(d.id)}">${esc(label)}</span><input class="input num" type="number" min="0" max="${mostAtOnce(devAnswer, d)}" ${scope === 'live' ? `data-lane="${esc(d.id)}"` : `name="lane:${esc(d.id)}"`} data-lane-value value="${clampLane(devAnswer, d, valueOf(d))}"></label>`;
+      const field = (d, label) => `<label class="stepper"><span title="${esc(d.id)}">${esc(label)}</span><input class="input num" type="number" min="0" max="${mostAtOnce(devAnswer, d)}" ${scope === 'live' ? `data-lane="${esc(d.id)}"` : `name="lane:${esc(d.id)}"`} data-lane-value="${esc(d.id)}" value="${clampLane(devAnswer, d, valueOf(d))}"></label>`;
       const groups = nodes.map((g) => {
         const total = g.devices.reduce((n, d) => n + clampLane(devAnswer, d, valueOf(d)), 0);
         const gpus = g.devices.filter((d) => d.deviceId !== 'cpu').length;

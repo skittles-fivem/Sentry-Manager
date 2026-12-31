@@ -516,7 +516,7 @@ export default {
     // this server's devices as inputs; each node that lists its GPUs as an engine block that opens
     function laneFields(list, scope, valueOf) {
       const { own, nodes } = splitDevices(list);
-      const field = (d, label) => `<label class="fld lane-in">${h(label)}<input class="in num" type="number" inputmode="numeric" min="0" max="${mostAtOnce(devAnswer, d)}" ${scope === 'live' ? `data-lane="${h(d.id)}"` : `name="lane:${h(d.id)}"`} data-lane-value value="${clampLane(devAnswer, d, valueOf(d))}"></label>`;
+      const field = (d, label) => `<label class="fld lane-in">${h(label)}<input class="in num" type="number" inputmode="numeric" min="0" max="${mostAtOnce(devAnswer, d)}" ${scope === 'live' ? `data-lane="${h(d.id)}"` : `name="lane:${h(d.id)}"`} data-lane-value="${h(d.id)}" value="${clampLane(devAnswer, d, valueOf(d))}"></label>`;
       const blocks = nodes.map((g) => {
         const total = g.devices.reduce((n, d) => n + clampLane(devAnswer, d, valueOf(d)), 0);
         return `<div class="nblock${g.online ? '' : ' offline'}${total ? '' : ' is-off'}" data-group-box data-nf-name="${h(g.name)}" data-nf-off="${g.online ? 0 : 1}">

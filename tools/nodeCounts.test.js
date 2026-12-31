@@ -42,7 +42,7 @@ test('the original page: an ended job does not bring back a node row older than 
   const { createFootageConverterController } = await import(pathToFileURL(path.join(__dirname, '../src/renderer/scripts/features/footageConverter.js')).href);
   const LOCAL = 'pci:0000:03:00.0';
   // the rows' numbers after the page opened (0: Off)
-  const open = async ({ lanes, stored, at = 2000 }) => {
+  const open = async ({ lanes, stored, at = 2000, over = {} }) => {
     const ownerDocument = { createElement: () => element() };
     const element = () => ({
       ownerDocument, children: [], attributes: {}, textContent: '',
@@ -56,7 +56,7 @@ test('the original page: an ended job does not bring back a node row older than 
     const storage = memory();
     if (stored) storage.setItem('converterLanes', JSON.stringify(stored));
     const encoders = { h265: 'hevc', av1: 'av1' };
-    const listed = [{ id: LOCAL, kind: 'gpu', name: 'Local', encoders }, ...devices({ count: 4, at }).map((d) => ({ ...d, name: d.id, encoders }))];
+    const listed = [{ id: LOCAL, kind: 'gpu', name: 'Local', encoders }, ...devices({ count: 4, at }).map((d) => ({ ...d, name: d.id, encoders, ...(d.id === GPU ? over : {}) }))];
     const job = {
       id: 'job', revision: 1, state: 'completed', createdAt: 500, updatedAt: 1000, items: [],
       config: { sourceRoot: '/a', codec: 'h265', profileId: 'balanced', outputMode: 'replace', includedGroups: ['RecentClips'], concurrency: lanes.reduce((n, l) => n + l.concurrency, 0), lanes }
@@ -81,6 +81,14 @@ test('the original page: an ended job does not bring back a node row older than 
     return counts;
   };
   const local = [{ device: LOCAL, concurrency: 2 }];
+  // a node that is off keeps its number (what it can encode is only not known now), and one whose CPU
+  // does the codec for its GPU has it while this server's own devices are off
+  const none = { h265: null, av1: null };
+  const off = { online: false, encoders: none };
+  const onCpu = { online: true, encoders: none, cpuFallback: { h265: 'libx265' } };
+  const kept = async (over, here) => (await open({ lanes: here ? local : [{ device: GPU, concurrency: 2 }], stored: { [LOCAL]: here, [GPU]: 4 }, over }))[GPU];
+  assert.deepEqual([await kept(off, 2), await kept(off, 0)], [4, 4]);
+  assert.deepEqual([await kept(onCpu, 2), await kept(onCpu, 0), await kept({ encoders: none }, 0)], [0, 4, 0]);
   const both = [...local, { device: GPU, concurrency: 2 }];
   const rows = (here, node) => ({ [LOCAL]: here, [GPU]: node, [CPU]: 0, cpu: 0 });
   assert.deepEqual(await open({ lanes: local, stored: { [GPU]: 4 } }), rows(2, 4), 'the job did not use the node');

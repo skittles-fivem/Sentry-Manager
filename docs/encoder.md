@@ -411,7 +411,9 @@ pages fold them:
   off"). *Clips at once on each node* sets all of them at the same time: on
   each node's first GPU, or its CPU when it has none, and also on nodes that
   are off now, which get it when they are back. A node that can't encode the
-  chosen codec is left as it is. Under *Each node on its own*, with a field to
+  chosen codec is left as it is, and so is another GPU or the CPU a node also
+  uses; the message says how many. 0 turns off every GPU and CPU of all the
+  nodes. Under *Each node on its own*, with a field to
   find one, every node still has its own numbers.
 - What is converting is shown as a line for each server (its clips of the
   number set, the ones waiting there, its speed and power) instead of a block

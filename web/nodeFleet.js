@@ -27,6 +27,7 @@ export const WORDS = {
     fleetDone: '{count} {nodes} set to {n} at once each.',
     fleetDoneOff: '{count} {nodes} set to Off.',
     fleetCannot: '{count} cannot encode {codec} and stay as they are.',
+    fleetAlso: '{count} also use another GPU or their CPU, unchanged.',
     fleetEach: 'Each {node} on its own',
     fleetFind: 'Find a {node}',
     fleetNone: 'No {node} found.',
@@ -90,20 +91,35 @@ export function numbersWords(totals, { offline = 0, ...opts } = {}) {
     ].filter(Boolean).join(' · ')}`;
 }
 
+const nodeOf = (id) => String(id).split('@')[0];
 /**
  * The devices one number for all nodes is for: each node's first GPU, or its
  * CPU when it has none (isDefault), and a node of an older version whole.
- * A node known not to encode `codec` is left as it is: { ids, cannot }.
+ * A node known not to encode `codec` is left as it is; one whose CPU does it
+ * for its GPU can only while this server's own devices are off. 0 turns every
+ * device of every node off. `counts`: each device's number now (id → number).
+ * { ids, nodes: how many get it, cannot, also: how many of them use another
+ * device as well }
  */
-export function mainDevices(devices, codec) {
-    const main = (devices || []).filter((d) => d?.kind === 'node' && (d.isDefault === true || !String(d.id).includes('@')));
-    const can = (d) => d.online === false || !d.encoders || !codec || Boolean(d.encoders[codec] || d.cpuFallback?.[codec]);
-    return { ids: main.filter(can).map((d) => d.id), cannot: main.filter((d) => !can(d)).length };
+export function mainDevices(devices, codec, { n = 1, counts = new Map() } = {}) {
+    const all = (devices || []).filter((d) => d?.kind === 'node');
+    if (n === 0) return { ids: all.map((d) => d.id), nodes: new Set(all.map((d) => nodeOf(d.id))).size, cannot: 0, also: 0 };
+    const here = [...counts].some(([id, count]) => count > 0 && !id.startsWith('node:'));
+    const main = all.filter((d) => d.isDefault === true || !String(d.id).includes('@'));
+    const can = (d) => d.online === false || !d.encoders || !codec || Boolean(d.encoders[codec] || (!here && d.cpuFallback?.[codec]));
+    const ids = main.filter(can).map((d) => d.id);
+    const [set, nodes] = [new Set(ids), new Set(ids.map(nodeOf))];
+    const also = new Set(all.filter((d) => !set.has(d.id) && nodes.has(nodeOf(d.id)) && counts.get(d.id) > 0).map((d) => nodeOf(d.id)));
+    return { ids, nodes: ids.length, cannot: main.length - ids.length, also: also.size };
 }
 
 /** What one number for all did, in words. */
-export function doneWords({ ids, cannot }, n, codec, opts = {}) {
-    return [say(n ? 'fleetDone' : 'fleetDoneOff', { count: ids.length, n }, opts), cannot ? say('fleetCannot', { count: cannot, codec: CODECS[codec] || codec }, opts) : ''].filter(Boolean).join(' ');
+export function doneWords({ nodes, cannot, also }, n, codec, opts = {}) {
+    return [
+        say(n ? 'fleetDone' : 'fleetDoneOff', { count: nodes, n }, opts),
+        also ? say('fleetAlso', { count: also }, opts) : '',
+        cannot ? say('fleetCannot', { count: cannot, codec: CODECS[codec] || codec }, opts) : ''
+    ].filter(Boolean).join(' ');
 }
 
 // ---------- the numbers per device: folding a list of nodes ----------
@@ -158,8 +174,9 @@ function make(doc, tag, props = {}, ...children) {
     el.append(...children);
     return el;
 }
-/** A node's clips at once as its rows show them: the inputs or numbers marked data-lane-value. */
-const shownTotal = (row) => [...row.querySelectorAll('[data-lane-value]')].reduce((sum, i) => sum + Math.max(0, Number('value' in i && i.tagName === 'INPUT' ? i.value : i.textContent) || 0), 0);
+/** The clips at once of the devices in `el` as the page shows them, by id: the inputs or numbers marked data-lane-value="<id>". */
+const shownCounts = (el) => [...el.querySelectorAll('[data-lane-value]')].map((i) => [i.dataset.laneValue, Math.max(0, Number('value' in i && i.tagName === 'INPUT' ? i.value : i.textContent) || 0)]);
+const shownTotal = (row) => shownCounts(row).reduce((sum, [, n]) => sum + n, 0);
 
 /**
  * Folds the nodes of `box` when they are more than FEW: a line with their
@@ -169,7 +186,7 @@ const shownTotal = (row) => [...row.querySelectorAll('[data-lane-value]')].reduc
  * typed and opened is remembered under `key`.
  * opts: key, rows ([{ el, name, off }], or the elements with data-nf-name in
  * the box), total(row element), devices (() => the devices answer's list),
- * codec (() => the codec), most (the most at once), set(ids, n, button) (sets
+ * counts (() => each device's number, a Map; without it the box's), codec (() => the codec), most (the most at once), set(ids, n, button) (sets
  * n on those devices; may be async), done(text), classes { input, btn, field },
  * noun, t.
  * Answers { refresh } (after a number changed) or null.
@@ -242,7 +259,9 @@ export function foldNodes(box, opts) {
         const want = Math.max(0, Math.min(opts.most || 8, Math.round(Number(n.value))));
         if (n.value === '' || !Number.isFinite(want)) { n.focus(); return; }
         const codec = opts.codec?.();
-        const main = mainDevices(opts.devices(), codec);
+        // (a page of an older interface marks its numbers without the device's id)
+        const counts = opts.counts?.() || new Map(shownCounts(box).filter(([id]) => id));
+        const main = mainDevices(opts.devices(), codec, { n: want, counts });
         v.n = null;
         if ((await opts.set(main.ids, want, setAll)) === false) return;
         refresh();

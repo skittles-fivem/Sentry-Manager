@@ -261,7 +261,7 @@ async function overview(ctx) {
   const laneRow = (d, n, scope, shown = deviceName(d)) => `<div class="lane"><div class="grow"><b>${esc(shown)}</b><br><span class="muted small">${d.kind === 'node' && d.online === false ? 'Offline: check it under Helper servers' : d.kind === 'cpu' || d.id === 'cpu' ? 'Slower, but always there' : d.deviceId === 'cpu' ? 'Its processor: slower, but always there' : esc(Object.entries(d.encoders || {}).filter(([, e]) => e).map(([c, e]) => `${CODEC_WORD[c] || c}: ${e}`).join(' · '))}</span></div>
     <div class="stepper" role="group" aria-label="${esc(d.kind === 'node' && d.nodeName ? `${d.nodeName}, ${shown}` : shown)}: clips at once">
       <button type="button" data-lane="${esc(d.id)}" data-scope="${scope}" data-d="-1" aria-label="Fewer"${n <= 0 ? ' disabled' : ''}>${icon('minus')}</button>
-      <output data-lane-value>${n === 0 ? 'Off' : n}</output>
+      <output data-lane-value="${esc(d.id)}">${n === 0 ? 'Off' : n}</output>
       <button type="button" data-lane="${esc(d.id)}" data-scope="${scope}" data-d="1" aria-label="More">${icon('plus')}</button></div></div>`;
 
   const nextParallel = () => {

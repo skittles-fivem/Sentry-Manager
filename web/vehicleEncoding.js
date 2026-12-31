@@ -536,7 +536,7 @@
       const box = (g) => {
         const rows = g.rows.map((r) => ({ ...r, count: typed[r.id] ?? r.count }));
         return `<div class="ve-node" role="group" aria-label="${esc(g.name)}"${g.node ? ` data-nf-name="${esc(g.name)}" data-nf-off="${g.online ? 0 : 1}"` : ''}><div class="ve-node-h"><b>${esc(g.name)}</b>${g.node ? `<span>node · ${g.online ? 'online' : 'not reachable now'}</span>` : ''}</div>
-          <div class="ve-devs">${rows.map((r) => `<label class="${k.field} ve-field"><span>${esc(r.label)}</span><input class="${k.input}" type="number" name="lane" data-ve-lane="${esc(r.id)}" data-lane-value min="0" max="${most(r.id)}" inputmode="numeric" value="${Math.min(most(r.id), Number(r.count) || 0)}"></label>`).join('')}</div></div>`;
+          <div class="ve-devs">${rows.map((r) => `<label class="${k.field} ve-field"><span>${esc(r.label)}</span><input class="${k.input}" type="number" name="lane" data-ve-lane="${esc(r.id)}" data-lane-value="${esc(r.id)}" min="0" max="${most(r.id)}" inputmode="numeric" value="${Math.min(most(r.id), Number(r.count) || 0)}"></label>`).join('')}</div></div>`;
       };
       const perDevice = groups.length
         ? `<div data-ve-show="lanes" class="ve-form"${small ? ' hidden' : ''}><p class="ve-hint">How many clips each one converts at once. 0 is off.</p>${groups.map(box).join('')}</div>`

@@ -34,10 +34,20 @@ test('one number for all goes to each node’s first GPU, or its CPU, and not to
     d('node:c@pci:1', { encoders: { h265: 'hevc', av1: null } }), d('node:e@pci:1', { encoders: { h265: 'hevc', av1: null }, cpuFallback: { av1: 'libsvtav1' } }),
     d('node:off@pci:1', { online: false, encoders: { h265: null, av1: null } })
   ];
-  assert.deepEqual(mainDevices(devices, 'av1'), { ids: ['node:a@pci:1', 'node:b@cpu', 'node:old', 'node:e@pci:1', 'node:off@pci:1'], cannot: 1 });
+  assert.deepEqual(mainDevices(devices, 'av1'), { ids: ['node:a@pci:1', 'node:b@cpu', 'node:old', 'node:e@pci:1', 'node:off@pci:1'], nodes: 5, cannot: 1, also: 0 });
   assert.equal(mainDevices(devices, 'h265').cannot, 0);
-  assert.equal(doneWords({ ids: Array(127), cannot: 1 }, 8, 'av1'), '127 nodes set to 8 at once each. 1 cannot encode AV1 and stay as they are.');
-  assert.equal(doneWords({ ids: Array(128), cannot: 0 }, 0, 'h265'), '128 nodes set to Off.');
+  assert.equal(doneWords({ nodes: 127, cannot: 1, also: 0 }, 8, 'av1'), '127 nodes set to 8 at once each. 1 cannot encode AV1 and stay as they are.');
+  assert.equal(doneWords({ nodes: 128, cannot: 0, also: 0 }, 0, 'h265'), '128 nodes set to Off.');
+  // with a device of this server on, a node's CPU does not do its GPU's clips (they come back here)
+  assert.equal(mainDevices(devices, 'av1', { counts: new Map([['cpu', 1]]) }).cannot, 2);
+  assert.equal(mainDevices(devices, 'av1', { counts: new Map([['cpu', 0], ['node:a@cpu', 2]]) }).cannot, 1);
+  // 0 is every device of every node, whatever it encodes
+  const nodes = devices.filter((x) => x.kind === 'node');
+  assert.deepEqual(mainDevices(devices, 'av1', { n: 0, counts: new Map([['node:a@cpu', 2]]) }), { ids: nodes.map((x) => x.id), nodes: 6, cannot: 0, also: 0 });
+  // a node that also converts on another device is told
+  const also = mainDevices(devices, 'h265', { n: 4, counts: new Map([['node:a@pci:1', 8], ['node:a@cpu', 2], ['node:b@cpu', 3]]) });
+  assert.deepEqual([also.nodes, also.also], [6, 1]);
+  assert.equal(doneWords(also, 4, 'h265'), '6 nodes set to 4 at once each. 1 also use another GPU or their CPU, unchanged.');
   // the server says how many a device takes; an older one says nothing
   const answer = { limits: { device: 64, nodeDevice: 8 } };
   assert.deepEqual([mostAtOnce(answer, devices[0]), mostAtOnce(answer, devices[2]), mostAtOnce(answer, { id: 'node:a' }), mostAtOnce(null, devices[2])], [64, 8, 8, 64]);
@@ -119,6 +129,60 @@ test('no page asks the server once per node, or caps the number of all devices t
   const helpers = Object.entries(PACKS).map(([p, d]) => read(`examples/ui-packs/${p}/web/${d}/nodelanes.js`));
   assert.equal(new Set(helpers).size, 1, 'the packs share one nodelanes.js');
   for (const f of ['web/vehicleEncoding.js', 'src/renderer/scripts/features/footageConverter.js']) assert.doesNotMatch(read(f), /in total, on up to|LANES_TOO_MANY/, f);
+});
+
+test('"Set all" reads the numbers off the page, and 0 turns off what a node also converts on', async () => {
+  const { foldNodes } = await load();
+  // (just enough of a page: what foldNodes uses of it)
+  const page = () => {
+    const make = (tagName) => ({
+      tagName: tagName.toUpperCase(), attrs: {}, dataset: {}, children: [], listeners: {}, textContent: '', id: '',
+      setAttribute(k, v) { this.attrs[k] = v; }, append(...n) { for (const c of n) { c.parentNode = this; this.children.push(c); } },
+      insertBefore(n) { n.parentNode = this; this.children.push(n); }, addEventListener(t, f) { this.listeners[t] = f; }, focus() {}, blur() {}, closest: () => null,
+      all() { return this.children.flatMap((c) => [c, ...(c.all?.() || [])]); }
+    });
+    return { createElement: make, getElementById: () => ({}), head: make('head'), activeElement: null };
+  };
+  const doc = page();
+  const box = Object.assign(doc.createElement('div'), { ownerDocument: doc });
+  const devices = [{ id: 'cpu', kind: 'cpu' }];
+  const value = (id, n) => ({ tagName: 'INPUT', value: String(n), dataset: { laneValue: id } });
+  const values = [value('cpu', 0)];
+  const rows = Array.from({ length: 10 }, (_, i) => {
+    const [gpu, cpu] = [`node:n${i}@pci:1`, `node:n${i}@cpu`];
+    devices.push({ id: gpu, kind: 'node', isDefault: true, online: i > 0, encoders: { h265: i ? 'hevc' : null, av1: null }, ...(i === 1 ? {} : { cpuFallback: { av1: 'libsvtav1' } }) },
+      { id: cpu, kind: 'node', isDefault: false, online: i > 0, encoders: { h265: 'libx265', av1: 'libsvtav1' } });
+    const own = [value(gpu, 8), value(cpu, i === 2 ? 2 : 0)];
+    values.push(...own);
+    const el = Object.assign(doc.createElement('div'), { querySelectorAll: () => own });
+    box.append(el);
+    return { el, name: `rack ${i}`, off: i === 0 };
+  });
+  box.querySelectorAll = () => values;
+  const said = [];
+  let codec = 'h265';
+  foldNodes(box, {
+    key: 'test:set', rows, devices: () => devices, codec: () => codec, most: 8, done: (text) => said.push(text),
+    set: (ids, n) => { for (const v of values) if (ids.includes(v.dataset.laneValue)) v.value = String(n); }
+  });
+  const all = box.all();
+  const [field, button] = [all.find((e) => 'data-nf-n' in e.attrs), all.find((e) => 'data-nf-set' in e.attrs)];
+  const press = async (n) => { field.value = String(n); await button.listeners.click(); return said.at(-1); };
+  assert.equal(await press(4), '10 nodes set to 4 at once each. 1 also use another GPU or their CPU, unchanged.');
+  codec = 'av1';
+  assert.equal(await press(3), '9 nodes set to 3 at once each. 1 also use another GPU or their CPU, unchanged. 1 cannot encode AV1 and stay as they are.');
+  values[0].value = '2';
+  assert.equal(await press(5), '1 nodes set to 5 at once each. 9 cannot encode AV1 and stay as they are.', 'this server converts too');
+  assert.equal(await press(0), '10 nodes set to Off.');
+  assert.deepEqual(values.map((v) => v.value), ['2', ...Array(20).fill('0')], 'this server keeps its own');
+});
+
+test('every page marks a number with its device', () => {
+  for (const f of ['web/vehicleEncoding.js', ...Object.entries(PACKS).map(([p, d]) => `examples/ui-packs/${p}/web/${d}/pages/encoder.js`)]) {
+    const marks = read(f).match(/ data-lane-value.{0,4}/g) || [];
+    assert.ok(marks.length, f);
+    for (const m of marks) assert.equal(m, ' data-lane-value="${', f);
+  }
 });
 
 test('the hardware panel sums many nodes and names the clips there are, not the ones listed', async () => {
