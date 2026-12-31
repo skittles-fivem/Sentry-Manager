@@ -162,7 +162,12 @@ fn config(base: &Path, mode: &str, network: &str, concurrency: i64) -> Value {
 }
 
 fn open(base: &Path, ffmpeg: &str, ffprobe: &str, hooks: Option<Arc<dyn StoreHooks>>) -> Converter {
+    open_with(base, ffmpeg, ffprobe, hooks, None)
+}
+
+fn open_with(base: &Path, ffmpeg: &str, ffprobe: &str, hooks: Option<Arc<dyn StoreHooks>>, protection: Option<super::Protection>) -> Converter {
     Converter::open(RuntimeOptions {
+        protection,
         tune: Some(Box::new(|o| {
             o.backoff_initial_ms = 50;
             o.backoff_max_ms = 200;
@@ -524,6 +529,7 @@ impl StoreHooks for Point {
             }),
             "after-result" => items(&m).iter().any(|i| i["state"] == "completed" && !items(&prev).iter().any(|e| e["id"] == i["id"] && e["state"] == "completed")),
             "rolled-back" => m["replacementPhase"] == "backup-restored",
+            "put-back-begun" => m["replacementPhase"] == "rollback-started",
             _ => false,
         };
         if hit {
@@ -575,6 +581,7 @@ fn crash_child_entry() {
             ("backup-renamed", "promote-after" | "link-after") if to_backup => die(),
             ("before-final", "promote-before" | "replace-before") if final_move => die(),
             ("after-final", "promote-after" | "replace-after") if final_move => die(),
+            ("put-back", "promote-after" | "link-after") if final_move && f.starts_with("BACKUP-") => die(),
             ("quarantined", "quarantined") if f.starts_with("BACKUP-") && t.starts_with(".sentry-owned-remove-") => die(),
             ("rolled-back", "promote-before" | "replace-before") if f.starts_with("TEMP-") && t.ends_with("front.mp4") => Err(std::io::Error::from_raw_os_error(libc::EPERM)),
             _ => Ok(()),
@@ -598,8 +605,17 @@ fn crash_child_entry() {
             _ => None,
         }
     }));
-    let c = open(&base, &ffmpeg, &ffprobe, Some(Arc::new(Point(point.clone()))));
+    let kept = std::env::var("LEAN_CRASH_KEPT").is_ok_and(|v| v == "1");
+    let c = open_with(&base, &ffmpeg, &ffprobe, Some(Arc::new(Point(point.clone()))), kept.then(|| all_protected(Ok(true))));
     c.start().unwrap();
+    if kept {
+        // (a second stop, while the first one's save is put right)
+        let id = c.store.list().unwrap()[0].id().to_string();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        c.service.when_idle(&id).unwrap();
+        eprintln!("kill point not reached");
+        std::process::exit(3);
+    }
     let id = c.service.start(&config(&base, &mode, &network, concurrency)).unwrap();
     if point == "lowered" {
         // several encoding at once, then fewer at once (one), then the stop
@@ -615,6 +631,11 @@ fn crash_child_entry() {
 }
 
 fn crash(base: &Path, point: &str, mode: &str, network: &str, concurrency: usize, no_links: bool) -> std::process::Output {
+    crash_with(base, point, mode, network, concurrency, no_links, false)
+}
+
+/// `kept`: the converter is started again on what a crash left, every clip protected now, and dies too.
+fn crash_with(base: &Path, point: &str, mode: &str, network: &str, concurrency: usize, no_links: bool, kept: bool) -> std::process::Output {
     let exe = std::env::current_exe().unwrap();
     Command::new(exe)
         .args(["--exact", "converter::service::tests::crash_child_entry", "--nocapture", "--test-threads=1"])
@@ -624,8 +645,91 @@ fn crash(base: &Path, point: &str, mode: &str, network: &str, concurrency: usize
         .env("LEAN_CRASH_NET", network)
         .env("LEAN_CRASH_CONCURRENCY", concurrency.to_string())
         .env("LEAN_CRASH_NOLINKS", if no_links { "1" } else { "" })
+        .env("LEAN_CRASH_KEPT", if kept { "1" } else { "" })
         .output()
         .unwrap()
+}
+
+/// Every clip protected, none, or not known.
+fn all_protected(answer: Result<bool, &'static str>) -> super::Protection {
+    Arc::new(move |_: &Value, _: Option<&Value>| answer.map(|all| Arc::new(move |_: &Value| all) as super::ProtectedClips).map_err(str::to_string))
+}
+
+/// The server stopped in the middle of a save, and by the time it goes on the clip is protected, or
+/// that cannot be read: the original stays, or is back at its name, and nothing made for it is left.
+#[test]
+fn an_interrupted_save_keeps_the_original_of_a_clip_protected_since() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    use std::os::unix::process::ExitStatusExt;
+    // (stopped at, without hard links, stopped once more while it is put right)
+    let cases = [
+        ("slot-entered", false, None),
+        ("backup-renamed", false, None),
+        ("backup-recorded", false, None),
+        ("after-final", false, None),
+        ("final-recorded", false, None),
+        ("backup-renamed", true, None),
+        ("final-recorded", true, None),
+        ("final-recorded", false, Some("put-back-begun")),
+        ("final-recorded", false, Some("put-back")),
+        ("backup-renamed", true, Some("put-back-begun")),
+    ];
+    for (point, no_links, again) in cases {
+        for answer in [Ok(true), Err("database is locked")] {
+            if again.is_some() && answer.is_err() {
+                continue;
+            }
+            let case = format!("{point}, no links: {no_links}, again: {again:?}, {answer:?}");
+            let base = make_base(&format!("crash-kept-{point}"), 1);
+            let (names, before) = names_and_hashes(&base);
+            let died = crash(&base, point, "replace", "direct", 1, no_links);
+            assert_eq!(died.status.signal(), Some(libc::SIGKILL), "{case}: {}", String::from_utf8_lossy(&died.stderr));
+            if let Some(again) = again {
+                let died = crash_with(&base, again, "replace", "direct", 1, no_links, true);
+                assert_eq!(died.status.signal(), Some(libc::SIGKILL), "{case}: {}", String::from_utf8_lossy(&died.stderr));
+            }
+            let c = open_with(&base, "ffmpeg", "ffprobe", None, Some(all_protected(answer)));
+            c.start().unwrap();
+            let id = c.store.list().unwrap()[0].id().to_string();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let job = c.service.when_idle(&id).unwrap();
+            c.shutdown();
+            assert_eq!(job["state"], "completed", "{case}: {job}");
+            let item = &job["items"][0];
+            let (state, code) = if answer.is_ok() { ("skipped", "protected") } else { ("failed", "protection-unreadable") };
+            assert_eq!((item["state"].as_str(), item["resultCode"].as_str()), (Some(state), Some(code)), "{case}: {item}");
+            assert_eq!(names_and_hashes(&base), (names, before), "{case}: the original, and nothing beside it");
+            assert_eq!(leftovers(&base), Vec::<String>::new(), "{case}");
+            fs::remove_dir_all(&base).unwrap();
+        }
+    }
+}
+
+/// The same when the job is cancelled instead of gone on with.
+#[test]
+fn cancelling_an_interrupted_save_puts_a_protected_original_back() {
+    if !available() {
+        eprintln!("skipped: needs ffmpeg with libx265 and node");
+        return;
+    }
+    let base = make_base("crash-kept-cancel", 1);
+    let had = names_and_hashes(&base);
+    crash(&base, "backup-renamed", "replace", "direct", 1, true);
+    assert_ne!(names_and_hashes(&base).0, had.0, "moved aside when the server stopped");
+    let c = open_with(&base, "ffmpeg", "ffprobe", None, Some(all_protected(Ok(true))));
+    let id = c.store.list().unwrap()[0].id().to_string();
+    // (as the restart leaves it when the save cannot be put right yet)
+    let tools = c.service.0.o.tools.clone();
+    let signal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    c.store.recover(&id, &mut |m| tools.inspect_recovery(m, &signal), true).unwrap();
+    let job = c.service.cancel(&id).unwrap();
+    c.shutdown();
+    assert_eq!(job["state"], "cancelled", "{job}");
+    assert_eq!(names_and_hashes(&base), had);
+    fs::remove_dir_all(&base).unwrap();
 }
 
 fn crash_and_recover(point: &str, mode: &str, network: &str, concurrency: usize) {

@@ -619,7 +619,24 @@ impl Service {
             let mut result: Option<staging::Recovered> = None;
             let mut outcome: Option<&str> = None;
             let mut step = 0;
+            // protected since the save began, or not known: its original stays, or comes back to its
+            // name, and the clip waits again (its next turn asks once more). Asked once, before the
+            // first step that would do without the original.
+            let mut kept: Option<bool> = None;
             while step < 6 && outcome.is_none() {
+                let instead = match action.as_str() {
+                    "backup-original" => Some("restart-replacement"),
+                    "promote-candidate" => Some("restore-backup"),
+                    // (the copy has the original's name: put back only while the copy's record is
+                    // there, which tells it from any other file)
+                    "delete-backup" if own.arts.contains_key("replacementCandidate") && own.paths.contains_key("replacementCandidate") => Some("restore-backup"),
+                    _ => None,
+                };
+                if let Some(instead) = instead {
+                    if *kept.get_or_insert_with(|| self.protected_now(rt, &item).unwrap_or(true)) {
+                        action = instead.into();
+                    }
+                }
                 if action == "manual-intervention" {
                     outcome = Some("park");
                     break;

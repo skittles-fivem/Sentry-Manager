@@ -837,7 +837,7 @@ impl Service {
     /// Whether an in-place job leaves this clip because it is protected now (read again each time: it
     /// may have been protected since the job began). An answer that cannot be had is asked for a few
     /// times; then the clip fails, its original as it is.
-    fn protected_now(&self, rt: &Arc<Runtime>, item: &Value) -> SResult<bool> {
+    pub fn protected_now(&self, rt: &Arc<Runtime>, item: &Value) -> SResult<bool> {
         let config = rt.manifest().config().clone();
         let Some(read) = self.0.o.protection.as_ref().filter(|_| config["outputMode"] == "replace" && item["kind"] != "asset") else { return Ok(false) };
         let mut delay = self.0.o.backoff_initial_ms;

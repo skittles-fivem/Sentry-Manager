@@ -39,7 +39,7 @@ fn table(phase: &ReplacementPhase) -> Option<&'static [(&'static str, &'static s
         CandidatePromoted => &[("1010", "promote-candidate"), ("0110", "validate-final"), ("0010", "restore-backup"), ("0111", "delete-backup"), ("0101", "finish-replacement")],
         FinalValidated => &[("0111", "delete-backup"), ("0101", "finish-replacement"), ("0010", "restore-backup")],
         BackupDeleted => &[("0111", "delete-backup"), ("0101", "finish-replacement"), ("0100", "finish-replacement"), ("0010", "restore-backup")],
-        RollbackStarted | BackupRestored | RollbackFailed => &[("0100", "rollback-complete"), ("0010", "restore-backup"), ("1010", "restore-backup"), ("1110", "restore-backup")],
+        RollbackStarted | BackupRestored | RollbackFailed => &[("0100", "rollback-complete"), ("0010", "restore-backup"), ("1010", "restore-backup"), ("1110", "restore-backup"), ("0110", "restore-backup"), ("0111", "restore-backup")],
         Unknown(_) => return None,
     })
 }
@@ -154,6 +154,8 @@ mod tests {
         assert_eq!(replacement_action(Some(&p("candidate-promoted")), Some(&f(false, true, true, true)), true), "delete-backup");
         assert_eq!(replacement_action(Some(&p("backup-deleted")), Some(&f(false, true, false, false)), true), "finish-replacement");
         assert_eq!(replacement_action(Some(&p("rollback-started")), Some(&f(true, true, true, false)), true), "restore-backup");
+        assert_eq!(replacement_action(Some(&p("rollback-started")), Some(&f(false, true, true, true)), true), "restore-backup", "the copy still at the original's name");
+        assert_eq!(replacement_action(Some(&p("rollback-started")), Some(&f(false, true, true, false)), true), "restore-backup", "the original at both names");
         assert_eq!(replacement_action(Some(&p("final-validated")), Some(&f(true, true, true, true)), true), "manual-intervention");
         assert_eq!(replacement_action(Some(&p("candidate-written")), Some(&f(true, true, true, false)), false), "manual-intervention", "no recorded original");
         let partial = Facts { partial_exists: true, ..f(true, true, false, false) };
