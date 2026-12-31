@@ -9,15 +9,14 @@ import { openChangelog } from '../whatsnew.js';
 import nodesPage from './nodes.js';
 
 const TABS = [['vehicles', 'Vehicles'], ['places', 'Places'], ['account', 'Account'], ['interface', 'Interface'], ['updates', 'Updates'], ['security', 'Security'], ['system', 'System'], ['power', 'Electricity'], ['appearance', 'Appearance'], ['nodes', 'Nodes'], ['homeassistant', 'Home Assistant'], ['help', 'Help & feedback']];
-// Help & feedback is for admins only (a watch-only account does not see it, and /api/reports refuses it)
-const isAdmin = () => api('/api/auth/me', { timeoutMs: 8000 }).then((m) => m?.role === 'admin').catch(() => false);
+// Watch-only accounts do not get the sections that only an administrator can use (the server refuses them)
+const ADMIN_ONLY = ['nodes', 'security', 'power', 'help', 'homeassistant'];
 const WEEK = [[1, 'Mon'], [2, 'Tue'], [3, 'Wed'], [4, 'Thu'], [5, 'Fri'], [6, 'Sat'], [0, 'Sun']];
 
 export default {
   async mount(el, { sub, params, go, seq }) {
-    const shown = (await isAdmin()) ? TABS : TABS.filter(([k]) => k !== 'help' && k !== 'homeassistant');
-    // left while asking: the shared page is the next page's now
-    if (!seq()) return {};
+    const { admin } = state;
+    const shown = admin ? TABS : TABS.filter(([k]) => !ADMIN_ONLY.includes(k));
     const tab = shown.some(([k]) => k === sub.split('/')[0]) ? sub.split('/')[0] : 'vehicles';
     let inner = null; // the Nodes page, when that section shows
     if (tab === 'nodes') document.title = 'Nodes · Settings · Flux · Sentry Manager';
@@ -30,7 +29,7 @@ export default {
     const sections = { vehicles, places, account, interface: iface, updates, security, system, power, appearance, help, homeassistant, nodes: async (b) => { inner = await nodesPage.mount(b, { sub: '', params, go, seq }); } };
     // a section that can't load (a watch-only account's Security, say) says so in its own panel:
     // the section list stays, so the other sections are a click away
-    const draw = () => sections[tab](box, { params, go }).catch((err) => {
+    const draw = () => sections[tab](box, { params, go, admin }).catch((err) => {
       if (!box.isConnected) return;
       box.innerHTML = `<div class="empty"><div class="empty-glyph">!</div><p>${esc(err.message || 'This section could not load.')}</p><button class="btn" type="button" data-retry>Retry</button></div>`;
       box.querySelector('[data-retry]').onclick = () => { box.innerHTML = '<div class="loading"><i></i><i></i><i></i></div>'; draw(); };
@@ -40,24 +39,24 @@ export default {
       unmount() { inner?.unmount?.(); },
       onTopics(t) {
         inner?.onTopics?.(t);
-        if (tab === 'vehicles' && t.includes('vehicles') && !box.querySelector('#veh-form')) liveDraw(box, () => vehicles(box, { params: new URLSearchParams(), go }), 'flux:settings-vehicles');
+        if (tab === 'vehicles' && t.includes('vehicles') && !box.querySelector('#veh-form')) liveDraw(box, () => vehicles(box, { params: new URLSearchParams(), go, admin }), 'flux:settings-vehicles');
       }
     };
   }
 };
 
 // ---------- vehicles ----------
-async function vehicles(box, { params, go }) {
+async function vehicles(box, { params, go, admin }) {
   if (!state.system) state.system = await api('/api/system').catch(() => null);
-  const editId = params.get('edit');
-  const adding = params.get('add') === '1';
+  const editId = admin && params.get('edit');
+  const adding = admin && params.get('add') === '1';
   const v = editId ? state.vehicles.find((x) => x.id === editId) : null;
-  box.innerHTML = `<section class="card"><header class="card-h"><h2>Vehicles</h2><a class="btn primary" href="#/settings/vehicles?add=1">${icon('plus')}Add vehicle</a></header>
-    <div class="tscroll"><table class="dtable stack"><thead><tr><th>name</th><th>footage source</th><th>status</th><th class="r">actions</th></tr></thead><tbody>
+  box.innerHTML = `<section class="card"><header class="card-h"><h2>Vehicles</h2>${admin ? `<a class="btn primary" href="#/settings/vehicles?add=1">${icon('plus')}Add vehicle</a>` : ''}</header>
+    <div class="tscroll"><table class="dtable stack"><thead><tr><th>name</th><th>footage source</th><th>status</th>${admin ? '<th class="r">actions</th>' : ''}</tr></thead><tbody>
     ${state.vehicles.map((x) => `<tr><td><b>${esc(x.name)}</b><div class="faint small">${esc(x.timezone)} · <span class="mono">${esc(x.id)}</span></div></td>
       <td class="small"><span class="mono wrap">${esc(x.source.type === 'smb' ? x.source.share : x.source.path)}</span>${x.security ? `<div class="faint">${esc(x.security)}</div>` : ''}</td>
       <td>${x.share?.healthy ? (x.share.writable === false ? chip(x.share.full ? 'share full' : 'read-only', 'amber') : chip('connected', 'green')) : chip('unavailable', 'red')}${x.share?.lastError ? `<div class="small bad-text wrap">${esc(x.share.lastError)}</div>${x.share.hint ? `<div class="small muted wrap">${esc(x.share.hint)}</div>` : ''}` : ''}</td>
-      <td class="r nowrap"><button class="btn sm" type="button" data-scan="${esc(x.id)}">${icon('refresh')}Scan</button><button class="btn sm" type="button" data-recon="${esc(x.id)}">Reconnect</button><a class="btn sm" href="#/settings/vehicles?edit=${encodeURIComponent(x.id)}">Edit</a></td></tr>`).join('') || '<tr><td colspan="4" class="muted">No vehicles yet.</td></tr>'}
+      ${admin ? `<td class="r nowrap"><button class="btn sm" type="button" data-scan="${esc(x.id)}">${icon('refresh')}Scan</button><button class="btn sm" type="button" data-recon="${esc(x.id)}">Reconnect</button><a class="btn sm" href="#/settings/vehicles?edit=${encodeURIComponent(x.id)}">Edit</a></td>` : ''}</tr>`).join('') || '<tr><td colspan="4" class="muted">No vehicles yet.</td></tr>'}
     </tbody></table></div></section>
     ${adding || v ? vehicleForm(v) : ''}`;
   box.querySelectorAll('[data-scan]').forEach((b) => { b.onclick = () => busy(b, async () => { await api(`/api/vehicles/${encodeURIComponent(b.dataset.scan)}/scan`, { body: {} }); toast('Scanning… Jobs shows the progress.'); }); });
@@ -190,8 +189,12 @@ async function account(box) {
 }
 
 // ---------- interface ----------
-async function iface(box) {
+async function iface(box, { admin }) {
   const ui = await api('/api/ui-packs');
+  if (!admin) {
+    box.innerHTML = `<section class="card"><header class="card-h"><h2>Interface</h2></header><p class="small muted">An administrator chooses the interface for everyone.</p>${ui.original ? '<p style="margin-top:10px"><a class="btn sm" href="/original?off=1">Show the chosen interface</a></p>' : ''}</section>`;
+    return;
+  }
   const activeName = ui.packs.find((x) => x.id === ui.active)?.name;
   box.innerHTML = `<section class="card">
     <header class="card-h"><h2>Interface</h2>${chip(ui.active ? activeName || 'pack' : 'Original', 'violet')}</header>
@@ -224,7 +227,7 @@ async function iface(box) {
       if (!(await confirmDialog({ title: 'Delete this interface?', body: `<p><b>${esc(x?.name || '')}</b> is deleted from the server.${x?.id === ui.active ? ' Everyone gets the original interface.' : ''}</p>`, ok: 'Delete', danger: true }))) return;
       await busy(b, async () => {
         await api(`/api/ui-packs/${encodeURIComponent(x.id)}`, { method: 'DELETE' });
-        if (x.id === ui.active) location.reload(); else iface(box);
+        if (x.id === ui.active) location.reload(); else iface(box, { admin });
       });
     };
   });
@@ -236,13 +239,13 @@ async function iface(box) {
     try {
       const data = await upload('/api/ui-packs/upload', f, { 'Content-Type': 'application/zip', 'X-File-Name': encodeURIComponent(f.name) });
       if (await confirmDialog({ title: 'Use it now?', body: `<p><b>${esc(data.pack.name)}</b> is installed (${data.pack.files} files). Use it for everyone now? You can switch back to Original here any time.</p>`, ok: 'Use it' })) await use(data.pack.id);
-      else iface(box);
+      else iface(box, { admin });
     } catch (err) { toast(err.message, 'bad'); }
   };
 }
 
 // ---------- updates ----------
-async function updates(box) {
+async function updates(box, { admin }) {
   const u = await api('/api/updates');
   const cur = u.current || {};
   // "Build 128 · Nov 11, 2026", the commit in its tooltip (web/buildLabel.js)
@@ -256,14 +259,14 @@ async function updates(box) {
     ${comingHtml(u, { list: 'small' })}
     <dl class="kv"><dt>running</dt><dd class="mono" title="${esc(buildTip(cur, u.tag))}">${esc(running)}</dd>${u.image ? `<dt>image</dt><dd class="mono">${esc(u.image)}</dd>` : ''}
       ${u.enabled ? `<dt>newest</dt><dd class="mono"${l && latestTip(l) ? ` title="${esc(latestTip(l))}"` : ''}>${l ? esc(latestText(l)) : esc(u.error || 'not checked yet')}</dd><dt>checked</dt><dd>${esc(isoish(u.checkedAt))}${l && u.error ? ` · failed: ${esc(u.error)}` : ''}</dd>` : ''}</dl>
-    <div class="row-actions">${u.enabled ? `<button class="btn" type="button" id="upd-check">${icon('refresh')}Check now</button>` : ''}<button class="btn" type="button" id="upd-log">${icon('bolt')}Changelog</button></div></section>`;
+    <div class="row-actions">${u.enabled && admin ? `<button class="btn" type="button" id="upd-check">${icon('refresh')}Check now</button>` : ''}<button class="btn" type="button" id="upd-log">${icon('bolt')}Changelog</button></div></section>`;
   // every build's changes, any time (the window that comes up once after an update)
   box.querySelector('#upd-log').addEventListener('click', openChangelog);
   wireUpdateHow(box);
   box.querySelector('#upd-check')?.addEventListener('click', (e) => busy(e.currentTarget, async () => {
     const out = await api('/api/updates/check', { body: {} });
     toast(out.error || (out.updateAvailable ? 'An update is available.' : 'This is the newest version.'), out.error ? 'bad' : 'ok');
-    updates(box);
+    updates(box, { admin });
   }));
 }
 
@@ -331,8 +334,8 @@ async function security(box) {
 }
 
 // ---------- system ----------
-async function system(box) {
-  const [sys, ctx, admin] = await Promise.all([api('/api/system'), api('/api/stats').catch(() => ({})), isAdmin()]);
+async function system(box, { admin }) {
+  const [sys, ctx] = await Promise.all([api('/api/system'), api('/api/stats').catch(() => ({}))]);
   const dataVol = (ctx.filesystems || []).find((f) => !f.vehicle)?.path;
   state.system = sys;
   const caps = sys.converter?.capabilities || {};
@@ -418,14 +421,14 @@ async function power(box) {
 }
 
 // ---------- appearance ----------
-async function appearance(box) {
+async function appearance(box, { admin }) {
   const s = await api('/api/settings');
   const calm = Boolean(s.appearance?.reduceEffects);
   if (s.appearance) clockPref.h24 = Boolean(s.appearance.clock24);
   box.innerHTML = `<section class="card"><header class="card-h"><h2>Appearance</h2></header>
-    <p class="small muted">Flux is dark only. Motion follows your system's reduced-motion setting; you can also turn it down for everyone here.</p>
-    <label class="check"><input type="checkbox" id="calm"${calm ? ' checked' : ''}> Reduce effects (no animations or glow, for slower devices)</label>
-    <label class="check"><input type="checkbox" id="clock24"${clockPref.h24 ? ' checked' : ''}> 24-hour clock (for everyone; otherwise times read like 3:10 PM)</label>
+    <p class="small muted">Flux is dark only. Motion follows your system's reduced-motion setting; ${admin ? 'you can also turn it down for everyone here' : 'an administrator can also turn it down, and set the clock, for everyone'}.</p>
+    <label class="check"><input type="checkbox" id="calm"${calm ? ' checked' : ''}${admin ? '' : ' disabled'}> Reduce effects (no animations or glow, for slower devices)</label>
+    <label class="check"><input type="checkbox" id="clock24"${clockPref.h24 ? ' checked' : ''}${admin ? '' : ' disabled'}> 24-hour clock (for everyone; otherwise times read like 3:10 PM)</label>
     <label class="check"><input type="checkbox" id="dense"${store.get('dense', false) ? ' checked' : ''}> Extra-dense tables in this browser</label>
     <p class="small faint">Keyboard: press <kbd>?</kbd> for every shortcut, <kbd>Ctrl</kbd> <kbd>K</kbd> for the command palette.</p></section>`;
   box.querySelector('#calm').onchange = (e) => busy(null, async () => {

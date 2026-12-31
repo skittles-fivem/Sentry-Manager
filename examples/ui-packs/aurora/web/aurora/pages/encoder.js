@@ -40,6 +40,12 @@ export default {
   topics: ['vehicles'],
   async mount(ctx) {
     const { body } = ctx;
+    const me = await api('/api/auth/me');
+    if (!ctx.alive()) return;
+    if (me.role !== 'admin') {
+      body.innerHTML = `<div class="empty"><h3>The Encoder is for administrators.</h3><p class="muted">You can watch recordings in the Viewer.</p><a class="btn" href="#/viewer">${icon('play')} Open Viewer</a></div>`;
+      return;
+    }
     // (the Nodes page may have set a lane since this page was last open)
     form.lanes = store.get('enc-form', null)?.lanes || form.lanes;
     let snap = null;

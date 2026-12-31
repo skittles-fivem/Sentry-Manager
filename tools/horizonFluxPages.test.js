@@ -303,7 +303,7 @@ for (const p of PACKS) {
 test('horizon: the clock and the units are the first thing under Appearance', () => {
   const src = PACKS[0].settings;
   assert.match(src, /\['display', 'Appearance', 'hud'\]/);
-  const display = between(src, 'async function display(box) {', '\n}\n');
+  const display = between(src, 'async function display(box, { admin }) {', '\n}\n');
   const at = ['Clock and units', 'id="clock24"', 'id="units"', 'Background effect`, pill', 'id="calm"'].map((x) => display.indexOf(x));
   assert.ok(at.every((x, i) => x > (i ? at[i - 1] : 0)), at.join());
   // (the effect's own pill is the first one: it is what a new choice is written to)

@@ -304,7 +304,8 @@ export const state = {
   vehicleId: store.get('vehicle', null),
   notes: [],
   power: null,
-  system: null
+  system: null,
+  admin: null // true, false, or null while the server has not said (web/accountRole.js, main.js)
 };
 export const current = () => state.vehicles.find((v) => v.id === state.vehicleId) || state.vehicles[0] || null;
 export const sourceOf = (v) => (v ? v.studioRoot || v.root : null);

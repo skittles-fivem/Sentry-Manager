@@ -2,6 +2,7 @@
 // conversion lanes are cylinders, and the job's progress is a lap counter.
 // Everything goes through /api/converter/invoke/* and /api/converter/events.
 import '/web/vehicleEncoding.js';
+import { adminsOnlyText } from '/web/accountRole.js';
 import { clipFailureWhy } from '/web/clipFailure.js';
 import { resultText, errorWords } from '/web/clipFailure.js';
 import { cpuLimitLine } from '/web/cpuLimits.js';
@@ -58,6 +59,10 @@ const TACH = [60, 120, 240, 480, 960, 1920, 3840];
 
 export default {
   async mount(el, { params, status }) {
+    if (!app.admin) {
+      el.innerHTML = `<section class="panel hud">${panelHead(`${ico('engine')}Encoder`)}<p role="status">${h(adminsOnlyText(app.admin, 'The Encoder'))}</p><p style="margin-top:12px"><a class="btn" href="#/viewer">${ico('play')}Open Viewer</a></p></section>`;
+      return {};
+    }
     let snap = null;
     let problem = ''; // why what converts cannot be shown
     let live = null;

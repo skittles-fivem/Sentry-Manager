@@ -3,6 +3,7 @@ import { $, $$, esc, icon, api, state, store, bus, current, setVehicle, loadVehi
 import { hiddenRoute } from '/web/hiddenTabs.js';
 import { whatsNewAfterSignIn, openChangelog } from './whatsnew.js';
 import { clickedAway } from '/web/clickAway.js';
+import { watchRole, drawWhenFree } from '/web/accountRole.js';
 
 // each page's code is fetched the first time it is opened (the first page needs only its own)
 const PAGES = [
@@ -109,6 +110,7 @@ async function refreshJobBadges() {
     const running = list.filter((j) => j.status === 'running');
     setBadge('jobs', running.length ? String(running.length) : '', 'busy');
   } catch { /* shown on the page */ }
+  if (!state.admin) return;
   const cur = await invoke('getCurrent');
   const st = cur.ok ? cur.value?.state : null;
   const active = ['discovering', 'waiting', 'staging', 'encoding', 'writing-telemetry', 'verifying', 'copying', 'replacing'].includes(st);
@@ -296,24 +298,25 @@ function baseCommands() {
   for (const v of state.vehicles) cmds.push({ group: 'Vehicle', label: `Switch to ${v.name}`, icon: 'car', run: () => setVehicle(v.id) });
   const v = current();
   cmds.push(
-    { group: 'Action', label: 'Refresh inventory', icon: 'refresh', run: () => v && api(`/api/vehicles/${encodeURIComponent(v.id)}/scan`, { body: {} }).then(() => toast('Refreshing the inventory…'), (err) => toast(err.message, 'bad')) },
-    { group: 'Action', label: 'New conversion…', icon: 'encoder', run: () => go('#/encoder?new=1') },
-    { group: 'Action', label: 'Pause conversion', icon: 'pause', run: () => bus.emit('cmd', 'converter:pause') },
-    { group: 'Action', label: 'Resume conversion', icon: 'play', run: () => bus.emit('cmd', 'converter:resume') },
+    { admin: true, group: 'Action', label: 'Refresh inventory', icon: 'refresh', run: () => v && api(`/api/vehicles/${encodeURIComponent(v.id)}/scan`, { body: {} }).then(() => toast('Refreshing the inventory…'), (err) => toast(err.message, 'bad')) },
+    { admin: true, group: 'Action', label: 'New conversion…', icon: 'encoder', run: () => go('#/encoder?new=1') },
+    { admin: true, group: 'Action', label: 'Pause conversion', icon: 'pause', run: () => bus.emit('cmd', 'converter:pause') },
+    { admin: true, group: 'Action', label: 'Resume conversion', icon: 'play', run: () => bus.emit('cmd', 'converter:resume') },
     { group: 'Action', label: 'Export server stats (CSV, 24 h)', icon: 'download', run: () => { location.href = '/api/stats/export.csv?range=24h'; } },
-    { group: 'Action', label: 'Download logs', icon: 'download', run: () => { location.href = '/api/logs/download'; } },
+    { admin: true, group: 'Action', label: 'Download logs', icon: 'download', run: () => { location.href = '/api/logs/download'; } },
     { group: 'Action', label: 'Mark all notifications read', icon: 'check', run: async () => { const ids = state.notes.filter((n) => !n.readAt).map((n) => n.id); await api('/api/notifications/read', { body: { ids } }).catch(() => {}); loadNotes(); } },
-    { group: 'Action', label: 'Clear finished jobs…', icon: 'jobs', run: () => go('#/jobs?clear=1') },
-    { group: 'Action', label: 'Add a vehicle', icon: 'plus', run: () => go('#/settings/vehicles?add=1') },
-    { group: 'Action', label: 'Settings: Interface (switch pack / Original)', icon: 'settings', run: () => go('#/settings/interface') },
-    { group: 'Action', label: 'Settings: Security (CA certificate)', icon: 'lock', run: () => go('#/settings/security') },
-    { group: 'Action', label: 'Settings: Electricity price', icon: 'bolt', run: () => go('#/settings/power') },
+    { admin: true, group: 'Action', label: 'Clear finished jobs…', icon: 'jobs', run: () => go('#/jobs?clear=1') },
+    { admin: true, group: 'Action', label: 'Add a vehicle', icon: 'plus', run: () => go('#/settings/vehicles?add=1') },
+    { admin: true, group: 'Action', label: 'Settings: Interface (switch pack / Original)', icon: 'settings', run: () => go('#/settings/interface') },
+    { admin: true, group: 'Action', label: 'Settings: Security (CA certificate)', icon: 'lock', run: () => go('#/settings/security') },
+    { admin: true, group: 'Action', label: 'Settings: Electricity price', icon: 'bolt', run: () => go('#/settings/power') },
     { group: 'Action', label: 'Toggle sidebar', hint: '[', icon: 'sidebar', run: toggleSidebar },
     { group: 'Action', label: 'Keyboard shortcuts', hint: '?', icon: 'keyboard', run: showShortcuts },
     { group: 'Action', label: 'What’s new (changelog)', icon: 'bolt', run: openChangelog },
     { group: 'Action', label: 'Sign out', icon: 'logout', run: signOut }
   );
-  return cmds;
+  // (what the server refuses a watch-only account is not offered)
+  return cmds.filter((c) => !c.admin || state.admin);
 }
 
 function score(label, q) {
@@ -429,6 +432,20 @@ async function signOut() {
   location.href = '/login';
 }
 
+// ---------- what this account may change ----------
+let started = false;
+// the pages that offer an administrator more than a watch-only account
+const drawForRole = drawWhenFree(() => { if (['overview', 'encoder', 'policies', 'settings'].includes(mountedId)) render(); });
+/** Asked until the server has answered, and again when the connection is back; waits for the first answer (or its failure). */
+function askRole() {
+  return watchRole(() => api('/api/auth/me'), (admin) => {
+    state.admin = admin;
+    if (!started) return; // (the first page is drawn with it)
+    refreshJobBadges();
+    drawForRole();
+  }).asked;
+}
+
 // ---------- start ----------
 (async () => {
   // at the same time, each under the reads' time limit, so the first page never waits long
@@ -437,9 +454,10 @@ async function signOut() {
     document.documentElement.classList.toggle('calm', Boolean(s.appearance?.reduceEffects));
     clockPref.h24 = Boolean(s.appearance?.clock24);
   }, () => { /* shown by the pages */ });
-  await Promise.all([settings, loadVehicles().catch(() => {}), loadNotes().catch(() => {})]);
+  await Promise.all([askRole(), settings, loadVehicles().catch(() => {}), loadNotes().catch(() => {})]);
   drawVehiclePicker();
   drawNoteBadge();
+  started = true;
   const first = render();
   connect();
   refreshJobBadges();

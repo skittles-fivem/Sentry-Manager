@@ -2,6 +2,7 @@
 // set move to the Recycle Bin once a day; protected ones are always skipped.
 // Per car (Encoding per vehicle) is its sub-tab (Policies | Per car, web/subTabs.js): #/policies/<tab>,
 // each the page module it always was, taken down with the page.
+import { makeFormReadOnly } from '/web/readOnlyForm.js';
 import { pickSubTab, subTabsHtml } from '/web/subTabs.js';
 import { emptyLine, firstRunText, ranText, nextRunWords, BIN_WAITS } from '/web/cleanupNotes.js';
 import { fillServerClock } from '/web/serverClock.js';
@@ -50,6 +51,7 @@ const retention = {
       fillServerClock(el, { h24: () => clockPref.h24 });
       status(`${all.filter(([, d]) => d.policy?.enabled).length} of ${count(all.length, 'vehicle')} on a schedule`);
       el.querySelectorAll('form.pol').forEach((form) => {
+        if (!app.admin) return makeFormReadOnly(form, app.admin);
         const id = form.dataset.v;
         const url = `/api/vehicles/${encodeURIComponent(id)}/policy`;
         for (const [name, value] of typed.get(id) || []) {

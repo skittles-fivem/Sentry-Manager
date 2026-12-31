@@ -10,16 +10,15 @@ import { buildText, buildTip, behindText, latestText, latestTip, comingHtml, upd
 import '/web/units.js';
 
 const TABS = [['vehicles', 'Vehicles', 'car'], ['places', 'Places', 'map'], ['account', 'Account', 'lock'], ['interface', 'Interface', 'horizon'], ['display', 'Appearance', 'hud'], ['updates', 'Updates', 'download'], ['security', 'Security', 'shield'], ['system', 'System', 'info'], ['power', 'Electricity', 'bolt'], ['nodes', 'Nodes', 'nodes'], ['homeassistant', 'Home Assistant', 'nodes'], ['help', 'Help & feedback', 'chat']];
-// Help & feedback and Home Assistant are for admins only (their routes refuse anyone else)
-const ADMIN_ONLY = ['help', 'homeassistant'];
-// Help & feedback is for admins only (a watch-only account does not see it, and /api/reports refuses it)
-const isAdmin = () => api('/api/auth/me', { timeout: 8000 }).then((m) => m?.role === 'admin').catch(() => false);
+// Watch-only accounts do not get the sections that only an administrator can use (the server refuses them)
+const ADMIN_ONLY = ['nodes', 'security', 'power', 'help', 'homeassistant'];
 const WEEK = [[1, 'Mon'], [2, 'Tue'], [3, 'Wed'], [4, 'Thu'], [5, 'Fri'], [6, 'Sat'], [0, 'Sun']];
 let system = null;
 
 export default {
   async mount(el, { sub, params, go, status, alive }) {
-    const shown = (await isAdmin()) ? TABS : TABS.filter(([k]) => !ADMIN_ONLY.includes(k));
+    const { admin } = app;
+    const shown = admin ? TABS : TABS.filter(([k]) => !ADMIN_ONLY.includes(k));
     const tab = shown.some(([k]) => k === sub.split('/')[0]) ? sub.split('/')[0] : 'vehicles';
     let inner = null; // the Nodes page, when that section shows
     if (tab === 'nodes') document.title = 'Nodes · Settings · Horizon · Sentry Manager';
@@ -34,7 +33,7 @@ export default {
     const parts = { vehicles, places, account, interface: iface, display, updates, security, system: sys, power, help, homeassistant, nodes: async (b) => { inner = await nodesPage.mount(b, { sub: '', params, go, alive, status: () => {} }); } };
     // a section that can't load (a watch-only account's Security, say) says so in its own panel:
     // the section list stays, so the other sections are a tap away
-    const draw = () => parts[tab](box, { params, go }).catch((err) => {
+    const draw = () => parts[tab](box, { params, go, admin }).catch((err) => {
       if (!box.isConnected) return;
       box.innerHTML = `<div class="blank hud"><p>${h(err.message || 'This section could not load.')}</p><button class="btn" type="button" data-retry>${ico('refresh')}Try again</button></div>`;
       box.querySelector('[data-retry]').onclick = () => { box.innerHTML = '<div class="loading"><i></i><i></i><i></i></div>'; draw(); };
@@ -44,24 +43,24 @@ export default {
       unmount() { inner?.unmount?.(); },
       onTopics(t) {
         inner?.onTopics?.(t);
-        if (tab === 'vehicles' && t.includes('vehicles') && !box.querySelector('#v-form')) liveDraw(box, () => vehicles(box, { params: new URLSearchParams(), go }), 'hz:settings-vehicles');
+        if (tab === 'vehicles' && t.includes('vehicles') && !box.querySelector('#v-form')) liveDraw(box, () => vehicles(box, { params: new URLSearchParams(), go, admin }), 'hz:settings-vehicles');
       }
     };
   }
 };
 
 // ---------- vehicles ----------
-async function vehicles(box, { params, go }) {
+async function vehicles(box, { params, go, admin }) {
   if (!system) system = await api('/api/system').catch(() => null);
-  const editId = params.get('edit');
-  const adding = params.get('add') === '1';
+  const editId = admin && params.get('edit');
+  const adding = admin && params.get('add') === '1';
   const v = editId ? app.vehicles.find((x) => x.id === editId) : null;
-  box.innerHTML = `<section class="panel hud">${panelHead(`${ico('car')}Garage`, `<a class="btn go sm" href="#/settings/vehicles?add=1">${ico('plus')}Add vehicle</a>`)}
+  box.innerHTML = `<section class="panel hud">${panelHead(`${ico('car')}Garage`, admin ? `<a class="btn go sm" href="#/settings/vehicles?add=1">${ico('plus')}Add vehicle</a>` : '')}
     <div class="garage">${app.vehicles.map((x) => `<div class="bay"><div class="bay-h"><b>${h(x.name)}</b>${x.share?.healthy ? (x.share.writable === false ? pill(x.share.full ? 'share full' : 'read-only', 'org') : pill('connected', 'grn')) : pill('unavailable', 'red')}</div>
       <p class="small dim mono wrap-any">${h(x.source.type === 'smb' ? x.source.share : x.source.path)}</p>
       <p class="small faint">${h(x.timezone)} · id <span class="mono">${h(x.id)}</span>${x.security ? ` · ${h(x.security)}` : ''}</p>
       ${x.share?.lastError ? `<p class="small badtx wrap-any">${h(x.share.lastError)}</p>${x.share.hint ? `<p class="small dim wrap-any">${h(x.share.hint)}</p>` : ''}` : ''}
-      <div class="row"><button class="btn sm" type="button" data-scan="${h(x.id)}">${ico('refresh')}Scan</button><button class="btn sm" type="button" data-recon="${h(x.id)}">Reconnect</button><a class="btn sm" href="#/settings/vehicles?edit=${encodeURIComponent(x.id)}">Edit</a></div></div>`).join('') || '<p class="dim">No vehicles yet.</p>'}</div></section>
+      ${admin ? `<div class="row"><button class="btn sm" type="button" data-scan="${h(x.id)}">${ico('refresh')}Scan</button><button class="btn sm" type="button" data-recon="${h(x.id)}">Reconnect</button><a class="btn sm" href="#/settings/vehicles?edit=${encodeURIComponent(x.id)}">Edit</a></div>` : ''}</div>`).join('') || '<p class="dim">No vehicles yet.</p>'}</div></section>
     ${adding || v ? carForm(v) : ''}`;
   box.querySelectorAll('[data-scan]').forEach((b) => { b.onclick = () => act(b, async () => { await api(`/api/vehicles/${encodeURIComponent(b.dataset.scan)}/scan`, { body: {} }); toast('Scanning. Jobs shows the progress.'); }); });
   box.querySelectorAll('[data-recon]').forEach((b) => { b.onclick = () => act(b, async () => { const out = await api(`/api/vehicles/${encodeURIComponent(b.dataset.recon)}/reconnect`, { body: {} }); toast(out.share?.healthy === false ? `Still unavailable: ${out.share.lastError || ''}` : 'Reconnected.'); await loadCars(); }); });
@@ -190,8 +189,12 @@ async function account(box) {
 }
 
 // ---------- interface (UI packs) ----------
-async function iface(box) {
+async function iface(box, { admin }) {
   const ui = await api('/api/ui-packs');
+  if (!admin) {
+    box.innerHTML = `<section class="panel hud cyan">${panelHead(`${ico('horizon')}Interface`)}<p class="small dim">An administrator chooses the interface for everyone.</p>${ui.original ? '<p style="margin-top:10px"><a class="btn sm" href="/original?off=1">Show the chosen interface</a></p>' : ''}</section>`;
+    return;
+  }
   const activeName = ui.packs.find((x) => x.id === ui.active)?.name;
   box.innerHTML = `<section class="panel hud cyan">
     ${panelHead(`${ico('horizon')}Interface`, pill(ui.active ? activeName || 'pack' : 'Original', 'mag'))}
@@ -223,7 +226,7 @@ async function iface(box) {
       if (!(await ask({ title: 'Delete this interface?', body: `<p><b>${h(x?.name || '')}</b> is deleted from the server.${x?.id === ui.active ? ' Everyone gets the original interface.' : ''}</p>`, yes: 'Delete', danger: true }))) return;
       await act(b, async () => {
         await api(`/api/ui-packs/${encodeURIComponent(x.id)}`, { method: 'DELETE' });
-        if (x.id === ui.active) location.reload(); else iface(box);
+        if (x.id === ui.active) location.reload(); else iface(box, { admin });
       });
     };
   });
@@ -235,13 +238,13 @@ async function iface(box) {
     try {
       const data = await send('/api/ui-packs/upload', f, { 'Content-Type': 'application/zip', 'X-File-Name': encodeURIComponent(f.name) });
       if (await ask({ title: 'Use it now?', body: `<p><b>${h(data.pack.name)}</b> is installed (${h(data.pack.files)} files). Use it for everyone now? You can switch back to Original here any time.</p>`, yes: 'Use it' })) await use(data.pack.id);
-      else iface(box);
+      else iface(box, { admin });
     } catch (err) { toast(err.message, 'bad'); }
   };
 }
 
 // ---------- background effect and motion ----------
-async function display(box) {
+async function display(box, { admin }) {
   const s = await api('/api/settings').catch(() => ({}));
   const calm = Boolean(s.appearance?.reduceEffects);
   if (s.appearance) clockPref.h24 = Boolean(s.appearance.clock24);
@@ -250,7 +253,7 @@ async function display(box) {
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
   box.innerHTML = `<section class="panel hud form">
     ${panelHead(`${ico('gear')}Clock and units`)}
-    <label class="chk"><input type="checkbox" id="clock24"${clockPref.h24 ? ' checked' : ''}> 24-hour clock (for everyone; saved on the server)</label>
+    <label class="chk"><input type="checkbox" id="clock24"${clockPref.h24 ? ' checked' : ''}${admin ? '' : ' disabled'}> 24-hour clock (for everyone; ${admin ? 'saved on the server' : 'only an administrator can change it'})</label>
     <label class="chk"><input type="checkbox" id="units"${globalThis.SentryUnits.metric() ? ' checked' : ''}> Kilometres: km/h, °C and bar (otherwise miles: mph, °F and psi; everywhere, this browser)</label>
   </section>
   <section class="panel hud form">
@@ -268,7 +271,7 @@ async function display(box) {
   </section>
   <section class="panel hud form">
     ${panelHead(`${ico('gear')}Motion for everyone`)}
-    <label class="chk"><input type="checkbox" id="calm"${calm ? ' checked' : ''}> Reduce effects for everyone (no page animations; saved on the server)</label>
+    <label class="chk"><input type="checkbox" id="calm"${calm ? ' checked' : ''}${admin ? '' : ' disabled'}> Reduce effects for everyone (no page animations; ${admin ? 'saved on the server' : 'only an administrator can change it'})</label>
     <p class="small faint">Keyboard: press <kbd>?</kbd> anywhere for the shortcuts, <kbd>[</kbd> and <kbd>]</kbd> tune to the previous and next page.</p>
   </section>`;
   onSegs(box, 'sky', (m) => {
@@ -294,7 +297,7 @@ async function display(box) {
 }
 
 // ---------- updates ----------
-async function updates(box) {
+async function updates(box, { admin }) {
   const u = await api('/api/updates');
   const cur = u.current || {};
   // "Build 128 · Nov 11, 2026", the commit in its tooltip (web/buildLabel.js)
@@ -308,14 +311,14 @@ async function updates(box) {
     ${comingHtml(u, { details: 'arch', list: 'small' })}
     <dl class="kv" style="margin-top:12px"><dt>Running</dt><dd class="mono" title="${h(buildTip(cur, u.tag))}">${h(running)}</dd>${u.image ? `<dt>Image</dt><dd class="mono">${h(u.image)}</dd>` : ''}
       ${u.enabled ? `<dt>Newest</dt><dd class="mono"${l && latestTip(l) ? ` title="${h(latestTip(l))}"` : ''}>${l ? h(latestText(l)) : h(u.error || 'not checked yet')}</dd><dt>Checked</dt><dd>${h(stampFull(u.checkedAt))}${l && u.error ? ` · failed: ${h(u.error)}` : ''}</dd>` : ''}</dl>
-    <div class="row" style="margin-top:12px">${u.enabled ? `<button class="btn" type="button" id="upd">${ico('refresh')}Check now</button>` : ''}<button class="btn" type="button" id="changelog">${ico('info')}Changelog</button></div></section>`;
+    <div class="row" style="margin-top:12px">${u.enabled && admin ? `<button class="btn" type="button" id="upd">${ico('refresh')}Check now</button>` : ''}<button class="btn" type="button" id="changelog">${ico('info')}Changelog</button></div></section>`;
   // every build's changes, any time (the same window as after an update)
   box.querySelector('#changelog').onclick = () => whatsNew();
   wireUpdateHow(box);
   box.querySelector('#upd')?.addEventListener('click', (e) => act(e.currentTarget, async () => {
     const out = await api('/api/updates/check', { body: {} });
     toast(out.error || (out.updateAvailable ? 'An update is available.' : 'This is the newest version.'), out.error ? 'bad' : 'ok');
-    updates(box);
+    updates(box, { admin });
   }));
 }
 
@@ -383,8 +386,8 @@ async function security(box) {
 }
 
 // ---------- system ----------
-async function sys(box) {
-  const [s, st, admin] = await Promise.all([api('/api/system'), api('/api/stats').catch(() => ({})), isAdmin()]);
+async function sys(box, { admin }) {
+  const [s, st] = await Promise.all([api('/api/system'), api('/api/stats').catch(() => ({}))]);
   system = s;
   const dataVol = (st.filesystems || []).find((f) => !f.vehicle)?.path;
   const caps = s.converter?.capabilities || {};

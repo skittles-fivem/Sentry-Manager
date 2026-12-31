@@ -154,6 +154,7 @@
 
   const state = {
     route: 'overview',
+    admin: null, // true, false, or null while the server has not said (neither: askRole)
     vehicles: [],
     vehicleId: store.get('vehicle', null),
     notes: [],
@@ -182,10 +183,17 @@
   }, true);
   const app = $('app');
   if (store.get('collapsed', false)) app.classList.add('collapsed');
+  function labelSidebarButton() {
+    const collapsed = app.classList.contains('collapsed');
+    $('collapse').setAttribute('aria-expanded', String(!collapsed));
+    $('collapse').setAttribute('aria-label', collapsed ? 'Expand sidebar' : 'Collapse sidebar');
+  }
+  labelSidebarButton();
   $('collapse').addEventListener('click', () => {
     app.classList.toggle('collapsed');
     app.classList.remove('auto-collapsed');
     store.set('collapsed', app.classList.contains('collapsed'));
+    labelSidebarButton();
     setTimeout(() => fitFrames(), 50);
   });
   $('reduce-effects').addEventListener('change', async (e) => {
@@ -841,9 +849,9 @@
     const tone = d < 7 ? 'red' : d < 30 ? 'amber' : '';
     return `${tone ? `<span class="chip ${tone}">${t}</span>` : t} <span class="muted small">at ${size(st.perDay)} a day</span>`;
   }
-  function vehicleTiles(v, at = Date.now(), all = [v], allDays = null) {
+  function vehicleTiles(v, at = Date.now(), all = [v], allDays = null, admin = false) {
     if (!v) {
-      return `<div class="nd-grid nd-vgrid">${ndTile('Vehicles', 'none yet', '<p class="nd-note">Each vehicle has its own footage share (SMB) or folder. Add one in Settings to start.</p><div class="nd-actions"><a class="btn sm solid" href="#/settings">Open settings</a></div>')}</div>`;
+      return `<div class="nd-grid nd-vgrid">${ndTile('Vehicles', 'none yet', admin ? '<p class="nd-note">Each vehicle has its own footage share (SMB) or folder. Add one in Settings to start.</p><div class="nd-actions"><a class="btn sm solid" href="#/settings">Open settings</a></div>' : `<p class="nd-note">${admin === false ? 'Recordings will appear after an administrator adds a vehicle.' : 'Each vehicle has its own footage share (SMB) or folder.'}</p>`)}</div>`;
     }
     const s = v.share || {};
     const inv = v.inventory;
@@ -869,7 +877,7 @@
       ])
       // saved by converting, month by month (web/savingsChart.js fills it)
       + `<div data-savings-chart="${esc(v.id)}" style="margin-top:12px"></div>`
-      + '<div class="nd-actions"><button type="button" class="btn sm" id="refresh-inv">Refresh inventory</button></div>');
+      + (admin ? '<div class="nd-actions"><button type="button" class="btn sm" id="refresh-inv">Refresh inventory</button></div>' : ''));
     const free = ndTile('Free space', `last observed on ${v.name}`, `<div class="nd-big"><b>${fin(s.freeBytes) ? size(s.freeBytes) : '—'}</b><span class="muted small">free</span>${problem}</div>`
       // (no capacity known: an empty meter keeps the tile's height)
       + ndBar(used ?? 0, used > 85, used > 95)
@@ -926,7 +934,7 @@
       sensorsTile(s.sensors, more.sensors, Number(s.cpu?.sockets) || 1, seen), processTile(s.processes, s.encoder, list.length > 0, seen)
     ].join('');
     // (Logs: the last tile of the same section)
-    const alerts = (Array.isArray(s.alerts) ? s.alerts : []).filter((a) => a && a.message).map((a) => `<div class="nd-alert${a.level === 'error' ? ' bad' : ''}"><b>${a.level === 'error' ? 'Problem' : 'Warning'}</b>${esc(unitText(a.message))} · <a href="#/overview/logs">Logs</a></div>`).join('');
+    const alerts = (Array.isArray(s.alerts) ? s.alerts : []).filter((a) => a && a.message).map((a) => `<div class="nd-alert${a.level === 'error' ? ' bad' : ''}"><b>${a.level === 'error' ? 'Problem' : 'Warning'}</b>${esc(unitText(a.message))}${state.admin ? ' · <a href="#/overview/logs">Logs</a>' : ''}</div>`).join('');
     const unlock = (Array.isArray(s.unlock) ? s.unlock : []).filter((u) => u && u.adds);
     const foot = unlock.length
       ? `<p>Shown only when the server provides it. More with one optional line each in <code>docker-compose.yml</code>:</p>
@@ -963,9 +971,9 @@
           ${on ? `<div class="seg nd-range" role="group" aria-label="Graphs over"><button type="button" data-range="15m">15 min</button><button type="button" data-range="24h">24 h</button></div>
           <a class="btn sm" href="/api/stats/export.csv?range=24h" download title="The last 24 hours as a spreadsheet">CSV</a>` : ''}
           <label class="check small"><input type="checkbox" id="nd-toggle" data-kept${on ? ' checked' : ''}> Nerd stats</label></div></div>
-      ${vehicleTiles(current(), Date.now(), state.vehicles, state.footageDays)}
+      ${vehicleTiles(current(), Date.now(), state.vehicles, state.footageDays, state.admin)}
       ${on ? '<div class="nd-body"></div>' : ''}
-      ${logsPart()}</section>`;
+      ${state.admin ? logsPart() : ''}</section>`;
   }
 
   function drawMonitor() {
@@ -1827,6 +1835,29 @@
     }
   }
 
+  // ---------- what this account may change ----------
+  // (web/accountRole.js: asked until the server has answered, and again when the connection is back)
+  const ROLE_PAGES = ['overview', 'encoder', 'policies', 'settings']; // they offer an administrator more
+  let started = false;
+  let adminsOnlyText = () => 'Asking the server what this account may do…';
+  /** Settles with the first answer, or its first failure. */
+  function askRole(tries = 0) {
+    // (a module that could not be fetched is only fetched again under another address)
+    return (tries ? import(`/web/accountRole.js?again=${tries}`) : import('/web/accountRole.js')).then((m) => {
+      ({ adminsOnlyText } = m);
+      return m.watchRole(() => api('/api/auth/me'), roleSaid).asked;
+    }, () => { setTimeout(() => askRole(tries + 1), Math.min(2000 * (tries + 1), 30000)); });
+  }
+  function roleSaid(admin) {
+    state.admin = admin;
+    document.querySelector('.top-checks').hidden = !admin;
+    if (!started || !ROLE_PAGES.includes(state.route)) return; // (the first page is drawn with it)
+    if (occupied() || selecting(page)) held.page = true;
+    else render();
+  }
+  /** What stands in the place of a page that only administrators have. */
+  const adminsOnly = (name, link) => `<section class="card"><p role="status">${esc(adminsOnlyText(state.admin, name))}</p><div class="form-actions" style="justify-content:flex-start">${link}</div></section>`;
+
   // ---------- embedded Studio (Viewer / Encoder) ----------
   const frames = {};
   // The Encoder page's loading skeleton (index.html, the same as the page's
@@ -1939,6 +1970,11 @@
   };
   let vehicleEncoding = null; // the Encoding per vehicle view (vehicleEncoding.js)
   pages.encoder = async () => {
+    if (!state.admin) {
+      for (const frame of Object.values(frames)) hideFrame(frame);
+      page.innerHTML = head('Your archive workspace', 'Encoder') + adminsOnly('The Encoder', '<a class="btn" href="#/viewer">Open Viewer</a>');
+      return;
+    }
     page.innerHTML = '';
     showFrame('encoder');
   };
@@ -1988,7 +2024,7 @@
   function policyEdited() { return state.route === 'policies' && policiesTab === 'retention' && policyTyped; }
   pages.policies = async (sub) => {
     const seq = renderSeq;
-    const { pickSubTab, subTabsHtml } = await import('/web/subTabs.js');
+    const [{ pickSubTab, subTabsHtml }, { makeFormReadOnly }] = await Promise.all([import('/web/subTabs.js'), import('/web/readOnlyForm.js')]);
     if (seq !== renderSeq) return;
     policiesTab = pickSubTab('sentry-policies-tab', POLICY_TABS.map(([k]) => k), sub);
     const bar = subTabsHtml(POLICY_TABS, policiesTab, { href: (k) => `#/policies/${k}`, label: 'Policies sections', cls: 'pills', item: 'pill', on: 'active' });
@@ -2023,6 +2059,10 @@
     import('/web/serverClock.js').then((m) => m.fillServerClock(page, { h24: () => clockPref.h24 })).catch(() => {});
     policyTyped = false;
     const form = $('pol');
+    if (!state.admin) {
+      makeFormReadOnly(form, state.admin);
+      return;
+    }
     form.oninput = form.onchange = () => { policyTyped = true; };
     const read = () => {
       const fd = new FormData(form);
@@ -2601,14 +2641,18 @@
   }
 
   // Settings | Nodes: Nodes is Settings' own page (#/settings/nodes; #/nodes opens it there)
-  const settingsBar = (on) => `<nav class="sentry-subtabs pills" aria-label="Settings pages"><a class="pill${on === 'settings' ? ' active' : ''}" href="#/settings"${on === 'settings' ? ' aria-current="page"' : ''}>Settings</a><a class="pill${on === 'nodes' ? ' active' : ''}" href="#/settings/nodes"${on === 'nodes' ? ' aria-current="page"' : ''}>Nodes</a></nav>`;
+  const settingsBar = (on) => !state.admin ? '' : `<nav class="sentry-subtabs pills" aria-label="Settings pages"><a class="pill${on === 'settings' ? ' active' : ''}" href="#/settings"${on === 'settings' ? ' aria-current="page"' : ''}>Settings</a><a class="pill${on === 'nodes' ? ' active' : ''}" href="#/settings/nodes"${on === 'nodes' ? ' aria-current="page"' : ''}>Nodes</a></nav>`;
   // a link to one section (#/settings/account): brought into sight once, where all of them show
   let settingsGo = '';
   pages.settings = async (sub) => {
-    if (sub === 'nodes' || sub?.startsWith('nodes/')) return pages.nodes();
+    if (sub === 'nodes' || sub?.startsWith('nodes/')) {
+      if (state.admin) return pages.nodes();
+      page.innerHTML = head('Your archive workspace', 'Nodes') + adminsOnly('This page', '<a class="btn" href="#/settings">Open Settings</a>');
+      return;
+    }
     const seq = renderSeq;
-    const editing = sub?.startsWith('vehicle/') ? sub.slice(8) : sub === 'vehicle-new' ? 'new' : null;
-    const [settings, upd, sys, sec, ui, bl, rep, work, mq] = await Promise.all([api('/api/settings'), api('/api/updates'), api('/api/system').catch(() => null), api('/api/security').catch(() => null), api('/api/ui-packs').catch(() => null), import('/web/buildLabel.js'), api('/api/reports').catch(() => null), api('/api/settings/work-limits').catch(() => null), api('/api/mqtt').catch(() => null)]);
+    const editing = state.admin && (sub?.startsWith('vehicle/') ? sub.slice(8) : sub === 'vehicle-new' ? 'new' : null);
+    const [settings, upd, sys, sec, ui, bl, rep, work, mq] = await Promise.all([api('/api/settings'), api('/api/updates'), api('/api/system').catch(() => null), state.admin && api('/api/security').catch(() => null), api('/api/ui-packs').catch(() => null), import('/web/buildLabel.js'), state.admin && api('/api/reports').catch(() => null), state.admin && api('/api/settings/work-limits').catch(() => null), state.admin && api('/api/mqtt').catch(() => null)]);
     if (seq !== renderSeq) return; // the user moved on while this loaded
     state.system = sys || state.system;
     state.power = settings.power || state.power || null;
@@ -2617,12 +2661,12 @@
     const show = editing || !sections.some(([k]) => k === sub) ? 'vehicles' : sub;
     let html = head('Your archive workspace', 'Settings') + settingsBar('settings');
     html += `<nav class="set-tabs" aria-label="Settings sections">${sections.map(([k, label]) => `<button type="button" data-tab="${k}">${label}</button>`).join('')}</nav>`;
-    html += `<div class="card" data-section="vehicles"><div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"><h2>Vehicles</h2><a class="btn" href="#/settings/vehicle-new">${icon('plus')} Add vehicle</a></div>
-      ${state.vehicles.length ? `<table class="table" style="margin-top:14px"><thead><tr><th>Name</th><th>Footage</th><th>Status</th><th></th></tr></thead><tbody>
+    html += `<div class="card" data-section="vehicles"><div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"><h2>Vehicles</h2>${state.admin ? `<a class="btn" href="#/settings/vehicle-new">${icon('plus')} Add vehicle</a>` : ''}</div>
+      ${state.vehicles.length ? `<table class="table" style="margin-top:14px"><thead><tr><th>Name</th><th>Footage</th><th>Status</th>${state.admin ? '<th></th>' : ''}</tr></thead><tbody>
       ${state.vehicles.map((v) => `<tr><td class="words"><b>${esc(v.name)}</b><br><span class="muted small">${esc(v.timezone)}</span></td>
         <td class="small"><span class="mono">${esc(v.source.type === 'smb' ? v.source.share : v.source.path)}</span>${v.security ? `<br><span class="muted">${esc(v.security)}</span>` : ''}</td>
         <td class="small words">${v.share?.healthy ? (v.share.writable === false ? v.share.full ? 'Full: empty the Recycle Bin or free some space' : `Read-only${shareWhy(v.share) ? `<br><span class="muted">${esc(shareWhy(v.share))}</span>` : ''}` : 'Connected') : esc(shareWhy(v.share) || 'Unavailable')}</td>
-        <td class="actions"><a class="btn sm" href="#/settings/vehicle/${esc(v.id)}">Edit</a></td></tr>`).join('')}</tbody></table>` : '<p style="margin-top:12px">No vehicles yet.</p>'}
+        ${state.admin ? `<td class="actions"><a class="btn sm" href="#/settings/vehicle/${esc(v.id)}">Edit</a></td>` : ''}</tr>`).join('')}</tbody></table>` : '<p style="margin-top:12px">No vehicles yet.</p>'}
       ${editing ? vehicleForm(editing === 'new' ? null : state.vehicles.find((v) => v.id === editing)) : ''}</div>`;
 
     // Places: Home, Work (web/placesSettings.js, the same in every interface)
@@ -2649,7 +2693,7 @@
         <dt>Data volume free</dt><dd>${bytes(sys.dataFree)}</dd>
         <dt>Server time zone</dt><dd>${esc(sys.timezone)}</dd></dl></div>`;
     }
-    if (settings.power) html += powerCard(settings.power, sys?.timezone);
+    if (settings.power && state.admin) html += powerCard(settings.power, sys?.timezone);
     // Background work (web/workLimitsSettings.js; admins only)
     if (work) html += '<div class="card" data-section="system"><h2>Background work</h2><div id="work-box" style="margin-top:12px"></div></div>';
     // Home Assistant (web/mqttSettings.js, the same in every interface; admins only)
@@ -2662,9 +2706,9 @@
     bl.wireUpdateHow(page);
     if (settingsGo && settingsGo === show) page.querySelector(`[data-section="${show}"]`)?.scrollIntoView({ block: 'start' });
     settingsGo = '';
-    if (ui) wireInterface(ui);
+    if (ui && state.admin) wireInterface(ui);
     if (sec) wireSecurity(sec);
-    if (settings.power) wirePower(settings.power);
+    if (settings.power && state.admin) wirePower(settings.power);
     if (mq && $('mqtt-box')) {
       const box = $('mqtt-box');
       import('/web/mqttSettings.js').then((m) => {
@@ -2833,13 +2877,14 @@
         <dt>Newest</dt><dd${l ? ' class="mono"' : ''}>${latest}${u.checkedAt ? ` <span class="muted">(checked ${when(u.checkedAt)})</span>` : ''}${l && u.error ? `<br>The last check failed: ${esc(u.error)}` : ''}</dd></dl>
       ${u.updateAvailable ? `<div class="note green">${behind ? `${esc(behind)}.` : 'An update is available.'}</div>` : ''}
       ${bl.comingHtml(u)}
-      <div class="form-actions"><button class="btn" id="upd-changelog" type="button">Changelog</button><button class="btn" id="upd-check" type="button">Check now</button></div></div>`;
+      <div class="form-actions"><button class="btn" id="upd-changelog" type="button">Changelog</button>${state.admin ? '<button class="btn" id="upd-check" type="button">Check now</button>' : ''}</div></div>`;
   }
 
   // Settings > Interface: the built-in interface or a pack of the owner's own
   // (server/uiPacks.js), for everyone, switched without a restart.
   function interfaceCard(ui) {
     const day = (iso) => (iso ? new Date(iso).toLocaleDateString() : '');
+    if (!state.admin) return `<div class="card" data-section="interface"><h2>Interface</h2><p>${ui.original ? 'This browser is using the original interface.' : 'An administrator chooses the interface for everyone.'}</p>${ui.original ? '<p style="margin-top:12px"><a class="btn sm" href="/original?off=1">Show the chosen interface</a></p>' : ''}</div>`;
     return `<div class="card" data-section="interface"><h2>Interface</h2>
       <p class="muted small" style="margin-top:6px">How Sentry Manager looks and works for everyone who signs in. <b>Sentry</b> is the main interface; Daylight, Flux, Horizon and Aurora come with the app, and you can upload packs of your own. (This page is the classic interface, kept as the fallback at /original.)</p>
       ${ui.original ? `<div class="ui-original-note"><p>This browser shows the <b>original</b> interface, as you opened <span class="mono">/original</span>${ui.active ? `; everyone else sees <b>${esc(ui.packs.find((x) => x.id === ui.active)?.name || '')}</b>` : ''}.</p><a class="btn sm" href="/original?off=1">Show the chosen interface</a></div>` : ''}
@@ -3321,6 +3366,7 @@
     // give Studio the room it needs on smaller windows; the sidebar comes back after
     if (embedded && innerWidth < 1200 && !app.classList.contains('collapsed')) app.classList.add('collapsed', 'auto-collapsed');
     if (!embedded && app.classList.contains('auto-collapsed')) app.classList.remove('collapsed', 'auto-collapsed');
+    labelSidebarButton();
     if (!embedded) for (const el of Object.values(frames)) hideFrame(el);
     const focused = focusedControl();
     try {
@@ -3435,11 +3481,13 @@
   }
 
   (async () => {
-    // Started on the Encoder tab: it starts loading now instead of after the
+    // Started on the Encoder tab: it starts loading once this account is known to be an
+    // administrator's (asked first of all, with the settings), instead of after the
     // settings and vehicles (it shows the vehicle picked last time, else the
     // first one, as the shell will).
     const encoderFirst = /^#\/?encoder\/?$/.test(location.hash);
-    if (encoderFirst) render();
+    const role = askRole();
+    if (encoderFirst) role.then(() => { if (!started) render(); });
     try {
       const s = await api('/api/settings');
       state.power = s.power || null;
@@ -3451,6 +3499,8 @@
     } catch {
       // shown by render
     }
+    await role; // (asked at the same time as those)
+    started = true;
     // that frame is the selected vehicle's, so it stays
     if (encoderFirst && frames.encoder && !state.vehicles.some((v) => String(v.id) === frames.encoder.dataset.vehicle)) frames.encoder.dataset.vehicle = String(current()?.id || '');
     if (LOGS_HASH.test(location.hash)) revealUntil = Date.now() + 8000;
