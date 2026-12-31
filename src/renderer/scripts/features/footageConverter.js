@@ -2242,8 +2242,28 @@ function createFootageConverterController(options = {}) {
         autoDraft = dirty ? { source: currentSource(), sourceChanged: sourceChanged || !!autoDraft?.sourceChanged } : null;
         setHidden(elements.autoSave, !dirty);
         setHidden(elements.autoDiscard, !dirty);
-        if (dirty && elements.autoStatus) elements.autoStatus.textContent = message('autoUnsaved', 'Unsaved changes: Save schedule to apply them');
-        else renderAutoStatus();
+        renderAutoStatus();
+    }
+
+    // Discard: the saved schedule as last read is back on screen at once, before the buttons go,
+    // and is read again after. One that was never read cannot be shown: then the edits and the
+    // buttons stay, and the reason is said.
+    async function discardAutoChanges() {
+        const draft = autoDraft;
+        if (!draft) return;
+        const known = Boolean(autoState?.settings);
+        if (known) {
+            setAutoDirty(false);
+            renderAuto();
+        }
+        const error = await refreshAuto();
+        if (known || draft !== autoDraft) return;
+        if (!autoState?.settings) {
+            notify(describeError(error), { type: 'error' });
+            return;
+        }
+        setAutoDirty(false);
+        renderAuto();
     }
 
     async function saveAutoChanges() {
@@ -2251,10 +2271,20 @@ function createFootageConverterController(options = {}) {
         if (!draft || draft.source !== currentSource()) { renderAuto(); return; }
         const settings = autoState?.settings;
         const windowOn = elements.autoWindowEnabled?.checked === true || elements.autoOffPeak?.checked === true;
-        if (elements.autoEnabled?.checked && settings?.window && !windowOn
+        // (the hours are every vehicle's: what counts is whether any still converts after this)
+        const converts = (draft.sourceChanged && elements.autoEnabled?.checked === true)
+            || autoConfigs().some((config) => !draft.sourceChanged || config.sourceRoot !== draft.source);
+        if (converts && settings?.window && !windowOn
             && !confirmAction(message('autoAnyHourConfirm', 'Convert at any hour of the day? Without a time window, conversion can run around the clock.'))) return;
         // (a save that fails keeps the draft and its Save and Discard)
-        if (!(await saveAuto({ scheduleOnly: !draft.sourceChanged }))) return;
+        for (const button of [elements.autoSave, elements.autoDiscard]) setDisabled(button, true);
+        let saved = false;
+        try {
+            saved = await saveAuto({ scheduleOnly: !draft.sourceChanged });
+        } finally {
+            for (const button of [elements.autoSave, elements.autoDiscard]) setDisabled(button, false);
+        }
+        if (!saved) return;
         // A different car or another edit can have its own draft by the time Save returns.
         if (draft === autoDraft) setAutoDirty(false);
         renderAuto();
@@ -2317,6 +2347,11 @@ function createFootageConverterController(options = {}) {
     function renderAutoStatus() {
         const settings = autoState?.settings;
         const status = autoState?.status || {};
+        // (a job's updates come every few seconds: they must not hide that something is not saved)
+        if (autoDraft) {
+            setText(elements.autoStatus, message('autoUnsaved', 'Unsaved changes: Save schedule to apply them'));
+            return;
+        }
         if (!settings) return;
         let text;
         const source = currentSource();
@@ -2429,13 +2464,17 @@ function createFootageConverterController(options = {}) {
         else render();
     }
 
+    /** Reads the automatic conversion again; answers the error when it could not. */
     async function refreshAuto() {
-        if (typeof api.getConverterAuto !== 'function') return;
+        if (typeof api.getConverterAuto !== 'function') return undefined;
         try {
             autoState = unwrap(await api.getConverterAuto());
             if (pauseWords?.fresh(snapshot, autoState)) renderPausedLine();
             renderAuto();
-        } catch (_) { /* automatic conversion unavailable */ }
+            return undefined;
+        } catch (error) {
+            return error; // (automatic conversion unavailable: the page goes on without it)
+        }
     }
 
     function hourValue(control, fallback) {
@@ -2629,7 +2668,7 @@ function createFootageConverterController(options = {}) {
             // job itself (the cancel may still be finishing on the server).
             if (typeof api.discardConverterJob !== 'function' || !cancelFailureOffersDiscard(error?.code)) {
                 notify(describeError(error), { type: 'error' });
-                if (error?.code === 'NETWORK_ERROR' && typeof api.getCurrentConverterJob === 'function') {
+                if (['NETWORK_ERROR', 'HTTP_ERROR'].includes(error?.code) && typeof api.getCurrentConverterJob === 'function') {
                     try {
                         const current = unwrap(await api.getCurrentConverterJob());
                         if (current) applySnapshot(current, current.revision);
@@ -2768,7 +2807,7 @@ function createFootageConverterController(options = {}) {
             control?.addEventListener?.('change', () => setAutoDirty(true, control === elements.autoEnabled));
         }
         elements.autoSave?.addEventListener?.('click', () => saveAutoChanges());
-        elements.autoDiscard?.addEventListener?.('click', () => { setAutoDirty(false); refreshAuto(); });
+        elements.autoDiscard?.addEventListener?.('click', () => discardAutoChanges());
         elements.autoCheckNow?.addEventListener?.('click', () => checkAutoNow());
         // another vehicle chosen: its own automatic setting
         // (also when the vehicles' names arrive: the Start note names the running one)

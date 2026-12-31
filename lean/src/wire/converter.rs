@@ -1202,8 +1202,10 @@ pub fn invoke(srv: &Arc<Server>, c: &mut CoreCtx) -> Result<Reply, HttpError> {
     let client = c.headers.get("x-client-id").and_then(|v| v.to_str().ok()).map(String::from);
     let out = conv.bridge.invoke(&name, c.body.take(), client.as_deref());
     // every action a person takes (not the pages' status reads) and how it ended, for Health > Logs
-    if !is_status_read(&name) {
-        let result = if out["ok"] == true { "done" } else { out["error"]["code"].as_str().unwrap_or("failed") };
+    // (a name that is no action is the caller's own text: not written)
+    let failed = out["error"]["code"].as_str();
+    if !is_status_read(&name) && failed != Some("UNKNOWN_CHANNEL") {
+        let result = if out["ok"] == true { "done" } else { failed.unwrap_or("failed") };
         srv.state.logger.scope("converter").info(format!("Encoder action {name}: {result}"));
     }
     Ok(Reply::json(out))
@@ -1211,7 +1213,7 @@ pub fn invoke(srv: &Arc<Server>, c: &mut CoreCtx) -> Result<Reply, HttpError> {
 
 /// The calls the Encoder and Activity pages repeat on their own to show the current state.
 fn is_status_read(name: &str) -> bool {
-    name.starts_with("get") || name.starts_with("preview") || name.ends_with("Progress") || name == "checkFolders" || name == "devices"
+    name.starts_with("get") || name.ends_with("Progress") || name == "devices"
 }
 
 struct Stream {
