@@ -2,7 +2,9 @@
   "about": "What changed in each published build of Sentry Manager, newest first. CHANGELOG.md is made from this file (node tools/changelog/changelog.js write), the app's What's new reads it, and each GitHub Release takes its notes from it. The waiting entry is \"build\": \"next\": the Image workflow gives it its run number when it publishes from main. Types: new, improved, fixed, security. docs/updates.md says how to add an entry.",
   "builds": [
     {
-      "build": "next",
+      "build": 198,
+      "date": "2026-12-31",
+      "commit": "3397a9997ee8f98c3831edd8f18fac7e3792ffda",
       "title": "Clips no longer fail with \"staging busy\"",
       "changes": [
         { "type": "fixed", "text": "Clips no longer fail with \"staging busy\". With several nodes a job has more than 64 clips on the go, counting those sent ahead to the nodes, and every clip over 64 failed at once, though nothing was wrong with it. Automatic conversion tries clips it had given up on again." },
