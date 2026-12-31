@@ -458,6 +458,15 @@ fetched again before its encode is given up. A clip of which nothing arrives for
 15 seconds does not count against the other nodes, and the clips on their way to
 or from a node that is found to be gone are ended at once.
 
+Two things of this server set how many clips of a large fleet can be in hand at
+once. The disk its temp folder is on: each clip has its room there from before
+it is read until it is saved, a clip that does not fit waits for the others, and
+256 MB always stay free for the database and the job file on the same disk. And
+its processor and memory: everything a node sends back is checked here, a few
+clips at a time (half as many as there are processor threads, at least two, and
+fewer with little memory). Clips encoded on this server itself are not held back
+by this.
+
 Security:
 
 - **Nodes never touch your footage.** They get one clip at a time and send

@@ -1361,24 +1361,21 @@ impl Service {
 
     // ---- one clip
 
-    fn source_mode(&self, rt: &Runtime, item: &Item_) -> SResult<String> {
+    /// How the original is read ("staging": copied here first, else where it is), with the clip's
+    /// room on the temp disk. None: the clips in hand have it all, and one of them has to end first.
+    fn source_mode(&self, rt: &Runtime, item: &Item_) -> SResult<Option<(&'static str, room::Hold)>> {
         let m = rt.manifest();
-        let mut mode = m.config()["networkMode"].as_str().unwrap_or("direct").to_string();
-        let free = || staging::statvfs_free(self.0.o.staging.temp_root()).map_err(|_| ());
-        let mut space = None;
-        if mode == "auto" {
-            let c = staging::classify_path(&item.s("sourcePath")).map_err(Fail::from)?;
-            let sp = staging::check_staging_space(item.n("sourceBytes"), Some(item.n("sourceBytes")), None, free()).map_err(Fail::from)?;
-            mode = staging::choose_staging_mode("auto", &c, Some(&sp)).map_err(Fail::from)?.0.to_string();
-            space = Some(sp);
-        }
-        if mode == "staging" && space.is_none() {
-            let sp = staging::check_staging_space(item.n("sourceBytes"), Some(item.n("sourceBytes")), None, free()).map_err(Fail::from)?;
-            if !sp.sufficient {
-                return Err(service_error("INSUFFICIENT_STAGING_SPACE"));
+        let mode = m.config()["networkMode"].as_str().unwrap_or("direct").to_string();
+        let network = if mode == "auto" { staging::classify_path(&item.s("sourcePath")).map_err(Fail::from)? } else { staging::Classification { kind: "network", reason: "not-asked" } };
+        let saves = rt.lock().saves.is(&item.s("id"));
+        let free = (self.0.o.temp_free)(self.0.o.staging.temp_root()).map_err(|_| ());
+        Ok(match self.0.space.take(item.n("sourceBytes"), &mode, &network, saves, free)? {
+            room::Fits::Yes(how, hold) => Some((how, hold)),
+            room::Fits::Later => {
+                super::super::say::warn_each("temp-full", format!("[CONVERTER] The disk of the converter's temp folder has room for no more clips at once ({} MB free): the next ones wait until one is done", free.unwrap_or(0) >> 20));
+                None
             }
-        }
-        Ok(mode)
+        })
     }
 
     /// videoSource: (source to read, its staged ownership, the original's fingerprint)
@@ -1576,7 +1573,7 @@ impl Service {
         }
         let source_path = item.s("sourcePath");
         let t = mark();
-        let (place, ready) = self.take_place(rt, lane)?;
+        let (mut place, mut ready) = self.take_place(rt, &id, lane, false)?;
         t.add("clip 1 wait for a place to prepare");
         let placed = mark();
         self.note_waiting(rt);
@@ -1642,15 +1639,25 @@ impl Service {
                 }
             }
         }
-        let mode = self.source_mode(rt, &item)?;
+        let (mode, hold) = loop {
+            if let Some(found) = self.source_mode(rt, &item)? {
+                break found;
+            }
+            // (nothing is held while it waits: what the others need to end may be just that)
+            self.0.feed.no_room();
+            drop(place);
+            drop(ready);
+            (place, ready) = self.take_place(rt, &id, lane, true)?;
+        };
         let step = if mode == "staging" { JobState::Staging } else { JobState::Waiting };
         self.item_patch(rt, &id, vec![("state", Some(ItemState::Processing.into())), ("eligibleVideo", Some(json!(true)))], vec![("state", step.into()), ("activeItemId", json!(id))])?;
         let (source, staged_own, expected) = {
             let t = mark();
             let _read = self.take_read_slot(rt)?;
             t.add("clip 2a wait for a read slot");
-            self.video_source(rt, &item, &mode).map_err(|e| self.or_source_lost(rt, e, &source_path))?
+            self.video_source(rt, &item, mode).map_err(|e| self.or_source_lost(rt, e, &source_path))?
         };
+        hold.copied();
         // (saved once the next clip may be read)
         if let Some(a) = expected.as_ref().filter(|_| mode != "staging") {
             self.item_patch(rt, &id, vec![("expectedSource", Some(authority_value(a)))], vec![])?;
@@ -1661,7 +1668,7 @@ impl Service {
         let taken = item.n("sourceBytes");
         let r = match expected.as_ref().filter(|a| a.size != taken) {
             Some(a) => Err(Fail { detail: Some(format!("source-size: {} bytes read != size {taken} (stat): still being copied", a.size)), ..Fail::code("SOURCE_CHANGED") }),
-            None => self.convert(rt, &item, &source, staged_own.as_ref(), expected.as_ref(), &inspected, &mut timing, lane, ready),
+            None => self.convert(rt, &item, &source, staged_own.as_ref(), expected.as_ref(), &inspected, &mut timing, lane, ready, &hold),
         };
         if let Err(e) = r {
             // (one left as it is only now, its encode done: with everything made for it)
@@ -1707,12 +1714,14 @@ impl Service {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn convert(&self, rt: &Arc<Runtime>, item: &Item_, source: &str, staged_own: Option<&Own>, expected: Option<&SourceAuthority>, inspected: &tools::Inspected, timing: &mut Timing, lane: Option<&lanes::Lane>, ready: feed::Ready) -> SResult<()> {
+    fn convert(&self, rt: &Arc<Runtime>, item: &Item_, source: &str, staged_own: Option<&Own>, expected: Option<&SourceAuthority>, inspected: &tools::Inspected, timing: &mut Timing, lane: Option<&lanes::Lane>, ready: feed::Ready, hold: &room::Hold) -> SResult<()> {
         let mut ready = Some(ready);
         let id = item.s("id");
         let signal = rt.signal();
         let m = rt.manifest();
-        let config = m.config().clone();
+        let config = m.config.clone();
+        let config = config.value();
+        drop(m);
         // (told apart here: what is made of the original later can be broken too, with the same codes)
         let timeline = self.0.o.tools.read_timeline(source, &signal).map_err(Fail::from).map_err(|e| {
             let left = if config["outputMode"] == "replace" { self.beyond_repair(&e, &item.s("sourcePath")) } else { None };
@@ -1820,7 +1829,8 @@ impl Service {
             selected = self.local_encoder(&codec, cpu_only)?;
         }
         let mut used_cpu_fallback = !selected.hardware;
-        let mut check: Option<CheckSlot> = None;
+        let mut check: Option<(Option<CheckSlot>, room::Check)> = None;
+        let mut timeline = super::super::timeline::Kept::Whole(timeline);
         let zero_copy = hold_frames == 0 && drop_frames.is_empty();
         let mut tiers = if seen { vec![] } else { self.encode_decode_tiers(&selected, zero_copy) };
         let mut failed_tiers: Vec<String> = vec![];
@@ -1872,12 +1882,18 @@ impl Service {
             let node_why = std::cell::RefCell::new(None);
             let node_encoder = std::cell::RefCell::new(None);
             let node_cpu_too = selected.remote && rt.lock().own_lanes_off();
+            hold.encodes();
+            // (it can wait at the node for long, as one of thousands)
+            if selected.remote {
+                timeline = timeline.packed();
+            }
             let encoded = self.run_child(rt, &id, &EncodeRequest { source, target: &reserved.path, codec: &codec, encoder: &selected, bitrate, quality: quality.as_deref(), duration_us, hold_frames, drop_frames: &drop_frames, smallest, keep_order, decode: used_tier.as_ref().map(|t| t.1.as_slice()), lane_id: lane.map(|l| l.id.as_str()), ticket: ticket.as_ref(), node_why: &node_why, node_cpu_too, node_encoder: &node_encoder });
             // (its lane has a clip fewer ready)
             drop(ready.take());
             let running_at_end = ticket.as_ref().map_or(0.0, |t| t.running_now());
             drop(ticket);
             drop(fallback);
+            hold.encoded();
             timing.mark("encode");
             if let Err(code) = encoded {
                 let settle = if code == "cancelled" { timeout_flag() } else { rt.signal() };
@@ -2003,8 +2019,17 @@ impl Service {
             let mut adopted_own = Own::from_typed(&adopted.owned_paths, &adopted.owned_artifacts);
             latest = Some(adopted_own.clone());
             Self::compose_into(rt, &id, &adopted_own);
+            // (a clip of a node is this server's work from here on: only as many at once as it is
+            // good for, whichever nodes they are from)
+            let node_id = selected.device.as_ref().map(|d| d.id.clone()).unwrap_or_default();
+            let trusted = selected.remote && self.0.o.remote_nodes.as_ref().is_some_and(|n| n.trusted(&node_id));
+            if selected.remote {
+                check = Some(self.take_check_slot(rt, lane, !trusted)?);
+                timing.mark("checkWait");
+            }
             self.item_patch(rt, &id, vec![], vec![("state", JobState::WritingTelemetry.into()), ("activeItemId", json!(id))])?;
-            if let Err(e) = self.0.o.tools.write_telemetry(&codec, &reserved.path, &timeline, &signal) {
+            let known = timeline.open();
+            if let Err(e) = self.0.o.tools.write_telemetry(&codec, &reserved.path, &known, &signal) {
                 let mut op = self.op(rt, &id, &signal, &persist);
                 op.owned_paths = adopted_own.paths_typed();
                 op.owned_artifacts = adopted_own.arts_typed();
@@ -2026,13 +2051,7 @@ impl Service {
             self.item_patch(rt, &id, vec![], vec![("state", JobState::Verifying.into()), ("activeItemId", json!(id))])?;
             // Encoded on another server: its pictures must match the original's
             // before anything else is checked or saved (unless the node is trusted)
-            let node_id = selected.device.as_ref().map(|d| d.id.clone()).unwrap_or_default();
-            let trusted = selected.remote && self.0.o.remote_nodes.as_ref().is_some_and(|n| n.trusted(&node_id));
             if selected.remote && !trusted {
-                if check.is_none() {
-                    check = Some(self.take_check_slot(rt, lane)?);
-                }
-                timing.mark("checkWait");
                 let same = match &self.0.o.compare_picture {
                     Some(f) => f(source, &adopted.path, &signal, Some(inspected.duration_seconds)),
                     None => json!({ "ok": false, "reason": "no-picture-check" }),
@@ -2101,7 +2120,7 @@ impl Service {
                 candidate: &adopted.path,
                 codec: &codec,
                 profile_id: &profile_id,
-                timeline: &timeline,
+                timeline: &known,
                 source_duration_us: duration_us.map(|d| d as f64),
                 verify_mode,
                 keep_off_target: config.get("keepOffTarget") == Some(&json!(true)),
@@ -2111,6 +2130,7 @@ impl Service {
                 on_decode_accel_fallback: Some(Arc::new(move || me.note_verify_fallback(&verified_key))),
             });
             timing.mark("verify");
+            drop(known);
             drop(check.take());
             let details = verdict.details.clone();
             if verdict.ok && details.get("larger") == Some(&json!(true)) {
@@ -2191,7 +2211,9 @@ impl Service {
                 return Err(Fail { code: Some(verdict.reason.unwrap_or("VERIFICATION_FAILED").into()), retryable: verdict.retryable, detail, ..Default::default() });
             }
             let Some(artifact) = verdict.publication_artifact.clone() else { return Err(service_error("INVALID_PUBLICATION_ARTIFACT")) };
-            let destination = output_path(&config, &item.v);
+            let destination = output_path(config, &item.v);
+            // (it can wait in line to be saved for long)
+            drop(timeline);
             return self.save_split(rt, item, &artifact, &destination, timing, expected, &codec, &verdict, &selected, attempts);
         }
         self.cleanup_ownership(rt, &id, latest.as_ref(), None, false);
@@ -2991,8 +3013,17 @@ impl Service {
         result
     }
 
-    /// takeCheckSlot(runtime, lane, signal): per node, its own number plus NODE_CHECK_EXTRA
-    fn take_check_slot(&self, rt: &Arc<Runtime>, lane: Option<&super::lanes::Lane>) -> SResult<CheckSlot> {
+    /// takeCheckSlot(runtime, lane, signal): this server's own limit over all nodes (room.rs), and
+    /// inside it, where the pictures are compared, one per node. In this order: whoever has a place
+    /// in the first waits for no other.
+    fn take_check_slot(&self, rt: &Arc<Runtime>, lane: Option<&super::lanes::Lane>, pictures: bool) -> SResult<(Option<CheckSlot>, room::Check)> {
+        let of_node = pictures.then(|| self.take_node_check_slot(rt, lane)).transpose()?;
+        let place = self.0.checks.take(pictures, &*self.0.o.read_host, &|| if rt.aborted() || rt.lock().stopped() { Err(service_error("CANCELLED")) } else { Ok(()) })?;
+        Ok((of_node, place))
+    }
+
+    /// Per node, its own number plus NODE_CHECK_EXTRA
+    fn take_node_check_slot(&self, rt: &Arc<Runtime>, lane: Option<&super::lanes::Lane>) -> SResult<CheckSlot> {
         let lane_id = lane.map(|l| l.id.clone()).unwrap_or_else(|| "node".into());
         let key = contracts::node_key_of(&lane_id).map(str::to_string).unwrap_or(lane_id);
         let mut s = rt.lock();

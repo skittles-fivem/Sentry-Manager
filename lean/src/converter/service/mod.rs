@@ -15,6 +15,7 @@ mod encode;
 pub mod feed;
 pub mod lanes;
 mod recover;
+pub mod room;
 pub mod tools;
 pub mod turns;
 mod work;
@@ -586,6 +587,8 @@ pub struct Options {
     pub oom_kills: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
     /// the memory and CPUs CPU encodes are planned with (cpu_gate::read_host; tests: a fake)
     pub read_host: Arc<dyn Fn() -> cpu_gate::Host + Send + Sync>,
+    /// the free bytes of the temp disk (tests: a fake)
+    pub temp_free: Arc<dyn Fn(&Path) -> std::io::Result<u64> + Send + Sync>,
     /// tests: called when a finished job's runtime is about to leave the map (forget_finished)
     #[cfg(test)]
     pub before_forget: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -624,6 +627,7 @@ impl Options {
             originals_bin: None,
             oom_kills: Arc::new(cpu_gate::oom_kills),
             read_host: Arc::new(cpu_gate::read_host),
+            temp_free: Arc::new(staging::statvfs_free),
             #[cfg(test)]
             before_forget: None,
         }
@@ -1008,6 +1012,9 @@ pub struct Inner {
     pub reads: Arc<(Mutex<usize>, Condvar)>,
     /// the line of the clips to prepare, over every job
     pub feed: Arc<feed::Feed>,
+    /// the temp disk's room promised to the clips in hand, and the checks of the nodes' encodes, over every job
+    pub space: Arc<room::Space>,
+    pub checks: Arc<room::Checks>,
     /// clips a node gave back, encoded here at once (NODE_FALLBACK_AT_ONCE, every job)
     pub fallbacks: Arc<(Mutex<usize>, Condvar)>,
     /// decode tiers that failed while a slower one worked, per GPU and encoder (encodeDecodeBroken)
@@ -1044,6 +1051,7 @@ pub fn service_error(code: &str) -> Fail {
 
 impl Service {
     pub fn new(o: Options) -> Service {
+        let feed: Arc<feed::Feed> = Default::default();
         Service(Arc::new(Inner {
             o,
             jobs: Mutex::new(HashMap::new()),
@@ -1053,7 +1061,9 @@ impl Service {
             command: Mutex::new(()),
             owner_seq: AtomicU64::new(1),
             reads: Arc::new((Mutex::new(0), Condvar::new())),
-            feed: Default::default(),
+            space: room::Space::new(feed.clone()),
+            feed,
+            checks: Default::default(),
             fallbacks: Arc::new((Mutex::new(0), Condvar::new())),
             decode_broken: Default::default(),
             verify_fallbacks: Mutex::new(HashMap::new()),
@@ -2079,6 +2089,7 @@ impl Service {
 
     pub fn terminate_children(&self, rt: &Runtime) {
         self.0.feed.look_again();
+        self.0.checks.look_again();
         // (those that wait to read an original, or to encode what a node gave back)
         self.0.reads.1.notify_all();
         self.0.fallbacks.1.notify_all();

@@ -280,11 +280,14 @@ pub struct HarnessOptions {
     /// how long each header read of the search takes
     pub header_takes: Duration,
     pub hooks: Option<Arc<dyn super::super::jobstore::StoreHooks>>,
+    /// the server's CPUs and memory, and the free bytes of its temp disk (None: enough of each)
+    pub host: Option<super::cpu_gate::Host>,
+    pub temp_free: Option<u64>,
 }
 
 impl Default for HarnessOptions {
     fn default() -> Self {
-        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, untested: None, away: Default::default(), free_space: None, clip_limit: None, known_codecs: None, header_takes: Duration::ZERO, footage_list: None, protection: None, outcome: None, broken_encodes: false, hooks: None }
+        HarnessOptions { clips: 6, devices: vec![arc(), uhd(), cpu()], works: desktop_works(), hold: true, default_device: None, verify_ok: false, nodes: None, compare: None, hold_discovered: None, timeline: None, nodes_away: None, nodes_removed: None, untested: None, away: Default::default(), free_space: None, clip_limit: None, known_codecs: None, header_takes: Duration::ZERO, footage_list: None, protection: None, outcome: None, broken_encodes: false, hooks: None, host: None, temp_free: None }
     }
 }
 
@@ -341,6 +344,7 @@ impl Harness {
             ro.replacement_free_space = Some(Box::new(move |_| Ok(free)));
         }
         let (away, removed, untested, clip_limit, gone) = (o.nodes_away.clone(), o.nodes_removed.clone(), o.untested.clone(), o.clip_limit, o.away.clone());
+        let (host, temp_free) = (o.host.clone(), o.temp_free);
         ro.tune = Some(Box::new(move |so| {
             if let Some(n) = nodes {
                 let n2 = n.clone();
@@ -372,7 +376,11 @@ impl Harness {
             so.encode_stall_ms = 60_000;
             so.node_test_wait_ms = 1_500;
             // (the lanes run as many CPU encodes at once as set, on any machine)
-            so.read_host = Arc::new(super::cpu_gate::roomy_host);
+            let host = host.unwrap_or_else(super::cpu_gate::roomy_host);
+            so.read_host = Arc::new(move || host.clone());
+            if let Some(free) = temp_free {
+                so.temp_free = Arc::new(move |_| Ok(free));
+            }
         }));
         let conv = Converter::open(ro).unwrap();
         let _ = tools2.registry.set(conv.registry.clone());

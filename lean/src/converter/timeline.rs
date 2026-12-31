@@ -57,6 +57,91 @@ pub struct MappedSample {
     pub sei_nals: Vec<SeiRecord>,
 }
 
+/// A timeline kept while its clip is encoded somewhere else. As it is used it is about 1.5 MB for a
+/// minute of footage (each record twice, with its fingerprint as text), and thousands of clips can wait
+/// at the nodes of one job: packed, each record is there once, and its fingerprint is worked out again
+/// from the same bytes. What `open` gives is the timeline that was packed, field for field.
+#[derive(Debug, Clone)]
+pub enum Kept {
+    Whole(Timeline),
+    Packed(Box<Packed>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Packed {
+    /// without its samples and events
+    rest: Timeline,
+    /// each sample's time and duration
+    times: Box<[(i64, i64)]>,
+    /// the records one after the other, and the sample and length of each
+    nals: Box<[u8]>,
+    of: Box<[(u32, u32)]>,
+}
+
+impl Kept {
+    pub fn packed(self) -> Kept {
+        match self {
+            Kept::Whole(t) => match Packed::of(&t) {
+                Some(p) => Kept::Packed(Box::new(p)),
+                None => Kept::Whole(t),
+            },
+            packed => packed,
+        }
+    }
+
+    pub fn open(&self) -> std::borrow::Cow<'_, Timeline> {
+        match self {
+            Kept::Whole(t) => std::borrow::Cow::Borrowed(t),
+            Kept::Packed(p) => std::borrow::Cow::Owned(p.open()),
+        }
+    }
+}
+
+impl Packed {
+    /// None: a timeline that would not be the same again (one `extract` does not make).
+    fn of(t: &Timeline) -> Option<Packed> {
+        let records = || t.samples.iter().flat_map(|s| s.sei_nals.iter().map(move |r| (s, r)));
+        let size: usize = records().map(|(_, r)| r.nal.len()).sum();
+        let plain = t.samples.len() <= u32::MAX as usize
+            && size <= u32::MAX as usize
+            && t.samples.iter().enumerate().all(|(i, s)| s.sample_index == i && s.has_telemetry != s.sei_nals.is_empty())
+            && t.events.len() == records().count()
+            && t.events.iter().zip(records()).all(|(e, (s, r))| e.source_sample_index == s.sample_index && e.source_pts_us == s.pts_us && e.nal == r.nal && e.fingerprint == r.fingerprint)
+            && records().all(|(_, r)| timeline_tesla_payload(&r.nal).is_some_and(|p| fingerprint(&p) == r.fingerprint));
+        if !plain {
+            return None;
+        }
+        let mut nals = Vec::with_capacity(size);
+        let of = records().map(|(s, r)| {
+            nals.extend_from_slice(&r.nal);
+            (s.sample_index as u32, r.nal.len() as u32)
+        }).collect();
+        let rest = Timeline { timescale: t.timescale, length_size: t.length_size, samples: vec![], events: vec![], lead_in: t.lead_in.clone(), undecodable: t.undecodable.clone(), other_tracks: t.other_tracks };
+        Some(Packed { rest, times: t.samples.iter().map(|s| (s.pts_us, s.duration_us)).collect(), nals: nals.into(), of })
+    }
+
+    fn open(&self) -> Timeline {
+        let mut samples: Vec<TimelineSample> = self.times.iter().enumerate().map(|(i, &(pts_us, duration_us))| TimelineSample { sample_index: i, pts_us, duration_us, has_telemetry: false, sei_nals: vec![] }).collect();
+        let mut events = Vec::with_capacity(self.of.len());
+        let mut at = 0;
+        for &(i, len) in &self.of {
+            let nal = self.nals[at..at + len as usize].to_vec();
+            at += len as usize;
+            let fingerprint = timeline_tesla_payload(&nal).map(|p| fingerprint(&p)).unwrap_or_default();
+            let s = &mut samples[i as usize];
+            s.has_telemetry = true;
+            events.push(Event { source_sample_index: i as usize, source_pts_us: s.pts_us, nal: nal.clone(), fingerprint: fingerprint.clone() });
+            s.sei_nals.push(SeiRecord { nal, fingerprint });
+        }
+        Timeline { samples, events, ..self.rest.clone() }
+    }
+
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<Packed>() + self.times.len() * 16 + self.nals.len() + self.of.len() * 8
+    }
+}
+
 /// parseH264Nals with the length-prefixed format
 pub fn parse_length_prefixed(buf: &[u8], ls: usize) -> CResult<Vec<&[u8]>> {
     if ![1, 2, 4].contains(&ls) {
@@ -488,6 +573,47 @@ mod tests {
             other_tracks: false,
         }
     }
+    #[test]
+    fn a_packed_timeline_is_the_same_again_and_much_smaller() {
+        use super::super::tesla_sei::build_sei;
+        let sei = |n: u32| {
+            let payload: Vec<u8> = (0..140u32).map(|k| (n.wrapping_mul(2_654_435_761).rotate_left(k % 32) >> 7) as u8).collect();
+            let nal = build_sei(&payload);
+            SeiRecord { fingerprint: fingerprint(&timeline_tesla_payload(&nal).unwrap()), nal }
+        };
+        // a minute of front camera: a record with each picture, two or none with some
+        let made = |n: i64| timeline((0..n).map(|i| {
+            let k = i as u32;
+            (i * 27_777, if i == n - 1 { 0 } else { 27_777 }, match i % 50 { 7 => vec![], 9 => vec![sei(k), sei(k + 9999)], _ => vec![sei(k)] })
+        }).collect());
+        let same = |a: &Timeline, b: &Timeline| assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        let mut t = made(2160);
+        t.undecodable.zero_length = vec![4];
+        t.undecodable.samples = vec![4, 5];
+        t.other_tracks = true;
+        let whole: usize = t.samples.iter().map(|s| 64 + s.sei_nals.iter().map(|r| 2 * (48 + r.nal.len() + 64 + 32) + 16).sum::<usize>()).sum();
+        let kept = Kept::Whole(t.clone()).packed().packed();
+        same(&kept.open(), &t);
+        let Kept::Packed(p) = &kept else { panic!("it is packed") };
+        println!("a timeline of 2160 pictures: about {} KB, packed {} KB", whole / 1024, p.bytes() / 1024);
+        assert!(p.bytes() * 3 < whole, "{} of {whole}", p.bytes());
+        for t in [made(0), made(1)] {
+            same(&Kept::Whole(t.clone()).packed().open(), &t);
+        }
+        // one that would not come back as it was stays as it is
+        let mut odd = [made(20), made(20), made(20), made(20)];
+        odd[0].events.pop();
+        odd[1].samples[3].has_telemetry = false;
+        odd[2].samples[5].sample_index = 6;
+        odd[3].samples[5].sei_nals[0].fingerprint = "f".repeat(64);
+        odd[3].events[5].fingerprint = "f".repeat(64);
+        for t in odd {
+            let kept = Kept::Whole(t.clone()).packed();
+            assert!(matches!(kept, Kept::Whole(_)));
+            same(&kept.open(), &t);
+        }
+    }
+
     #[test]
     fn a_track_beside_the_video_is_seen() {
         let dir = super::super::testutil::tempdir().unwrap();

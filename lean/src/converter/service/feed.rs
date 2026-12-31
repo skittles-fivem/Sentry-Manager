@@ -34,6 +34,8 @@ struct Line {
     busy: usize,
     tickets: u64,
     lanes: HashMap<Key, LaneLine>,
+    /// a clip found no room on the temp disk: no other tries before then, or before room comes free
+    full: Option<Instant>,
 }
 
 impl Line {
@@ -42,6 +44,10 @@ impl Line {
     /// is chosen here, once for each place, among the lanes alone: with thousands of clips in line
     /// each of them looking for itself took all the time there was.
     fn give(&mut self) {
+        if self.full.is_some_and(|until| Instant::now() < until) {
+            return;
+        }
+        self.full = None;
         while self.busy < CLIPS_PREPARED_AT_ONCE {
             // (a/b < c/d as a*d < c*b)
             let next = self.lanes.values_mut().filter(|l| !l.waiting.is_empty()).min_by(|x, y| {
@@ -114,15 +120,42 @@ impl Feed {
         }
     }
 
+    /// A place whether one is free or not.
+    fn take_now(self: &Arc<Feed>, key: Key) -> (Place, Ready) {
+        let mut l = self.lock();
+        l.busy += 1;
+        l.lanes.entry(key.clone()).or_default().ready += 1;
+        drop(l);
+        (Place(self.clone()), Ready(self.clone(), key))
+    }
+
+    /// A clip that had a place found no room on the temp disk: it goes back in line (`again`), and
+    /// those in line are given places once a clip gives its room back.
+    pub fn no_room(&self) {
+        self.lock().full = Some(Instant::now() + LOOK_EVERY);
+    }
+
+    pub fn room_again(&self) {
+        let mut l = self.lock();
+        if l.full.take().is_some() {
+            l.give();
+        }
+    }
+
     /// Waits for a place for a clip of lane `key`. `look`: the lane's number at once now, or why
-    /// it waits no longer.
-    fn take(self: &Arc<Feed>, key: Key, mut look: impl FnMut() -> SResult<usize>) -> SResult<(Place, Ready)> {
+    /// it waits no longer. `again`: it had one before, and is its lane's next.
+    fn take(self: &Arc<Feed>, key: Key, again: bool, mut look: impl FnMut() -> SResult<usize>) -> SResult<(Place, Ready)> {
         let mut at_once = look()?;
         let turn = Arc::new(Turn::default());
         let mut l = self.lock();
         l.tickets += 1;
         let mine = l.tickets;
-        l.lanes.entry(key.clone()).or_default().waiting.push_back((mine, turn.clone()));
+        let line = &mut l.lanes.entry(key.clone()).or_default().waiting;
+        if again {
+            line.push_front((mine, turn.clone()));
+        } else {
+            line.push_back((mine, turn.clone()));
+        }
         let mut waited = false;
         loop {
             if let Some(n) = l.lanes.get_mut(&key) {
@@ -168,11 +201,20 @@ impl Feed {
 pub const GIVEN_BACK: &str = "CLIP_GIVEN_BACK";
 
 impl Service {
-    /// A place to prepare a clip of `lane` in, and that lane's clip that is then ready.
-    pub fn take_place(&self, rt: &Runtime, lane: Option<&lanes::Lane>) -> SResult<(Place, Ready)> {
+    /// A place to prepare clip `clip` of `lane` in, and that lane's clip that is then ready. `again`:
+    /// it had one and found no room on the temp disk.
+    pub fn take_place(&self, rt: &Runtime, clip: &str, lane: Option<&lanes::Lane>, again: bool) -> SResult<(Place, Ready)> {
         let id = lane.map(|l| l.id.clone());
-        let key = (rt.lock().manifest.id().to_string(), id.clone());
-        self.0.feed.take(key, || {
+        let (key, saves) = {
+            let s = rt.lock();
+            ((s.manifest.id().to_string(), id.clone()), s.saves.is(clip))
+        };
+        if saves {
+            // (it has the turn to be saved, and is converted again: what the others in line wait for
+            // may be waiting for that turn)
+            return Ok(self.0.feed.take_now(key));
+        }
+        self.0.feed.take(key, again, || {
             if rt.aborted() {
                 return Err(service_error("CANCELLED"));
             }
@@ -199,12 +241,12 @@ mod tests {
     fn the_lane_with_the_fewest_clips_ready_goes_first() {
         let feed = Arc::new(Feed::default());
         let key = |l: &str| ("job".to_string(), Some(l.to_string()));
-        let held: Vec<_> = (0..CLIPS_PREPARED_AT_ONCE).map(|_| feed.take(key("node"), || Ok(2)).unwrap()).collect();
+        let held: Vec<_> = (0..CLIPS_PREPARED_AT_ONCE).map(|_| feed.take(key("node"), false, || Ok(2)).unwrap()).collect();
         let order = Arc::new(Mutex::new(vec![]));
         let wait = |lane: &'static str, at_once: usize| {
             let (f, o, before) = (feed.clone(), order.clone(), feed.lock().in_line());
             let h = std::thread::spawn(move || {
-                let (place, ready) = f.take(("job".into(), Some(lane.into())), || Ok(at_once)).unwrap();
+                let (place, ready) = f.take(("job".into(), Some(lane.into())), false, || Ok(at_once)).unwrap();
                 o.lock().unwrap().push(lane);
                 drop(place);
                 ready
@@ -236,9 +278,9 @@ mod tests {
     fn one_that_waits_no_longer_leaves_the_line() {
         let feed = Arc::new(Feed::default());
         let key = |l: &str| ("job".to_string(), Some(l.to_string()));
-        let held: Vec<_> = (0..CLIPS_PREPARED_AT_ONCE).map(|_| feed.take(key("a"), || Ok(1)).unwrap()).collect();
+        let held: Vec<_> = (0..CLIPS_PREPARED_AT_ONCE).map(|_| feed.take(key("a"), false, || Ok(1)).unwrap()).collect();
         let mut looks = 0;
-        let r = feed.take(key("b"), || {
+        let r = feed.take(key("b"), false, || {
             looks += 1;
             if looks < 3 { Ok(1) } else { Err(service_error(GIVEN_BACK)) }
         });
@@ -253,14 +295,14 @@ mod tests {
     fn a_long_line_is_served_in_turn_and_only_the_one_whose_turn_it_is_wakes() {
         let feed = Arc::new(Feed::default());
         let looks = Arc::new(AtomicU64::new(0));
-        let held: Vec<_> = (0..CLIPS_PREPARED_AT_ONCE).map(|_| feed.take(("job".into(), None), || Ok(1)).unwrap()).collect();
+        let held: Vec<_> = (0..CLIPS_PREPARED_AT_ONCE).map(|_| feed.take(("job".into(), None), false, || Ok(1)).unwrap()).collect();
         let (lanes, each) = (20usize, 10usize);
         let order = Arc::new(Mutex::new(vec![]));
         let hands: Vec<_> = (0..lanes * each).map(|n| {
             let (f, o, k) = (feed.clone(), order.clone(), looks.clone());
             let h = std::thread::spawn(move || {
                 let lane = n / each;
-                let (place, ready) = f.take(("job".into(), Some(lane.to_string())), || { k.fetch_add(1, Ordering::SeqCst); Ok(1) }).unwrap();
+                let (place, ready) = f.take(("job".into(), Some(lane.to_string())), false, || { k.fetch_add(1, Ordering::SeqCst); Ok(1) }).unwrap();
                 o.lock().unwrap().push(lane);
                 drop(place);
                 ready
@@ -287,11 +329,11 @@ mod tests {
     #[test]
     fn a_line_that_has_to_look_again_does_so_at_once() {
         let feed = Arc::new(Feed::default());
-        let held: Vec<_> = (0..CLIPS_PREPARED_AT_ONCE).map(|_| feed.take(("job".into(), None), || Ok(1)).unwrap()).collect();
+        let held: Vec<_> = (0..CLIPS_PREPARED_AT_ONCE).map(|_| feed.take(("job".into(), None), false, || Ok(1)).unwrap()).collect();
         let paused = Arc::new(AtomicBool::new(false));
         let hands: Vec<_> = (0..50).map(|n| {
             let (f, p) = (feed.clone(), paused.clone());
-            std::thread::spawn(move || f.take(("job".into(), Some(format!("{}", n % 7))), || if p.load(Ordering::SeqCst) { Err(service_error(GIVEN_BACK)) } else { Ok(1) }).err())
+            std::thread::spawn(move || f.take(("job".into(), Some(format!("{}", n % 7))), false, || if p.load(Ordering::SeqCst) { Err(service_error(GIVEN_BACK)) } else { Ok(1) }).err())
         }).collect();
         while feed.lock().in_line() < 50 {
             std::thread::yield_now();
@@ -303,6 +345,50 @@ mod tests {
         assert!(t.elapsed() < LOOK_EVERY, "{:?}", t.elapsed());
         // a place given to one that waits no longer goes on to the next
         drop(held);
+        let l = feed.lock();
+        assert_eq!((l.busy, l.in_line(), l.lanes.len()), (0, 0, 0));
+    }
+
+    /// No room on the temp disk: one tries at a time, the same clip first, and at once when another
+    /// clip gave its room back.
+    #[test]
+    fn a_clip_without_room_keeps_its_turn_and_the_others_do_not_try() {
+        let feed = Arc::new(Feed::default());
+        let key = ("job".to_string(), Some("a".to_string()));
+        let (place, ready) = feed.take(key.clone(), false, || Ok(1)).unwrap();
+        let order = Arc::new(Mutex::new(vec![]));
+        feed.no_room();
+        let wait = |name: &'static str, again: bool| {
+            let (f, o, k, before) = (feed.clone(), order.clone(), key.clone(), feed.lock().in_line());
+            let h = std::thread::spawn(move || {
+                let (place, ready) = f.take(k, again, || Ok(1)).unwrap();
+                o.lock().unwrap().push(name);
+                std::thread::sleep(Duration::from_millis(20));
+                drop((place, ready));
+            });
+            while feed.lock().in_line() == before {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            h
+        };
+        let mut hands = vec![wait("later", false), wait("first", true)];
+        drop((place, ready));
+        // (five places are free)
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(feed.lock().in_line(), 2);
+        // one that the others wait for has a place all the same
+        drop(feed.take_now(key.clone()));
+        let t = Instant::now();
+        feed.room_again();
+        hands.drain(..).for_each(|h| h.join().unwrap());
+        assert!(t.elapsed() < Duration::from_millis(700), "{:?}", t.elapsed());
+        assert_eq!(order.lock().unwrap().len(), 2);
+        // without word of it they look again by themselves
+        let (place, ready) = feed.take(key.clone(), false, || Ok(1)).unwrap();
+        feed.no_room();
+        let h = wait("again", true);
+        drop((place, ready));
+        h.join().unwrap();
         let l = feed.lock();
         assert_eq!((l.busy, l.in_line(), l.lanes.len()), (0, 0, 0));
     }

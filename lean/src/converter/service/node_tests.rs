@@ -816,3 +816,84 @@ fn more_clips_in_hand_than_a_job_converts_at_once_do_not_fail() {
     let job = r.h.finish_job(&id);
     assert!(states(&job).iter().all(|s| s == "completed:converted"), "{:?}", states(&job));
 }
+
+/// Clips sent ahead to nodes take room on this server's temp disk: no more are in hand than fit, and
+/// the others wait instead of failing.
+#[test]
+fn clips_that_do_not_fit_the_temp_disk_wait_for_the_others() {
+    if !ffmpeg_on() {
+        return;
+    }
+    let node = Arc::new(FakeNode::default());
+    node.trusted.store(true, Ordering::SeqCst);
+    node.hold.store(true, Ordering::SeqCst);
+    let nodes: Arc<dyn NodeLanes> = Arc::new(node.clone());
+    // (each clip is 4000 bytes, and 256 MB stay free)
+    let h = Harness::new(HarnessOptions { clips: 12, devices: vec![node_device(8), uhd(), cpu()], hold: false, verify_ok: true, nodes: Some(nodes), temp_free: Some((256 << 20) + 5 * 4000 + 100), ..Default::default() });
+    let id = h.service().start(&h.config(json!({ "lanes": [{ "device": NODE, "concurrency": 2 }] }))).unwrap();
+    assert!(until(|| node.running.load(Ordering::SeqCst) == 5));
+    std::thread::sleep(Duration::from_millis(1300));
+    assert_eq!(node.running.load(Ordering::SeqCst), 5, "only what fits");
+    assert_eq!(h.service().0.space.promised(), (5 * 4000, 5));
+    // paused, those that wait go back to the queue; resumed, they wait again
+    h.service().pause(&id).unwrap();
+    node.release.store(true, Ordering::SeqCst);
+    assert!(until(|| h.service().get(&id).unwrap()["state"] == "paused"), "{}", h.service().get(&id).unwrap());
+    assert_eq!(h.service().0.space.promised(), (0, 0));
+    h.service().resume(&id).unwrap();
+    let job = h.finish_job(&id);
+    assert!(states(&job).iter().all(|s| s == "completed:converted"), "{:?}", states(&job));
+    assert!(job["items"].as_array().unwrap().iter().all(|i| i["attempts"].as_i64().unwrap_or(0) <= 1), "a wait is no attempt");
+    // no room at all, and a cancel: one goes on, and nothing is kept
+    let node = Arc::new(FakeNode::default());
+    node.hold.store(true, Ordering::SeqCst);
+    let nodes: Arc<dyn NodeLanes> = Arc::new(node.clone());
+    let h = Harness::new(HarnessOptions { clips: 6, devices: vec![node_device(8), uhd(), cpu()], hold: false, verify_ok: true, nodes: Some(nodes), temp_free: Some(0), ..Default::default() });
+    let id = h.service().start(&h.config(json!({ "lanes": [{ "device": NODE, "concurrency": 2 }] }))).unwrap();
+    assert!(until(|| node.running.load(Ordering::SeqCst) == 1));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(node.running.load(Ordering::SeqCst), 1);
+    assert_eq!(h.service().cancel(&id).unwrap()["state"], "cancelled");
+    h.service().when_idle(&id).unwrap();
+    assert_eq!(h.service().0.space.promised(), (0, 0));
+}
+
+/// What many nodes send back at once is checked only as many at a time as this server is good for,
+/// trusted nodes or not.
+#[test]
+fn the_encodes_of_all_nodes_are_checked_a_few_at_a_time() {
+    if !ffmpeg_on() {
+        return;
+    }
+    let ids: Vec<String> = (0..6).map(|i| format!("node:aaaaaaaaaaa{i}")).collect();
+    let lanes: Vec<Value> = ids.iter().map(|id| json!({ "device": id, "concurrency": 4 })).collect();
+    for trusted in [true, false] {
+        let devices: Vec<Value> = ids.iter().map(|id| {
+            let mut d = node_device(8);
+            d["id"] = json!(id);
+            d
+        }).chain([cpu()]).collect();
+        let node = Arc::new(FakeNode::default());
+        node.trusted.store(trusted, Ordering::SeqCst);
+        let nodes: Arc<dyn NodeLanes> = Arc::new(node.clone());
+        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let looks = {
+            let (now, most) = (now.clone(), most.clone());
+            move || {
+                most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(15));
+                now.fetch_sub(1, Ordering::SeqCst);
+            }
+        };
+        let looks2 = looks.clone();
+        let host = super::cpu_gate::Host { limit: None, total: 16 << 30, available: 12 << 30, app_rss: 0, online_cpus: 6, usable_cpus: 6 };
+        let h = Harness::new(HarnessOptions { clips: 40, devices, hold: false, verify_ok: true, nodes: Some(nodes), host: Some(host),
+            compare: Some(Arc::new(move |_, _, _, _| { looks2(); json!({ "ok": true }) })),
+            outcome: Some(Arc::new(move |_, _| { looks(); None })), ..Default::default() });
+        let id = h.service().start(&h.config(json!({ "lanes": lanes.clone() }))).unwrap();
+        let job = h.finish_job(&id);
+        assert!(states(&job).iter().all(|s| s == "completed:converted"), "{:?}", states(&job));
+        assert_eq!(most.load(Ordering::SeqCst), 3, "trusted: {trusted}");
+        assert_eq!(h.service().0.checks.now(), (0, 0));
+    }
+}

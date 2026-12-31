@@ -1,0 +1,366 @@
+//! What every clip in hand takes a share of, of which a job on many nodes has thousands at once: the
+//! temp disk (`Space`), and this server's memory and CPUs for checking what the nodes send back
+//! (`Checks`). Both are counted for the whole service, over all jobs, and given back when their guard
+//! is dropped, whichever way the clip ends.
+
+use super::*;
+
+const MB: u64 = 1 << 20;
+
+/// Left free on the temp disk whatever the clips take: the job file and the database are on the same
+/// one, and a job whose file cannot be written ends.
+const KEPT_FREE: u64 = 256 * MB;
+
+/// The bytes on the temp disk promised to clips in hand and not written yet. What is written already
+/// is missing from the disk's free space by itself.
+#[derive(Default)]
+struct Promised {
+    bytes: u64,
+    clips: usize,
+}
+
+pub struct Space {
+    st: Mutex<Promised>,
+    /// the line of those that wait for room
+    feed: Arc<feed::Feed>,
+}
+
+/// How a clip's original is read ("staging": copied to the temp disk first), with its room there.
+pub enum Fits {
+    Yes(&'static str, Hold),
+    /// other clips have the room: it waits for them
+    Later,
+}
+
+/// A clip's room on the temp disk, until this is dropped.
+pub struct Hold {
+    of: Arc<Space>,
+    size: u64,
+    /// what is still to be written: its original's copy, its encode
+    copy: AtomicU64,
+    encode: AtomicU64,
+}
+
+impl Hold {
+    fn set(&self, part: &AtomicU64, to: u64) {
+        let mut s = self.of.lock();
+        let was = part.swap(to, Ordering::SeqCst);
+        s.bytes = (s.bytes + to).saturating_sub(was);
+    }
+    /// The copy of the original is there (or none is made).
+    pub fn copied(&self) {
+        self.set(&self.copy, 0);
+    }
+    /// An encode begins: its file is still to come (again, for another try).
+    pub fn encodes(&self) {
+        self.set(&self.encode, self.size);
+    }
+    /// The encode's file is there (or nothing came of it).
+    pub fn encoded(&self) {
+        self.set(&self.encode, 0);
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.copied();
+        self.encoded();
+        self.of.lock().clips -= 1;
+        self.of.feed.room_again();
+    }
+}
+
+impl Space {
+    pub fn new(feed: Arc<feed::Feed>) -> Arc<Space> {
+        Arc::new(Space { st: Default::default(), feed })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Promised> {
+        self.st.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[cfg(test)]
+    pub fn promised(&self) -> (u64, usize) {
+        let s = self.lock();
+        (s.bytes, s.clips)
+    }
+
+    /// Room for a clip of `size` bytes, its encode taken to be as large as it at most. `mode`: the
+    /// job's networkMode; `network`: the original is on a share. With `auto` it is copied to the temp
+    /// disk where that fits, else read where it is, as with one clip at a time. `goes_on`: a clip
+    /// that others wait for never waits for them; nor does the only one there is.
+    pub fn take(self: &Arc<Space>, size: u64, mode: &str, network: &staging::Classification, goes_on: bool, free: Result<u64, ()>) -> SResult<Fits> {
+        let mut s = self.lock();
+        let alone = goes_on || s.clips == 0;
+        let left = free.map(|f| f.saturating_sub(s.bytes));
+        let sp = |free: Result<u64, ()>| staging::check_staging_space(size, Some(size), None, free).map_err(Fail::from);
+        let how = match mode {
+            "direct" => "direct",
+            "staging" if !sp(left)?.sufficient && !alone => return Ok(Fits::Later),
+            _ => staging::choose_staging_mode(mode, network, Some(&sp(if mode == "staging" && alone { free } else { left })?)).map_err(Fail::from)?.0,
+        };
+        // (free space that cannot be read stops nothing here)
+        if how == "direct" && !alone && left.is_ok_and(|l| l < size.saturating_add(KEPT_FREE)) {
+            return Ok(Fits::Later);
+        }
+        let copy = if how == "staging" { size } else { 0 };
+        s.bytes += copy + size;
+        s.clips += 1;
+        Ok(Fits::Yes(how, Hold { of: self.clone(), size, copy: AtomicU64::new(copy), encode: AtomicU64::new(size) }))
+    }
+}
+
+// ---- checks
+
+/// The memory planned for checking one encode of a node: both files are read into memory, and
+const CHECK_BYTES: u64 = 256 * MB;
+/// the pictures of three moments of each are decoded at the same time (measured: 830 MB for a front
+/// camera's clip).
+const PICTURES_BYTES: u64 = 1024 * MB;
+
+struct Checking {
+    busy: usize,
+    planned: u64,
+    line: VecDeque<Arc<Condvar>>,
+}
+
+/// The checks of what the nodes sent back, over all nodes and jobs: this server's own work for each
+/// clip of a fleet. As many at once as its CPUs and memory are good for, first come, first served.
+/// Only the first in line looks whether there is room; one that has its place never waits for
+/// anything another check has.
+pub struct Checks {
+    st: Mutex<Checking>,
+}
+
+pub struct Check(Arc<Checks>, u64);
+
+impl Drop for Check {
+    fn drop(&mut self) {
+        let mut s = self.0.lock();
+        s.busy -= 1;
+        s.planned -= self.1;
+        if let Some(first) = s.line.front() {
+            first.notify_one();
+        }
+    }
+}
+
+/// How many checks at once: one picture check decodes with all the CPUs of a small server; the second
+/// is for the time one waits for the share.
+fn at_once(host: &cpu_gate::Host) -> usize {
+    (host.usable_cpus / 2).max(2)
+}
+
+impl Default for Checks {
+    fn default() -> Checks {
+        Checks { st: Mutex::new(Checking { busy: 0, planned: 0, line: VecDeque::new() }) }
+    }
+}
+
+impl Checks {
+    fn lock(&self) -> MutexGuard<'_, Checking> {
+        self.st.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn room(s: &Checking, need: u64, host: &cpu_gate::Host) -> bool {
+        if s.busy == 0 {
+            return true;
+        }
+        // (memory not known: the CPUs alone)
+        let memory = host.memory() == 0 || s.planned + need <= host.memory() / 2;
+        let free = host.available == 0 || host.available >= need;
+        s.busy < at_once(host) && memory && free
+    }
+
+    /// Waits for a place. `host`: this server as it is now; `over`: why it waits no longer (looked at
+    /// with nothing locked).
+    pub fn take(self: &Arc<Checks>, pictures: bool, host: &dyn Fn() -> cpu_gate::Host, over: &dyn Fn() -> SResult<()>) -> SResult<Check> {
+        let need = if pictures { PICTURES_BYTES } else { CHECK_BYTES };
+        let mut mine: Option<Arc<Condvar>> = None;
+        loop {
+            over()?;
+            let now = host();
+            let mut s = self.lock();
+            let first = match &mine {
+                None => s.line.is_empty(),
+                Some(m) => s.line.front().is_some_and(|f| Arc::ptr_eq(f, m)),
+            };
+            if first && Self::room(&s, need, &now) {
+                if mine.is_some() {
+                    s.line.pop_front();
+                    // (there may be room for the next one too)
+                    if let Some(next) = s.line.front() {
+                        next.notify_one();
+                    }
+                }
+                s.busy += 1;
+                s.planned += need;
+                return Ok(Check(self.clone(), need));
+            }
+            let me = mine.get_or_insert_with(|| {
+                let me = Arc::new(Condvar::new());
+                s.line.push_back(me.clone());
+                me
+            }).clone();
+            // (the first also sees memory come free that no check had; the others see a cancel)
+            let first = s.line.front().is_some_and(|f| Arc::ptr_eq(f, &me));
+            s = me.wait_timeout(s, Duration::from_secs(if first { 1 } else { 5 })).unwrap_or_else(|p| p.into_inner()).0;
+            drop(s);
+            if let Err(e) = over() {
+                let mut s = self.lock();
+                s.line.retain(|w| !Arc::ptr_eq(w, &me));
+                if let Some(next) = s.line.front() {
+                    next.notify_one();
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    /// Everyone in line looks whether it still waits.
+    pub fn look_again(&self) {
+        for w in &self.lock().line {
+            w.notify_one();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn now(&self) -> (usize, usize) {
+        let s = self.lock();
+        (s.busy, s.line.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLIP: u64 = 40 * MB;
+
+    fn space() -> Arc<Space> {
+        Space::new(Default::default())
+    }
+
+    fn share() -> staging::Classification {
+        staging::Classification { kind: "network", reason: "mapped-remote" }
+    }
+
+    fn how(f: SResult<Fits>) -> Option<(&'static str, Hold)> {
+        match f.unwrap() {
+            Fits::Yes(how, hold) => Some((how, hold)),
+            Fits::Later => None,
+        }
+    }
+
+    #[test]
+    fn the_room_promised_to_other_clips_is_not_there() {
+        let sp = space();
+        // 512 MB stay free of copies, 256 MB of encodes: room for two copies with their encodes
+        let free = Ok(512 * MB + 4 * CLIP + 10 * MB);
+        let take = |goes_on| how(sp.take(CLIP, "auto", &share(), goes_on, free));
+        let (a, b) = (take(false).unwrap(), take(false).unwrap());
+        assert_eq!((a.0, b.0, sp.promised()), ("staging", "staging", (4 * CLIP, 2)));
+        // the next is read where it is, for as long as its encode fits
+        let more: Vec<_> = std::iter::from_fn(|| take(false)).collect();
+        assert_eq!((more.len(), more[0].0), (6, "direct"));
+        // one that the others wait for goes on
+        assert!(take(true).is_some());
+        assert_eq!(sp.promised().1, 8);
+        // what is written is no longer promised (the disk has less free for it); another try is again
+        a.1.copied();
+        assert_eq!(sp.promised().0, 4 * CLIP + 6 * CLIP - CLIP);
+        a.1.encoded();
+        a.1.encodes();
+        a.1.encodes();
+        assert_eq!(sp.promised().0, 9 * CLIP);
+        drop((a, b, more));
+        assert_eq!(sp.promised(), (0, 0));
+    }
+
+    #[test]
+    fn one_clip_always_goes_on_and_a_job_set_to_copy_waits_for_the_others() {
+        let sp = space();
+        let none = how(sp.take(CLIP, "direct", &share(), false, Ok(0))).unwrap();
+        assert!(how(sp.take(CLIP, "direct", &share(), false, Ok(0))).is_none());
+        assert!(how(sp.take(CLIP, "staging", &share(), false, Ok(600 * MB))).is_none(), "its copy fits once the other is done");
+        drop(none);
+        // alone it is copied, or refused as before
+        assert_eq!(how(sp.take(CLIP, "staging", &share(), false, Ok(600 * MB))).unwrap().0, "staging");
+        assert_eq!(sp.take(CLIP, "staging", &share(), false, Ok(500 * MB)).err().unwrap().code.as_deref(), Some("INSUFFICIENT_STAGING_SPACE"));
+        assert_eq!(how(sp.take(CLIP, "auto", &share(), false, Ok(500 * MB))).unwrap().0, "direct");
+        // free space that cannot be read is no reason to stop
+        assert_eq!(how(sp.take(CLIP, "direct", &share(), false, Err(()))).unwrap().0, "direct");
+        assert_eq!(sp.promised(), (0, 0));
+    }
+
+    fn host(cpus: usize, memory: u64, available: u64) -> cpu_gate::Host {
+        cpu_gate::Host { limit: None, total: memory, available, app_rss: 0, online_cpus: cpus, usable_cpus: cpus }
+    }
+
+    #[test]
+    fn checks_at_once_are_as_many_as_the_cpus_and_the_memory_allow() {
+        for (h, pictures, most) in [
+            (host(1, 2048 * MB, 1500 * MB), true, 1),
+            (host(2, 8192 * MB, 6000 * MB), true, 2),
+            (host(4, 16384 * MB, 12000 * MB), true, 2),
+            (host(16, 65536 * MB, 50000 * MB), true, 8),
+            (host(32, 16384 * MB, 12000 * MB), true, 8),
+            (host(32, 16384 * MB, 12000 * MB), false, 16),
+            (host(16, 65536 * MB, 900 * MB), true, 1),
+            (host(4, 0, 0), true, 2),
+        ] {
+            let checks = Arc::new(Checks::default());
+            let tries = std::cell::Cell::new(0);
+            let one = || checks.take(pictures, &|| h.clone(), &|| {
+                tries.set(tries.get() + 1);
+                // (over once it has waited)
+                if tries.get() > 1 { Err(service_error("CANCELLED")) } else { Ok(()) }
+            });
+            let mut held = vec![];
+            while let Ok(c) = one() {
+                held.push(c);
+                tries.set(0);
+            }
+            assert_eq!(held.len(), most, "{h:?}");
+            assert_eq!(checks.now(), (most, 0));
+            drop(held);
+            assert_eq!(checks.now(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn checks_go_on_in_the_order_they_came() {
+        let checks = Arc::new(Checks::default());
+        let h = || host(4, 0, 0);
+        let held = [checks.take(true, &h, &|| Ok(())).unwrap(), checks.take(true, &h, &|| Ok(())).unwrap()];
+        let order = Arc::new(Mutex::new(vec![]));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hands: Vec<_> = (0..20).map(|n| {
+            let (c, o, stop) = (checks.clone(), order.clone(), stop.clone());
+            let t = std::thread::spawn(move || {
+                let over = || if n == 7 && stop.load(Ordering::SeqCst) { Err(service_error("CANCELLED")) } else { Ok(()) };
+                let Ok(place) = c.take(true, &|| host(4, 0, 0), &over) else { return };
+                o.lock().unwrap().push(n);
+                std::thread::sleep(Duration::from_millis(5));
+                drop(place);
+            });
+            while checks.now().1 <= n {
+                std::thread::yield_now();
+            }
+            t
+        }).collect();
+        // one that waits no longer leaves the line at once
+        stop.store(true, Ordering::SeqCst);
+        checks.look_again();
+        let t = Instant::now();
+        while checks.now().1 == 20 {
+            assert!(t.elapsed() < Duration::from_secs(4));
+            std::thread::yield_now();
+        }
+        let [a, _b] = held;
+        drop(a);
+        hands.into_iter().for_each(|h| h.join().unwrap());
+        assert_eq!(*order.lock().unwrap(), (0..20).filter(|n| *n != 7).collect::<Vec<_>>());
+        assert_eq!(checks.now(), (1, 0));
+    }
+}
