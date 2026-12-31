@@ -15,6 +15,7 @@
 //! TRUSTED=1: the nodes are marked trusted (no picture check). CLIP_FILE=file.mp4: that clip for all.
 //! TRANSPORT_ONLY=1: no job at all, only `Nodes::encode` for as many clips as a job would have in
 //! hand (the uploads, polls and downloads): what that part can do alone.
+//! OLD_NODES=1: the nodes do not know the request for all of a main's clips.
 //! POLL_MS: how often a clip's state is asked of its node. The app's caps on nodes, lanes and clips at
 //! once are looked past (nodes/probe.rs); its other limits are as they are.
 
@@ -111,6 +112,15 @@ impl SimNode {
         }
     }
 
+    fn state_of(id: &str, j: &SimJob, encode: Duration) -> Value {
+        let done = match j.state {
+            "encoding" => (j.began.elapsed().as_secs_f64() / encode.as_secs_f64().max(0.001)).min(1.0),
+            "done" => 1.0,
+            _ => return json!({ "id": id, "state": j.state, "outTimeUs": null, "fps": null, "speed": null, "encoder": null, "error": null, "outputBytes": null }),
+        };
+        json!({ "id": id, "state": j.state, "outTimeUs": (done * 2e6) as i64, "fps": 180.5, "speed": 5.01, "encoder": "hevc_nvenc", "error": null, "outputBytes": null })
+    }
+
     fn handle(&self, r: &mut WorkerRequest, name: &str, encode: Duration, result: &Path) -> WorkerReply {
         if r.path == "/node/v1/pair" {
             note("pair");
@@ -173,21 +183,22 @@ impl SimNode {
                 Self::pump(&mut s, encode);
                 WorkerReply::json(200, &json!({ "id": id }))
             }
+            ("GET", "/node/v1/jobs") if env("OLD_NODES", 0) == 0 => {
+                note("poll of all");
+                let s = self.0.lock().unwrap();
+                let list: Vec<Value> = r.header(super::follow::JOBS_HEADER).unwrap_or("").split(',').filter_map(|id| s.jobs.get(id).map(|j| Self::state_of(id, j, encode))).collect();
+                WorkerReply::json(200, &json!({ "jobs": list }))
+            }
             (m, p) => {
                 let rest = p.strip_prefix("/node/v1/jobs/").unwrap_or("");
                 let (id, output) = rest.strip_suffix("/output").map_or((rest, false), |x| (x, true));
                 let mut s = self.0.lock().unwrap();
                 let Some(j) = s.jobs.get(id) else { return no(404, "No such job.") };
-                let (state, began, ended) = (j.state, j.began, j.ended);
+                let (state, ended) = (j.state, j.ended);
                 match (m, output) {
                     ("GET", false) => {
                         note("poll");
-                        let done = match state {
-                            "encoding" => (began.elapsed().as_secs_f64() / encode.as_secs_f64().max(0.001)).min(1.0),
-                            "done" => 1.0,
-                            _ => return WorkerReply::json(200, &json!({ "id": id, "state": state, "outTimeUs": null, "fps": null, "speed": null, "encoder": null, "error": null, "outputBytes": null })),
-                        };
-                        WorkerReply::json(200, &json!({ "id": id, "state": state, "outTimeUs": (done * 2e6) as i64, "fps": 180.5, "speed": 5.01, "encoder": "hevc_nvenc", "error": null, "outputBytes": null }))
+                        WorkerReply::json(200, &Self::state_of(id, j, encode))
                     }
                     ("GET", true) if state == "done" => {
                         note("download");
@@ -399,6 +410,11 @@ fn clip_name(i: usize) -> String {
     format!("2026-10-{:02}_{:02}-{:02}-{:02}-front.mp4", 1 + s / 86400, s / 3600 % 24, s / 60 % 60, s % 60)
 }
 
+/// The clips on their way at once the lines settled on, and the files open now.
+fn at_once_now() {
+    println!("  on their way at once, over all nodes: to the nodes {}, back {}; open files {}", super::transfers::uploads().limit(), super::transfers::downloads().limit(), std::fs::read_dir("/proc/self/fd").unwrap().count());
+}
+
 fn transport_only(dir: &Path, nodes: &Nodes, process: &mut NodesProcess, count: usize, at_once: usize, max_seconds: u64, encode_ms: u64) {
     let ids: Vec<String> = nodes.list().iter().filter(|d| d["deviceId"] == GPU).map(|d| d["id"].as_str().unwrap().to_string()).collect();
     for id in &ids {
@@ -439,6 +455,7 @@ fn transport_only(dir: &Path, nodes: &Nodes, process: &mut NodesProcess, count: 
     println!("TRANSPORT ONLY nodes {count} | at once {} | in hand {} | done {n} | failed {} | seconds {seconds:.1} | steady clips/s {:.1} | ideal {:.1} | most encoding {} | peak threads {threads} | peak RSS {} MB | CPU s {cpu:.1} | others' CPU s {:.1}, nodes' CPU s {nodes_cpu:.1} | handshakes full {} resumed {} | requests {}",
         count * at_once, hands.len(), failed.load(Ordering::SeqCst), (n - third.1) as f64 / (seconds - third.0), (count * at_once) as f64 * 1000.0 / encode_ms as f64, after["peak"], rss / 1024, machine - cpu - nodes_cpu, after["full"], after["resumed"], after["requests"]);
     super::probe::on::print();
+    at_once_now();
     // (the clips in hand are left: the test's process ends)
     stop.store(true, Ordering::SeqCst);
 }
@@ -600,6 +617,7 @@ fn fleet() {
     println!("  a clip here (mean s, {:.2} in all): {}", p.1.iter().sum::<f64>() / n / 1000.0, list.iter().map(|(k, v)| format!("{k} {v:.3}")).collect::<Vec<_>>().join(", "));
     drop(p);
     super::probe::on::print();
+    at_once_now();
     println!("  clips: {states:?}");
     let mut said: Vec<_> = ctx.2.lock().unwrap().clone().into_iter().collect();
     said.sort_by_key(|x| std::cmp::Reverse(x.1));

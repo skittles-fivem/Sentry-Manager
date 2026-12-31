@@ -12,6 +12,7 @@ use super::client::{self, connect_pinned, request, Answer, Body, Options, Target
 use super::ctx::{Level, NodesCtx};
 use super::follow::{Follow, Followed};
 use super::pin::{accept_authority, Pin};
+use super::probe::mark;
 use super::transfers::{downloads, uploads, Turn};
 use super::{base64url, hmac_hex, is_local_device, jnum, normalize_code, pair_text, peer_str, peer_text, random_bytes, safe_int, same_hex, NodeError};
 use crate::converter::contracts::{node_device_of, node_key_of};
@@ -1306,6 +1307,7 @@ impl Nodes {
                     return Ok(false);
                 }
                 let (from, began) = (std::time::Instant::now(), self.now());
+                let t = mark();
                 let slot = match uploads().take(node_id, controller, BEAT, None, &mut || {
                     beat.tick();
                     !self.lost_since(node_id, from)
@@ -1318,12 +1320,14 @@ impl Nodes {
                     }
                     Turn::Aborted | Turn::Late => return Ok(false),
                 };
+                t.add("node 1 wait to be sent");
                 // (the line is this server's: the node was not busy meanwhile)
                 wait_until += self.now() - began;
                 let there = uploads().has(node_id);
                 let upload = Cancel::new();
                 let done = Arc::new(AtomicBool::new(false));
                 *s.upload.lock().unwrap() = Some((upload.clone(), done.clone()));
+                let t = mark();
                 let file = std::fs::File::open(&req.source);
                 let mut headers = vec![("Content-Type".to_string(), "video/mp4".to_string()), ("Content-Length".to_string(), size.to_string()), ("X-Node-Job".to_string(), settings.clone())];
                 if req.benchmark {
@@ -1345,6 +1349,7 @@ impl Nodes {
                     }
                 };
                 drop(slot);
+                t.add("node 2 sent");
                 *s.upload.lock().unwrap() = None;
                 let answer = match result {
                     Err(e) if e.code == "CANCELLED" => return Err(e),
@@ -1478,6 +1483,7 @@ impl Nodes {
         // while the node is there: it still has it
         let mut again = DOWNLOAD_AGAIN_MS.iter();
         let got = loop {
+            let t = mark();
             let place = match downloads().take(node_id, controller, BEAT, Some(DOWNLOAD_WAIT), &mut || {
                 beat.tick();
                 clip.lost().is_none()
@@ -1487,8 +1493,11 @@ impl Nodes {
                 Turn::Aborted => return Ok(false),
                 Turn::GivenUp => return Err(clip.lost().unwrap_or_else(|| gone(String::new()))),
             };
+            t.add("node 4 wait to be brought back");
+            let t = mark();
             let got = self.bring_back(s, req, size, &job_path);
             drop(place);
+            t.add("node 5 brought back");
             let failed = match &got {
                 Ok(a) => matches!(a.status, 502..=504),
                 Err(e) => matches!(e.code, "NODE_UNREACHABLE" | "NODE_TIMEOUT"),

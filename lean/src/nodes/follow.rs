@@ -233,7 +233,10 @@ impl Follow {
             };
             // (its power at the usual cadence while it converts: the job's energy)
             self.nodes.note_while_converting(&self.node);
-            let Err(why) = self.round(&clips) else {
+            let t = super::probe::mark();
+            let round = self.round(&clips);
+            t.add("node 3 one round of questions");
+            let Err(why) = round else {
                 (fails, last_ok) = (0, Instant::now());
                 continue;
             };
