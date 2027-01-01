@@ -559,9 +559,11 @@ fn a_lost_nodes_transfers_end_at_once_and_leave_their_places() {
         }
         WorkerReply::json(200, &json!({ "name": "gone", "slots": 8, "busy": 0 }))
     })).unwrap();
-    let gone = row("aaaaaaaaaaaa", server.port, &m);
+    // (an id of its own: all tests share the lines, and one that loses its node ends what stands
+    // still on the way to any node of that id)
+    let gone = row("cccccccccccc", server.port, &m);
     let (nodes, _) = main_with(&dir, vec![gone.clone()]);
-    let ends = send(&nodes, &dir, "aaaaaaaaaaaa", 2);
+    let ends = send(&nodes, &dir, "cccccccccccc", 2);
     until("both are on their way", || began.load(Ordering::SeqCst) == 2);
     std::thread::sleep(Duration::from_millis(3500));
     assert!(ends.iter().all(|h| !h.is_finished()));
