@@ -6,6 +6,15 @@ What changed in each published build of Sentry Manager, newest first. The app sh
 Settings → Updates → Changelog, and each build has a GitHub Release (`build-N`) with its own part.
 docs/updates.md says how updates work and how to add an entry.
 
+## Next build (waiting): Node power shows right away
+
+_On `release/next-update`, not published yet. It gets its build number when it is._
+
+### Fixed
+
+- After a quiet while, the nodes' power shows within a few seconds instead of a question mark for half a minute.
+- Horizon and Flux no longer say "No conversion yet" when the last conversion was dismissed or cleared: they say that nothing is converting, and where finished conversions are listed.
+
 ## Build 200: Many more nodes at once
 
 _January 1, 2027_

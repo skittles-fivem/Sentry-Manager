@@ -1421,6 +1421,25 @@ fn a_nodes_gpus_and_cpu_a_lane_each_slots_per_device_a_real_encode_on_each() {
 }
 
 #[test]
+fn a_node_that_was_idle_is_asked_for_its_watts_again_soon() {
+    use super::main_side::{warming, Info};
+    let info = |at: i64, warming: u8| Info { at, online: true, error: None, name: None, encoders: json!({}), slots: None, busy: None, encoding: None, devices: None, hardware: Value::Null, cpu_fallback: false, warming };
+    let (blank, watts) = (json!({ "totalW": null }), json!({ "totalW": 11.5 }));
+    // never asked, or not for so long that it stopped measuring: asked again soon, three times at most
+    assert_eq!(warming(None, 1_000, &blank), 1);
+    assert_eq!(warming(Some(&info(0, 0)), 600_000, &blank), 1);
+    assert_eq!(warming(Some(&info(0, 1)), 3_000, &blank), 2);
+    assert_eq!(warming(Some(&info(0, 2)), 3_000, &blank), 3);
+    assert_eq!(warming(Some(&info(0, 3)), 3_000, &blank), 0);
+    // one that cannot measure its power is not asked more often from then on
+    assert_eq!(warming(Some(&info(0, 0)), 30_000, &blank), 0);
+    // one that has its watts, or an older one that says nothing of its power
+    assert_eq!(warming(None, 1_000, &watts), 0);
+    assert_eq!(warming(Some(&info(0, 1)), 3_000, &watts), 0);
+    assert_eq!(warming(None, 1_000, &Value::Null), 0);
+}
+
+#[test]
 fn what_a_node_that_is_off_used_stays_counted_after_a_restart() {
     let dir = tmp("last-power");
     let (nodes, ctx) = main_nodes(&dir);

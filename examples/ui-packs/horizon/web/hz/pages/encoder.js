@@ -408,7 +408,7 @@ export default {
           const [l, tone] = itemLabel(i);
           const saved = i.outputBytes && i.sourceBytes && i.kind === 'video' ? (1 - i.outputBytes / i.sourceBytes) * 100 : null;
           return `<tr><td data-label="Clip" class="mono small wrap-any">${h(String(i.relativePath || '').split('/').slice(-2).join('/'))}</td><td data-label="Group" class="small">${h(String(i.group || '').replace('Clips', ''))}</td><td data-label="Camera" class="small">${h(i.camera || i.assetType || '')}</td><td data-label="State">${pill(l, tone)}${whyBox(i)}</td><td data-label="In" class="r num">${size(i.sourceBytes)}</td><td data-label="Out" class="r num">${i.outputBytes ? size(i.outputBytes) : '—'}</td><td data-label="Smaller by" class="r num">${saved === null ? '—' : pc(saved, 1)}</td><td data-label="Tries" class="r num">${i.attempts ?? 0}</td></tr>`;
-        }).join('') || `<tr><td colspan="8" class="dim">${snap ? h(none) : problem ? h(problem) : 'No conversion yet.'}</td></tr>`}</tbody>`);
+        }).join('') || `<tr><td colspan="8" class="dim">${snap ? h(none) : problem ? h(problem) : 'Nothing is converting. Finished conversions are listed under <a href="#/jobs">Jobs</a>.'}</td></tr>`}</tbody>`);
     }
     onSegs(el, 'ist', (x) => { flt.state = x; drawItems(); });
     $('#e-iq').addEventListener('input', debounce((e) => { flt.q = e.target.value; drawItems(); }, 120));

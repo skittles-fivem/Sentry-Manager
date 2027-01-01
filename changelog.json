@@ -2,6 +2,14 @@
   "about": "What changed in each published build of Sentry Manager, newest first. CHANGELOG.md is made from this file (node tools/changelog/changelog.js write), the app's What's new reads it, and each GitHub Release takes its notes from it. The waiting entry is \"build\": \"next\": the Image workflow gives it its run number when it publishes from main. Types: new, improved, fixed, security. docs/updates.md says how to add an entry.",
   "builds": [
     {
+      "build": "next",
+      "title": "Node power shows right away",
+      "changes": [
+        { "type": "fixed", "text": "After a quiet while, the nodes' power shows within a few seconds instead of a question mark for half a minute." },
+        { "type": "fixed", "text": "Horizon and Flux no longer say \"No conversion yet\" when the last conversion was dismissed or cleared: they say that nothing is converting, and where finished conversions are listed." }
+      ]
+    },
+    {
       "build": 200,
       "date": "2027-01-01",
       "commit": "0981cf1f3401bde3f975378c6e35f71c87678bec",

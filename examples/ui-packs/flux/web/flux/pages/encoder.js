@@ -169,7 +169,7 @@ export default {
       $('#enc-paused').hidden = !since;
       bus.emit('converter-state', s?.state || null);
       const jv = jobVehicle();
-      $('#enc-sub').innerHTML = s ? `<span class="mono">${esc(s.id.slice(0, 8))}</span> · ${esc(jv?.name || s.config?.sourceRoot || '')} → ${esc(String(s.config?.codec || '').toUpperCase())} · ${esc(s.config?.outputMode === 'replace' ? 'replace originals' : `copies in ${s.config?.destinationRoot}`)} · verify ${esc(s.config?.verifyMode || 'full')}${s.config?.autoConvert ? ' · automatic' : ''} · started ${esc(isoish(s.createdAt))}` : problem ? esc(problem) : 'No conversion yet. Set one up on the left.';
+      $('#enc-sub').innerHTML = s ? `<span class="mono">${esc(s.id.slice(0, 8))}</span> · ${esc(jv?.name || s.config?.sourceRoot || '')} → ${esc(String(s.config?.codec || '').toUpperCase())} · ${esc(s.config?.outputMode === 'replace' ? 'replace originals' : `copies in ${s.config?.destinationRoot}`)} · verify ${esc(s.config?.verifyMode || 'full')}${s.config?.autoConvert ? ' · automatic' : ''} · started ${esc(isoish(s.createdAt))}` : problem ? esc(problem) : 'Nothing is converting. Set one up under New conversion.';
       const a = [];
       if (s && RUNNING.has(s.state)) a.push(`<button class="btn" type="button" data-job="pause">${icon('pause')}Pause</button>`);
       if (s && (s.state === 'paused' || s.state === 'paused_network')) a.push(`<button class="btn primary" type="button" data-job="resume">${icon('play')}Resume</button>`);
@@ -379,7 +379,7 @@ export default {
           const why = i.state === 'failed' ? clipFailureWhy(i.failure) : null;
           const whyRow = why ? `<tr class="ist-why"><td colspan="8"><div class="why-box"><span>${esc(why.plain)}</span>${why.detail ? `<code>${esc(why.detail)}</code>` : ''}</div></td></tr>` : '';
           return `<tr class="ist-${esc(i.state)}${why ? ' has-why' : ''}"><td class="mono small ell" title="${esc(i.relativePath)}">${esc(String(i.relativePath || '').split('/').slice(-2).join('/'))}</td><td class="small">${esc(String(i.group || '').replace('Clips', ''))}</td><td class="small">${esc(i.camera || i.assetType || '')}</td><td${why ? ` title="${esc(why.plain)}${why.detail ? `\n${esc(why.detail)}` : ''}"` : ''}>${chip(label, tone)}</td><td class="r num">${bytes(i.sourceBytes)}</td><td class="r num">${i.outputBytes ? bytes(i.outputBytes) : '—'}</td><td class="r num">${saved === null ? '—' : pct(saved, 1)}</td><td class="r num">${i.attempts ?? 0}</td></tr>${whyRow}`;
-        }).join('') || `<tr><td colspan="8" class="muted" style="padding:14px">${snap ? esc(none) : problem ? esc(problem) : 'No conversion yet.'}</td></tr>`}</tbody>`;
+        }).join('') || `<tr><td colspan="8" class="muted" style="padding:14px">${snap ? esc(none) : problem ? esc(problem) : '<div style="max-width:calc(100vw - 90px);white-space:normal">Nothing is converting. Finished conversions are listed under <a href="#/jobs">Jobs</a>.</div>'}</td></tr>`}</tbody>`;
       // (a speed update comes twice a second and changes no row: the table is left alone then)
       if (html === itemsNow) return;
       itemsNow = html;

@@ -35,6 +35,12 @@ pub const MAX_NODES: usize = 1_024;
 pub const INFO_TTL_MS: i64 = 30_000;
 /// a node that has not tested one of its devices yet is asked again this soon
 const UNTESTED_TTL_MS: i64 = 3_000;
+/// An idle server measures nothing: its first answer after a while has no watts yet. It is asked
+/// again this soon, this many times (one that cannot measure its power never has any).
+const WARMING_TTL_MS: i64 = 3_000;
+const WARMING_ASKS: u8 = 3;
+/// how long a node goes on measuring after it was asked (Ops::power_for_main)
+const MEASURES_FOR_MS: i64 = 45_000;
 const POWER_STALE_MS: i64 = 2 * INFO_TTL_MS + 15_000;
 pub const POLL_MS: u64 = 1000;
 const BUSY_WAIT_MS: i64 = 5 * 60_000;
@@ -194,12 +200,32 @@ pub struct Info {
     pub hardware: Value,
     /// it encodes a clip on its CPU when its GPU cannot, if asked to (EncodeRequest::cpu_too)
     pub cpu_fallback: bool,
+    /// it has only just begun to measure its power: how often it was asked since (0: it has not)
+    pub warming: u8,
 }
 
 impl Info {
     fn ttl_ms(&self) -> i64 {
         let untested = self.online && self.devices.iter().flatten().any(|d| d.untested.contains(&true));
-        if untested { UNTESTED_TTL_MS } else { INFO_TTL_MS }
+        if untested {
+            UNTESTED_TTL_MS
+        } else if self.online && self.warming > 0 {
+            WARMING_TTL_MS
+        } else {
+            INFO_TTL_MS
+        }
+    }
+}
+
+/// Info::warming of a node that answered at `now` with `power`, `before` being what it said last.
+pub(super) fn warming(before: Option<&Info>, now: i64, power: &Value) -> u8 {
+    if !power.is_object() || power["totalW"].as_f64().is_some() {
+        return 0;
+    }
+    match before.filter(|b| b.online && (0..=MEASURES_FOR_MS).contains(&(now - b.at))) {
+        None => 1,
+        Some(b) if (1..WARMING_ASKS).contains(&b.warming) => b.warming + 1,
+        Some(_) => 0,
     }
 }
 
@@ -434,7 +460,7 @@ impl Drop for Refreshing {
         // (not asked: what is known of it, else that nothing is)
         let info = self.info.take().or_else(|| self.nodes.0.info.lock().unwrap_or_else(|p| p.into_inner()).get(id).cloned()).unwrap_or_else(|| Info {
             at: self.nodes.now(), online: false, error: Some("This server could not ask the node.".into()), name: None, encoders: json!({}), slots: None, busy: None, encoding: None,
-            devices: stored_devices(&self.node), hardware: Value::Null, cpu_fallback: false,
+            devices: stored_devices(&self.node), hardware: Value::Null, cpu_fallback: false, warming: 0,
         });
         self.nodes.0.refreshing.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
         *self.pending.done.lock().unwrap_or_else(|p| p.into_inner()) = Some(info);
@@ -696,6 +722,7 @@ impl Nodes {
                 devices: devices.clone(),
                 hardware: parse_hardware(&j["hardware"]),
                 cpu_fallback: j["cpuFallback"] == json!(true),
+                warming: warming(self.0.info.lock().unwrap().get(&id), self.now(), &j["power"]),
             };
             // remembered with the node when they change, for when it does not answer (a list that
             // cannot be read or kept is logged in stored or save: the node still answered)
@@ -751,7 +778,7 @@ impl Nodes {
         let listed = self.by_id(&id);
         let known = before.as_ref().and_then(|b| b.devices.clone()).or_else(|| listed.ok().flatten().and_then(|n| stored_devices(&n)));
         let stopped = before.as_ref().is_some_and(|b| b.online);
-        let info = Info { at: self.now(), online: false, error: Some(e.message.clone()), name: None, encoders: json!({}), slots: None, busy: None, encoding: None, devices: known, hardware: before.map(|b| b.hardware).unwrap_or(Value::Null), cpu_fallback: false };
+        let info = Info { at: self.now(), online: false, error: Some(e.message.clone()), name: None, encoders: json!({}), slots: None, busy: None, encoding: None, devices: known, hardware: before.map(|b| b.hardware).unwrap_or(Value::Null), cpu_fallback: false, warming: 0 };
         let _g = self.0.saving.lock().unwrap();
         // (kept only while the node is still listed: one removed while it was asked is not
         // brought back; a list that cannot be read keeps it, as before)
